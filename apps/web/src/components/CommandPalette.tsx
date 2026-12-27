@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
+  Bell,
   Bookmark,
   CheckSquare,
+  CreditCard,
   Folder,
+  Globe,
   Home,
   Layers,
   LayoutGrid,
@@ -11,7 +14,9 @@ import {
   Moon,
   Plus,
   Search,
+  Server,
   Settings2,
+  ShieldCheck,
   SlidersHorizontal,
   Star,
   StickyNote,
@@ -37,12 +42,15 @@ export interface CommandEntry {
   run?: () => void;
 }
 
-type PrefixMode = 'all' | 'action' | 'tagGroup' | 'memo' | 'todo';
+type PrefixMode = 'all' | 'action' | 'tagGroup' | 'memo' | 'todo' | 'resource';
 
 function parsePrefixQuery(raw: string): { mode: PrefixMode; term: string } {
   const trimmed = raw.trimStart();
   if (trimmed.startsWith('>')) {
     return { mode: 'action', term: trimmed.slice(1).trim() };
+  }
+  if (trimmed.startsWith('@')) {
+    return { mode: 'resource', term: trimmed.slice(1).trim() };
   }
   if (trimmed.startsWith('#')) {
     return { mode: 'tagGroup', term: trimmed.slice(1).trim() };
@@ -62,6 +70,7 @@ export function CommandPalette({
   entries,
   onOpenMemos,
   onOpenTodos,
+  onOpenHub,
   onQuickCreateTodo,
 }: {
   open: boolean;
@@ -69,6 +78,7 @@ export function CommandPalette({
   entries: CommandEntry[];
   onOpenMemos?: (q?: string) => void;
   onOpenTodos?: (q?: string) => void;
+  onOpenHub?: (view: 'hub-ca' | 'hub-ops') => void;
   onQuickCreateTodo?: (title: string) => Promise<void> | void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -110,6 +120,30 @@ export function CommandPalette({
 
     const existingHrefs = new Set(entries.map(e => e.href).filter(Boolean));
     const list: CommandEntry[] = [];
+
+    if (parsed.mode === 'all' || parsed.mode === 'resource') {
+      for (const res of data.resources ?? []) {
+        const icon =
+          res.resourceType === 'node' ? (
+            <Server className="size-4 text-sky-500" />
+          ) : res.resourceType === 'asset' ? (
+            <CreditCard className="size-4 text-amber-500" />
+          ) : res.resourceType === 'monitor' ? (
+            <Globe className="size-4 text-indigo-500" />
+          ) : (
+            <ShieldCheck className="size-4 text-emerald-500" />
+          );
+        list.push({
+          id: `search-res:${res.id}`,
+          group: res.source === 'luyca' ? 'LuyCA 证书与身份' : 'NekOps 节点与资产',
+          label: res.title,
+          hint: res.subtitle,
+          icon,
+          keywords: `${res.source} ${res.resourceType} ${res.title} ${res.subtitle}`,
+          run: () => onOpenHub?.(res.targetView),
+        });
+      }
+    }
 
     if (parsed.mode === 'all' || parsed.mode === 'todo') {
       for (const todo of data.todos) {
@@ -182,6 +216,9 @@ export function CommandPalette({
       return entries.filter(e => e.group === '我的分组' || e.group === '标签筛选');
     }
     if (parsed.mode === 'memo') {
+      return dynamicEntries;
+    }
+    if (parsed.mode === 'resource') {
       return dynamicEntries;
     }
     if (parsed.mode === 'todo') {
@@ -294,7 +331,7 @@ export function CommandPalette({
           type="text"
           value={query}
           onChange={event => setQuery(event.target.value)}
-          placeholder="搜索空间、网站、备忘录、待办…（> 命令 · # 分组 · m: 笔记 · t: 速记待办）"
+          placeholder="搜索空间、节点、证书、收藏…（> 命令 · @ 基础设施 · # 分组 · m: 笔记 · t: 待办）"
           aria-label="命令面板搜索"
           className="h-7 min-w-0 flex-1 bg-transparent text-base text-foreground placeholder:text-muted-foreground focus:outline-none"
         />
@@ -402,4 +439,7 @@ export const COMMAND_ICONS = {
   folder: <Folder className="size-4" />,
   memo: <StickyNote className="size-4" />,
   todo: <CheckSquare className="size-4" />,
+  inbox: <Bell className="size-4" />,
+  ca: <ShieldCheck className="size-4" />,
+  ops: <Server className="size-4" />,
 };

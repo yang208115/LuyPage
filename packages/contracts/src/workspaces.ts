@@ -5,6 +5,7 @@ import {
   type HomepageDevice,
 } from './homepage-layout';
 import type { Memo } from './memos';
+import type { IndexedResourceItem } from './integrations';
 import type { Todo } from './todos';
 import {
   MAX_SHORTCUT_ICON_SIZE,
@@ -26,6 +27,10 @@ export const WIDGET_TYPES = [
   'bookmarks.folder',
   'efficiency.memo',
   'efficiency.todos',
+  'luyca.overview',
+  'nekops.overview',
+  'nekops.node',
+  'nekops.renewals',
 ] as const;
 
 export type WidgetType = typeof WIDGET_TYPES[number];
@@ -35,6 +40,9 @@ export const SINGLETON_WIDGET_TYPES: readonly WidgetType[] = [
   'core.clock',
   'core.calendar',
   'bookmarks.favorites',
+  'luyca.overview',
+  'nekops.overview',
+  'nekops.renewals',
 ];
 
 export const WORKSPACE_ICONS = [
@@ -61,6 +69,7 @@ export interface WorkspaceWidgetConfig {
   todoFilter?: TodoWidgetFilter;
   memoId?: string | null;
   onlyPinnedMemos?: boolean;
+  nodeKey?: string;
 }
 
 export interface WorkspaceWidgetItem {
@@ -122,6 +131,7 @@ export interface WorkspaceBootstrap {
     pendingTodos: number;
     overdueTodos: number;
     memos: number;
+    unreadInbox?: number;
   };
   folders: HomepageFolder[];
   todoDueDates: string[];
@@ -131,6 +141,7 @@ export interface GlobalSearchResult {
   bookmarks: (HomepageShortcut & { note: string; groupId: Id | null; pinned: boolean })[];
   memos: Pick<Memo, 'id' | 'title' | 'content' | 'pinned' | 'updatedAt'>[];
   todos: Pick<Todo, 'id' | 'title' | 'priority' | 'dueDate' | 'completed' | 'pinned'>[];
+  resources?: IndexedResourceItem[];
 }
 
 export function widgetMinimumSize(type: WidgetType, device: HomepageDevice): { w: number; h: number } {
@@ -151,6 +162,14 @@ export function widgetMinimumSize(type: WidgetType, device: HomepageDevice): { w
     case 'efficiency.memo':
       return { w: 4, h: 3 };
     case 'efficiency.todos':
+      return { w: 4, h: 3 };
+    case 'luyca.overview':
+      return { w: 4, h: 3 };
+    case 'nekops.overview':
+      return { w: 4, h: 3 };
+    case 'nekops.node':
+      return { w: mobile ? 4 : 4, h: 3 };
+    case 'nekops.renewals':
       return { w: 4, h: 3 };
   }
 }
@@ -174,6 +193,14 @@ export function widgetDefaultSize(type: WidgetType, device: HomepageDevice): { w
       return { w: mobile ? 4 : 6, h: 4 };
     case 'efficiency.todos':
       return { w: mobile ? 4 : 5, h: 5 };
+    case 'luyca.overview':
+      return { w: mobile ? 4 : 4, h: 4 };
+    case 'nekops.overview':
+      return { w: mobile ? 4 : 4, h: 4 };
+    case 'nekops.node':
+      return { w: mobile ? 4 : 4, h: 3 };
+    case 'nekops.renewals':
+      return { w: mobile ? 4 : 4, h: 4 };
   }
 }
 
@@ -191,6 +218,7 @@ export const workspaceWidgetConfigSchema = z.strictObject({
   todoFilter: z.enum(TODO_WIDGET_FILTERS).optional(),
   memoId: idSchema.nullable().optional(),
   onlyPinnedMemos: z.boolean().optional(),
+  nodeKey: textSchema(64, true).optional(),
 });
 
 export const workspaceWidgetItemSchema = z.strictObject({

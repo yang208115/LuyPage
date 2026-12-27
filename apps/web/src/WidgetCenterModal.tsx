@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Check, Plus } from 'lucide-react';
 import type {
   HomepageFolder,
+  NekopsNodeSnapshot,
   TodoWidgetFilter,
   WidgetType,
   WorkspaceLayoutProfile,
@@ -17,11 +18,13 @@ import { NativeSelect } from '@/components/ui/native-select';
 export function WidgetCenterModal({
   profile,
   folders,
+  nodes = [],
   onAdd,
   onClose,
 }: {
   profile: WorkspaceLayoutProfile;
   folders: HomepageFolder[];
+  nodes?: NekopsNodeSnapshot[];
   onAdd: (type: WidgetType, config?: WorkspaceWidgetConfig) => void;
   onClose: () => void;
 }) {
@@ -40,8 +43,10 @@ export function WidgetCenterModal({
   const [todoTitle, setTodoTitle] = useState('');
   const [onlyPinnedMemos, setOnlyPinnedMemos] = useState(false);
   const [memoTitle, setMemoTitle] = useState('');
+  const [nodeKey, setNodeKey] = useState<string>(nodes[0]?.nodeKey ?? '');
+  const [nodeCustomTitle, setNodeCustomTitle] = useState('');
 
-  const categories = ['基础组件', '个人效率'] as const;
+  const categories = ['基础组件', '个人效率', '基础设施'] as const;
 
   function handleAdd(type: WidgetType) {
     if (type === 'bookmarks.folder') {
@@ -63,6 +68,14 @@ export function WidgetCenterModal({
       onAdd(type, {
         onlyPinnedMemos,
         ...(memoTitle.trim() ? { title: memoTitle.trim() } : {}),
+      });
+      onClose();
+      return;
+    }
+    if (type === 'nekops.node') {
+      onAdd(type, {
+        ...(nodeKey.trim() ? { nodeKey: nodeKey.trim() } : {}),
+        ...(nodeCustomTitle.trim() ? { title: nodeCustomTitle.trim() } : {}),
       });
       onClose();
       return;
@@ -176,6 +189,37 @@ export function WidgetCenterModal({
                             maxLength={40}
                             value={memoTitle}
                             onChange={e => setMemoTitle(e.target.value)}
+                          />
+                        </div>
+                      )}
+
+                      {entry.type === 'nekops.node' && (
+                        <div className="grid gap-2 pt-1 sm:grid-cols-2">
+                          {nodes.length > 0 ? (
+                            <NativeSelect
+                              aria-label="选择监控节点"
+                              value={nodeKey}
+                              onChange={e => setNodeKey(e.target.value)}
+                            >
+                              {nodes.map(n => (
+                                <option key={n.nodeKey} value={n.nodeKey}>
+                                  {n.name} ({n.nodeKey})
+                                </option>
+                              ))}
+                            </NativeSelect>
+                          ) : (
+                            <Input
+                              placeholder="节点标识，例如 main-vps"
+                              maxLength={64}
+                              value={nodeKey}
+                              onChange={e => setNodeKey(e.target.value)}
+                            />
+                          )}
+                          <Input
+                            placeholder="自定义标题（可选）"
+                            maxLength={40}
+                            value={nodeCustomTitle}
+                            onChange={e => setNodeCustomTitle(e.target.value)}
                           />
                         </div>
                       )}

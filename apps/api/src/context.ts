@@ -1,3 +1,5 @@
+import type { ConnectorTransport } from '@luypage/persistence';
+
 export interface AppEnv {
   Bindings: ApiBindings;
   Variables: {
@@ -8,5 +10,7 @@ export interface AppEnv {
     authMode?: 'local' | 'cloudflare-access' | 'mtls';
     spiffeId?: string;
     role?: string;
+    connectorTransport?: ConnectorTransport;
+    masterKey?: string;
   };
 }

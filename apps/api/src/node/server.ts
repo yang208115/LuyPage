@@ -3,9 +3,11 @@ import { createServer as createHttpServer, type Server as HttpServer } from 'nod
 import { createServer as createHttpsServer, request as httpsRequest, type Server as HttpsServer } from 'node:https';
 import path from 'node:path';
 import { createAdaptorServer } from '@hono/node-server';
+import { syncServiceConnection } from '@luypage/persistence';
 import { createApp } from '../app';
 import { RevocationGuard } from './luyca-guard';
 import { createNodeAuthMiddleware, registerNodePublicRoutes } from './mtls-auth';
+import { nodeHttpsConnectorTransport } from './mtls-transport';
 import { SqliteD1Database } from './sqlite-d1';
 
 export interface LuyPageNodeServerConfig {
@@ -14,6 +16,8 @@ export interface LuyPageNodeServerConfig {
   authMode: 'mtls' | 'local';
   appOrigin: string;
   ownerDisplayName: string;
+  masterKey?: string;
+  connectorPollCheckMs?: number;
   dbPath: string;
   migrationsDir: string;
   staticDir: string;
@@ -122,6 +126,7 @@ export async function startLuyPageNodeServer(
       ownerDisplayName: config.ownerDisplayName,
       luycaGuard,
       webhookToken: config.luyca?.webhookToken,
+      masterKey: config.masterKey,
     },
   );
 
@@ -235,7 +240,52 @@ export async function startLuyPageNodeServer(
     pollTimer.unref();
   }
 
+  // Background periodic polling of enabled LuyCA / NekOps service connections
+  let connectorTimer: NodeJS.Timeout | null = null;
+  const effectiveMasterKey =
+    config.masterKey?.trim() ||
+    (config.authMode === 'local' ? 'luypage-local-dev-master-key-32b' : '');
+  if (effectiveMasterKey) {
+    const checkMs = config.connectorPollCheckMs ?? 30_000;
+    let syncing = false;
+    const runScheduledSync = async () => {
+      if (syncing) return;
+      syncing = true;
+      try {
+        const d1 = sqliteDb.asD1();
+        const dueRes = await d1
+          .prepare(
+            `SELECT owner_id, id, poll_interval_sec, last_sync_at
+             FROM service_connections
+             WHERE enabled = 1`,
+          )
+          .all<{ owner_id: string; id: string; poll_interval_sec: number; last_sync_at: string | null }>();
+        const nowMs = Date.now();
+        for (const conn of dueRes.results) {
+          const lastMs = conn.last_sync_at ? Date.parse(conn.last_sync_at) : 0;
+          if (!lastMs || nowMs - lastMs >= conn.poll_interval_sec * 1000) {
+            await syncServiceConnection(
+              d1,
+              conn.owner_id,
+              conn.id,
+              effectiveMasterKey,
+              nodeHttpsConnectorTransport,
+            ).catch(() => undefined);
+          }
+        }
+      } finally {
+        syncing = false;
+      }
+    };
+    connectorTimer = setInterval(() => void runScheduledSync(), checkMs);
+    connectorTimer.unref();
+  }
+
   const close = async () => {
+    if (connectorTimer) {
+      clearInterval(connectorTimer);
+      connectorTimer = null;
+    }
     if (pollTimer) {
       clearInterval(pollTimer);
       pollTimer = null;
@@ -267,6 +317,7 @@ export function loadConfigFromEnv(env: NodeJS.ProcessEnv = process.env): LuyPage
   const staticDir = path.resolve(env.LUYPAGE_STATIC_DIR ?? './apps/web/dist');
   const appOrigin = env.APP_ORIGIN ?? (authMode === 'local' ? `http://${host}:${port}` : '');
   const ownerDisplayName = env.LUYPAGE_OWNER_NAME ?? '运阳';
+  const masterKey = env.LUYPAGE_MASTER_KEY;
 
   if (authMode === 'local') {
     return {
@@ -275,6 +326,7 @@ export function loadConfigFromEnv(env: NodeJS.ProcessEnv = process.env): LuyPage
       authMode,
       appOrigin,
       ownerDisplayName,
+      masterKey,
       dbPath,
       migrationsDir,
       staticDir,
@@ -300,6 +352,7 @@ export function loadConfigFromEnv(env: NodeJS.ProcessEnv = process.env): LuyPage
     authMode: 'mtls',
     appOrigin,
     ownerDisplayName,
+    masterKey,
     dbPath,
     migrationsDir,
     staticDir,

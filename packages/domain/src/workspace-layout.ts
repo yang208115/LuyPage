@@ -98,7 +98,12 @@ export function addWorkspaceWidget(
   const baseId =
     options?.id ??
     (SINGLETON_WIDGET_TYPES.includes(type)
-      ? type.split('.')[1]!
+      ? type === 'core.search' ||
+        type === 'core.clock' ||
+        type === 'core.calendar' ||
+        type === 'bookmarks.favorites'
+        ? type.split('.')[1]!
+        : `widget:${type.replace('.', '-')}`
       : `widget:${type.replace('.', '-')}-${crypto.randomUUID().slice(0, 8)}`);
 
   const item: WorkspaceWidgetItem = clampWidgetItem(
@@ -229,16 +234,18 @@ export function templateWorkspaceProfile(
     const items: WorkspaceWidgetItem[] = device === 'desktop'
       ? [
           { id: 'search', type: 'core.search', x: 3, y: 0, w: 6, h: 1 },
-          { id: 'clock', type: 'core.clock', x: 0, y: 2, w: 4, h: 3 },
-          { id: 'widget:todos-high', type: 'efficiency.todos', x: 4, y: 2, w: 8, h: 4, config: { title: '运维待办与巡检', todoFilter: 'high' } },
-          { id: 'widget:memo-ops', type: 'efficiency.memo', x: 0, y: 5, w: 4, h: 4, config: { title: '排障与运维笔记', onlyPinnedMemos: true } },
-          { id: 'favorites', type: 'bookmarks.favorites', x: 4, y: 6, w: 8, h: 4 },
+          { id: 'widget:nekops-overview', type: 'nekops.overview', x: 0, y: 2, w: 4, h: 4 },
+          { id: 'widget:luyca-overview', type: 'luyca.overview', x: 4, y: 2, w: 4, h: 4 },
+          { id: 'widget:nekops-renewals', type: 'nekops.renewals', x: 8, y: 2, w: 4, h: 4 },
+          { id: 'widget:todos-high', type: 'efficiency.todos', x: 0, y: 6, w: 6, h: 4, config: { title: '运维待办与巡检', todoFilter: 'high' } },
+          { id: 'widget:memo-ops', type: 'efficiency.memo', x: 6, y: 6, w: 6, h: 4, config: { title: '排障与运维笔记', onlyPinnedMemos: true } },
         ]
       : [
           { id: 'search', type: 'core.search', x: 0, y: 0, w: 4, h: 1 },
-          { id: 'widget:todos-high', type: 'efficiency.todos', x: 0, y: 2, w: 4, h: 4, config: { title: '运维待办与巡检', todoFilter: 'high' } },
-          { id: 'widget:memo-ops', type: 'efficiency.memo', x: 0, y: 6, w: 4, h: 3, config: { title: '排障与运维笔记', onlyPinnedMemos: true } },
-          { id: 'favorites', type: 'bookmarks.favorites', x: 0, y: 9, w: 4, h: 4 },
+          { id: 'widget:nekops-overview', type: 'nekops.overview', x: 0, y: 2, w: 4, h: 4 },
+          { id: 'widget:luyca-overview', type: 'luyca.overview', x: 0, y: 6, w: 4, h: 4 },
+          { id: 'widget:nekops-renewals', type: 'nekops.renewals', x: 0, y: 10, w: 4, h: 4 },
+          { id: 'widget:todos-high', type: 'efficiency.todos', x: 0, y: 14, w: 4, h: 4, config: { title: '运维待办与巡检', todoFilter: 'high' } },
         ];
     return { items: items.map(i => clampWidgetItem(i, device)), ...basePins };
   }

@@ -10,6 +10,7 @@ import {
   LuycaVerificationError,
   type RevocationGuard,
 } from './luyca-guard';
+import { nodeHttpsConnectorTransport } from './mtls-transport';
 import { ensureSingleOwner } from './sqlite-d1';
 
 export interface NodeAuthOptions {
@@ -18,6 +19,7 @@ export interface NodeAuthOptions {
   allowedRoles?: IdentityRole[];
   luycaGuard?: RevocationGuard;
   webhookToken?: string;
+  masterKey?: string;
 }
 
 function verifyBearerSecret(authHeader: string | undefined, expectedToken: string): boolean {
@@ -133,6 +135,10 @@ export function createNodeAuthMiddleware(
     const incoming = rawEnv.incoming as IncomingMessage | undefined;
     rawEnv.DB = getDb();
     rawEnv.APP_ORIGIN = getAppOrigin();
+    c.set('connectorTransport', nodeHttpsConnectorTransport);
+    if (options.masterKey) {
+      c.set('masterKey', options.masterKey);
+    }
 
     if (isPublicNodeEndpoint(c.req.method, c.req.path)) {
       return;

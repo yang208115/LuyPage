@@ -10,6 +10,7 @@ import {
   type CreateWorkspaceInput,
   type GlobalSearchResult,
   type HomepageShortcut,
+  type IndexedResourceItem,
   type MutationResult,
   type ReorderWorkspacesInput,
   type SaveWorkspaceLayoutInput,
@@ -171,6 +172,11 @@ export async function getWorkspaceBootstrap(
       ownerId,
     ),
     statement(db, 'SELECT count(*) AS memo_count FROM memos WHERE owner_id = ?', ownerId),
+    statement(
+      db,
+      'SELECT count(*) AS unread_inbox FROM inbox_items WHERE owner_id = ? AND archived_at IS NULL AND read_at IS NULL',
+      ownerId,
+    ),
   ]);
 
   const state = results[0]!.results[0] as { data_revision: number; homepage_preferences: string } | undefined;
@@ -197,6 +203,7 @@ export async function getWorkspaceBootstrap(
   const todoCounts = results[6]!.results[0] as { pending_todos: number; overdue_todos: number };
   const dueDates = (results[7]!.results as { due_date: string }[]).map(r => r.due_date);
   const memoCount = (results[8]!.results[0] as { memo_count: number }).memo_count;
+  const unreadInbox = (results[9]!.results[0] as { unread_inbox: number } | undefined)?.unread_inbox ?? 0;
 
   return {
     revision: state.data_revision,
@@ -210,6 +217,7 @@ export async function getWorkspaceBootstrap(
       pendingTodos: todoCounts.pending_todos,
       overdueTodos: todoCounts.overdue_todos,
       memos: memoCount,
+      unreadInbox,
     },
     folders: [
       ...groups.map(group => ({
@@ -602,6 +610,15 @@ export async function searchGlobalWorkspace(
          LIMIT 8`,
         ownerId,
       ),
+      statement(
+        db,
+        `SELECT id, source, resource_type, title, subtitle, target_url, target_view
+         FROM resource_index
+         WHERE owner_id = ?
+         ORDER BY updated_at DESC, id ASC
+         LIMIT 12`,
+        ownerId,
+      ),
     ]);
 
     return mapSearchRows(results);
@@ -642,6 +659,17 @@ export async function searchGlobalWorkspace(
       ownerId,
       wordsJson,
     ),
+    statement(
+      db,
+      `SELECT id, source, resource_type, title, subtitle, target_url, target_view
+       FROM resource_index r
+       WHERE r.owner_id = ?
+         AND NOT EXISTS (SELECT 1 FROM json_each(?) word WHERE instr(r.search_key, word.value) = 0)
+       ORDER BY r.updated_at DESC, r.id ASC
+       LIMIT 16`,
+      ownerId,
+      wordsJson,
+    ),
   ]);
 
   return mapSearchRows(results);
@@ -673,6 +701,15 @@ function mapSearchRows(results: D1Result<unknown>[]): GlobalSearchResult {
     completed: number;
     pinned: number;
   }[];
+  const resourceRows = (results[3]?.results ?? []) as {
+    id: string;
+    source: 'luyca' | 'nekops';
+    resource_type: IndexedResourceItem['resourceType'];
+    title: string;
+    subtitle: string;
+    target_url: string | null;
+    target_view: 'hub-ca' | 'hub-ops';
+  }[];
 
   return {
     bookmarks: bmRows.map(row => ({
@@ -698,6 +735,15 @@ function mapSearchRows(results: D1Result<unknown>[]): GlobalSearchResult {
       dueDate: row.due_date,
       completed: Boolean(row.completed),
       pinned: Boolean(row.pinned),
+    })),
+    resources: resourceRows.map(row => ({
+      id: row.id,
+      source: row.source,
+      resourceType: row.resource_type,
+      title: row.title,
+      subtitle: row.subtitle,
+      targetUrl: row.target_url,
+      targetView: row.target_view,
     })),
   };
 }

@@ -7,6 +7,9 @@ import type {
   Bootstrap,
   GlobalSearchResult,
   Homepage,
+  InboxPage,
+  InboxQuery,
+  IntegrationsOverview,
   LayoutIndex,
   MemoPage,
   MemoQuery,
@@ -178,5 +181,33 @@ export function useGlobalSearch(q: string, enabled: boolean) {
     },
     enabled: enabled && !expired,
     staleTime: 10_000,
+  });
+}
+
+export function useIntegrationsOverview(enabled = true) {
+  const { session, send, expired } = useSession();
+  return useQuery({
+    queryKey: ['private', session.user.id, 'integrations', 'overview'],
+    queryFn: ({ signal }) => {
+      const params = new URLSearchParams({ today: localTodayIso() });
+      return send<IntegrationsOverview>(`/api/integrations/overview?${params}`, { signal });
+    },
+    enabled: enabled && !expired,
+    refetchOnWindowFocus: 'always',
+  });
+}
+
+export function useInbox(query: InboxQuery = {}, enabled = true) {
+  const { session, send, expired } = useSession();
+  return useQuery({
+    queryKey: ['private', session.user.id, 'inbox', query],
+    queryFn: ({ signal }) => {
+      const params = new URLSearchParams({ today: localTodayIso() });
+      if (query.filter) params.set('filter', query.filter);
+      if (query.source) params.set('source', query.source);
+      return send<InboxPage>(`/api/inbox?${params}`, { signal });
+    },
+    enabled: enabled && !expired,
+    refetchOnWindowFocus: 'always',
   });
 }

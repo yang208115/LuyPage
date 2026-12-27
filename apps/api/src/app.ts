@@ -12,6 +12,7 @@ import { registerAiRoutes } from './ai';
 import { registerMemoRoutes } from './memos';
 import { registerTodoRoutes } from './todos';
 import { registerWorkspaceRoutes } from './workspaces';
+import { registerIntegrationRoutes } from './integrations';
 
 export interface CreateAppOptions {
   registerPublicRoutes?: (app: Hono<AppEnv>) => void;
@@ -58,6 +59,7 @@ export function createApp(auth: MiddlewareHandler<AppEnv>, options?: CreateAppOp
   registerMemoRoutes(app);
   registerTodoRoutes(app);
   registerWorkspaceRoutes(app);
+  registerIntegrationRoutes(app);
   registerTransferRoutes(app);
   app.notFound(c => c.json({ error: { code: 'NOT_FOUND', message: '请求的资源不存在。', requestId: c.get('requestId') ?? crypto.randomUUID() } }, 404));
   app.onError((error, c) => {

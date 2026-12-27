@@ -5,12 +5,15 @@ import {
   Clock,
   CloudSun,
   Code2,
+  CreditCard,
   Folder,
+  HardDrive,
   Home,
   Layers,
   Search,
   Server,
   Shield,
+  ShieldCheck,
   Sparkles,
   Star,
   StickyNote,
@@ -26,7 +29,7 @@ import {
 
 export interface WidgetCatalogEntry {
   type: WidgetType;
-  category: '基础组件' | '个人效率';
+  category: '基础组件' | '个人效率' | '基础设施';
   title: string;
   description: string;
   icon: LucideIcon;
@@ -97,6 +100,38 @@ export const WIDGET_CATALOG: readonly WidgetCatalogEntry[] = [
     description: '将任意收藏分组单独摆放在工作空间桌面（支持添加多个不同分组）',
     icon: Folder,
     singleton: false,
+  },
+  {
+    type: 'luyca.overview',
+    category: '基础设施',
+    title: 'LuyCA 证书与 SSH 概览',
+    description: '展示双根 PKI 健康度、有效证书/身份与临期提醒，一键跳入 12h SSH 自助签发',
+    icon: ShieldCheck,
+    singleton: true,
+  },
+  {
+    type: 'nekops.overview',
+    category: '基础设施',
+    title: '服务器集群概览',
+    description: '汇总 NekOps 在线/离线节点计数、站点探测健康度与 SSL 临期状态',
+    icon: Server,
+    singleton: true,
+  },
+  {
+    type: 'nekops.node',
+    category: '基础设施',
+    title: '单节点实时监控卡',
+    description: '绑定指定服务器节点（如 main-vps / tw-vps）展示 CPU、内存、磁盘与实时网速（可多实例）',
+    icon: HardDrive,
+    singleton: false,
+  },
+  {
+    type: 'nekops.renewals',
+    category: '基础设施',
+    title: '财务与续费提醒',
+    description: '复用 NekOps 资产台账，汇总月均固定支出并高亮即将续费的 VPS、域名与订阅',
+    icon: CreditCard,
+    singleton: true,
   },
 ] as const;
 

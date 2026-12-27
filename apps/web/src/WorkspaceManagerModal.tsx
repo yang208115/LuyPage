@@ -2,6 +2,7 @@ import { useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
+  Bell,
   Check,
   Layers,
   Pencil,
@@ -35,20 +36,24 @@ export function WorkspaceBar({
   workspaces,
   activeId,
   editingLayout,
+  unreadInbox = 0,
   onSelect,
   onCreate,
   onManage,
   onAddWidget,
   onBeginLayout,
+  onOpenInbox,
 }: {
   workspaces: WorkspaceSummary[];
   activeId: string;
   editingLayout: boolean;
+  unreadInbox?: number;
   onSelect: (slug: string) => void;
   onCreate: () => void;
   onManage: () => void;
   onAddWidget: () => void;
   onBeginLayout: () => void;
+  onOpenInbox?: () => void;
 }) {
   return (
     <div
@@ -92,6 +97,23 @@ export function WorkspaceBar({
       </div>
 
       <div className="flex items-center gap-1.5">
+        {!editingLayout && onOpenInbox && (
+          <button
+            type="button"
+            aria-label={unreadInbox > 0 ? `消息中心（${unreadInbox} 条未读）` : '消息中心'}
+            title="统一消息中心"
+            onClick={onOpenInbox}
+            className={cn(
+              'glass-surface inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition-colors',
+              unreadInbox > 0
+                ? 'border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                : 'text-foreground/85 hover:bg-popover hover:text-foreground',
+            )}
+          >
+            <Bell className="size-3.5" />
+            {unreadInbox > 0 && <span className="font-semibold tabular-nums">{unreadInbox}</span>}
+          </button>
+        )}
         {editingLayout ? (
           <button
             type="button"

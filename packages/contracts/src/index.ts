@@ -9,3 +9,4 @@ export * from './ai';
 export * from './memos';
 export * from './todos';
 export * from './workspaces';
+export * from './integrations';

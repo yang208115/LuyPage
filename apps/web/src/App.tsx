@@ -20,7 +20,10 @@ import { BatchEditor } from './BatchEditor';
 import { CollectionManager } from './CollectionManager';
 import { Settings } from './Settings';
 import { HomePage } from './HomePage';
+import { InboxPage } from './InboxPage';
+import { LuycaHubPage, type LuycaHubTab } from './LuycaHubPage';
 import { MemosPage } from './MemosPage';
+import { NekopsHubPage } from './NekopsHubPage';
 import { TodosPage } from './TodosPage';
 import type { BookmarkMenuAction } from './bookmark-context-menu';
 import { ConfirmDialog, EmptyState, ErrorNotice, LoadingCards, Modal, safeWebsite, useBeforeUnload, type Confirmation } from './ui';
@@ -53,6 +56,7 @@ export function App() {
   const [editor, setEditor] = useState<{ bookmark?: Bookmark; groupId?: string | null; pinned?: boolean } | null>(null);
   const [manager, setManager] = useState<'groups' | 'tags' | null>(null);
   const [settings, setSettings] = useState(false);
+  const [caHubTab, setCaHubTab] = useState<LuycaHubTab>('ssh');
   const [aiOrganizer, setAiOrganizer] = useState<{ scope?: AiOrganizeScope; groupId?: string; selected?: Bookmark[] } | null>(null);
   const [selectionMode, setSelectionMode] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -79,6 +83,10 @@ export function App() {
   const isHomepage = nav.view === 'home';
   const isMemos = nav.view === 'memos';
   const isTodos = nav.view === 'todos';
+  const isInbox = nav.view === 'inbox';
+  const isHubCa = nav.view === 'hub-ca';
+  const isHubOps = nav.view === 'hub-ops';
+  const isCustomPage = isMemos || isTodos || isInbox || isHubCa || isHubOps;
 
   useEffect(() => {
     document.title = `LuyPage · ${
@@ -88,15 +96,21 @@ export function App() {
           ? '备忘录'
           : nav.view === 'todos'
             ? '待办事项'
-            : nav.view === 'trash'
-              ? '回收站'
-              : '收藏管理'
+            : nav.view === 'inbox'
+              ? '统一消息中心'
+              : nav.view === 'hub-ca'
+                ? 'LuyCA 证书与身份台'
+                : nav.view === 'hub-ops'
+                  ? 'NekOps 运维与资产台'
+                  : nav.view === 'trash'
+                    ? '回收站'
+                    : '收藏管理'
     }`;
   }, [nav.view]);
 
   const { bootstrap, layout, refresh, freshLayout } = useWorkspace(
     !isHomepage || !!editor || !!manager || settings,
-    !isHomepage && !isMemos && !isTodos,
+    !isHomepage && !isCustomPage,
   );
 
   useEffect(() => {
@@ -137,8 +151,8 @@ export function App() {
   const filters = useMemo(() => asQuery(nav), [nav]);
   const filtered = hasFilters(nav);
   const trash = nav.view === 'trash';
-  const bookmarks = useBookmarks(filters, trash, !isHomepage && !isMemos && !isTodos);
-  const pinned = useBookmarks({ pinned: true, sort: 'manual' }, false, !isHomepage && !isMemos && !isTodos && !trash && !filtered);
+  const bookmarks = useBookmarks(filters, trash, !isHomepage && !isCustomPage);
+  const pinned = useBookmarks({ pinned: true, sort: 'manual' }, false, !isHomepage && !isCustomPage && !trash && !filtered);
   const loaded = useMemo(
     () => [...new Map((bookmarks.data?.pages.flatMap(page => page.items) ?? []).map(item => [item.id, item])).values()],
     [bookmarks.data],
@@ -512,6 +526,12 @@ export function App() {
           onLibrary={(groupId, q) => navigateTo({ ...emptyNavigation, groupId: groupId ?? '', q: q ?? '' })}
           onMemos={q => navigateTo({ ...emptyNavigation, view: 'memos', q: q ?? '' })}
           onTodos={q => navigateTo({ ...emptyNavigation, view: 'todos', q: q ?? '' })}
+          onInbox={() => navigateTo({ ...emptyNavigation, view: 'inbox' })}
+          onHubCa={tab => {
+            if (tab) setCaHubTab(tab);
+            navigateTo({ ...emptyNavigation, view: 'hub-ca' });
+          }}
+          onHubOps={() => navigateTo({ ...emptyNavigation, view: 'hub-ops' })}
           onTrash={() => navigateTo({ ...emptyNavigation, view: 'trash' })}
           onAdd={add}
           onAccount={() => setSettings(true)}
@@ -562,17 +582,26 @@ export function App() {
       setPaletteOpen(true);
     },
     onBrandClick: () => navigateTo({ ...emptyNavigation, view: 'home' }),
-    activeNav: (isTodos
-      ? 'todos'
-      : isMemos
-        ? 'memos'
-        : trash
-          ? 'trash'
-          : nav.pinned === true && !nav.q && !nav.groupId && !nav.tagIds.length
-            ? 'pinned'
-            : !trash && !filtered
-              ? 'all'
-              : 'filtered') as 'all' | 'pinned' | 'trash' | 'memos' | 'todos' | 'filtered',
+    onInbox: () => navigateTo({ ...emptyNavigation, view: 'inbox' }),
+    onHubCa: () => navigateTo({ ...emptyNavigation, view: 'hub-ca' }),
+    onHubOps: () => navigateTo({ ...emptyNavigation, view: 'hub-ops' }),
+    activeNav: (isHubOps
+      ? 'hub-ops'
+      : isHubCa
+        ? 'hub-ca'
+        : isInbox
+          ? 'inbox'
+          : isTodos
+            ? 'todos'
+            : isMemos
+              ? 'memos'
+              : trash
+                ? 'trash'
+                : nav.pinned === true && !nav.q && !nav.groupId && !nav.tagIds.length
+                  ? 'pinned'
+                  : !trash && !filtered
+                    ? 'all'
+                    : 'filtered') as 'all' | 'pinned' | 'trash' | 'memos' | 'todos' | 'inbox' | 'hub-ca' | 'hub-ops' | 'filtered',
     counts: data?.counts,
     groups: sidebarGroups,
     tags: tags.map(tag => ({
@@ -625,6 +654,30 @@ export function App() {
       icon: COMMAND_ICONS.pinned,
       keywords: 'pinned 常用',
       run: () => navigateTo({ ...emptyNavigation, pinned: true }),
+    },
+    {
+      id: 'nav:inbox',
+      group: '视图导航',
+      label: '统一消息中心',
+      icon: COMMAND_ICONS.inbox,
+      keywords: 'inbox alert 消息 告警 通知',
+      run: () => navigateTo({ ...emptyNavigation, view: 'inbox' }),
+    },
+    {
+      id: 'nav:hub-ca',
+      group: '基础设施',
+      label: 'LuyCA 证书与身份操作台',
+      icon: COMMAND_ICONS.ca,
+      keywords: 'ca luyca ssh cert 证书 签发',
+      run: () => navigateTo({ ...emptyNavigation, view: 'hub-ca' }),
+    },
+    {
+      id: 'nav:hub-ops',
+      group: '基础设施',
+      label: 'NekOps 运维与资产续费台',
+      icon: COMMAND_ICONS.ops,
+      keywords: 'nekops ops vps server 运维 监控 续费',
+      run: () => navigateTo({ ...emptyNavigation, view: 'hub-ops' }),
     },
     {
       id: 'nav:todos',
@@ -751,7 +804,26 @@ export function App() {
         <div className="mx-auto flex max-w-[1080px] flex-col gap-5 px-4 py-5 md:px-6 md:py-7">
           <SessionNotice />
 
-          {isTodos ? (
+          {isHubCa ? (
+            <LuycaHubPage
+              initialTab={caHubTab}
+              onOpenSettings={() => setSettings(true)}
+              onOpenCommandPalette={() => setPaletteOpen(true)}
+              onNotify={notify}
+            />
+          ) : isHubOps ? (
+            <NekopsHubPage
+              onOpenSettings={() => setSettings(true)}
+              onOpenCommandPalette={() => setPaletteOpen(true)}
+              onNotify={notify}
+            />
+          ) : isInbox ? (
+            <InboxPage
+              onNavigateView={view => navigateTo({ ...emptyNavigation, view })}
+              onOpenCommandPalette={() => setPaletteOpen(true)}
+              onNotify={notify}
+            />
+          ) : isTodos ? (
             <TodosPage
               initialQuery={nav.q}
               onOpenCommandPalette={() => setPaletteOpen(true)}
@@ -1254,6 +1326,7 @@ export function App() {
         entries={commandEntries}
         onOpenMemos={q => navigateTo({ ...emptyNavigation, view: 'memos', q: q ?? '' })}
         onOpenTodos={q => navigateTo({ ...emptyNavigation, view: 'todos', q: q ?? '' })}
+        onOpenHub={view => navigateTo({ ...emptyNavigation, view })}
         onQuickCreateTodo={async todoTitle => {
           await command.execute<MutationResult<Todo>>('/api/todos', 'POST', {
             title: todoTitle,

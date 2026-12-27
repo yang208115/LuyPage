@@ -32,7 +32,7 @@ import {
 } from '@luypage/contracts';
 import { useQueryClient } from '@tanstack/react-query';
 import { useCommand } from './api';
-import { localTodayIso, useBookmarks, useWorkspaceBootstrap } from './data';
+import { localTodayIso, useBookmarks, useIntegrationsOverview, useWorkspaceBootstrap } from './data';
 import { useSession, SessionNotice } from './session';
 import { BUILTIN_ICONS, ErrorNotice, Modal, safeWebsite } from './ui';
 import { HomepageSettings, type HomepageDraft } from './HomepageSettings';
@@ -48,6 +48,13 @@ import { WeatherCard } from './WeatherCard';
 import { MemoCard } from './MemoCard';
 import { MemoEditorModal } from './MemoEditorModal';
 import { TodosCard } from './TodosCard';
+import {
+  LuycaOverviewCard,
+  NekopsNodeCard,
+  NekopsOverviewCard,
+  NekopsRenewalsCard,
+} from './InfraWidgets';
+import type { LuycaHubTab } from './LuycaHubPage';
 import { WidgetCenterModal } from './WidgetCenterModal';
 import { WorkspaceBar, WorkspaceManagerModal } from './WorkspaceManagerModal';
 import { WORKSPACE_ICON_MAP } from './widgets/registry';
@@ -66,6 +73,9 @@ type HomeProps = {
   onLibrary: (groupId?: string, query?: string) => void;
   onMemos: (query?: string) => void;
   onTodos: (query?: string) => void;
+  onInbox: () => void;
+  onHubCa: (tab?: LuycaHubTab) => void;
+  onHubOps: () => void;
   onTrash: () => void;
   onAdd: (groupId?: string | null, pinned?: boolean) => void;
   onAccount: () => void;
@@ -406,6 +416,9 @@ export function HomePage({
   onLibrary,
   onMemos,
   onTodos,
+  onInbox,
+  onHubCa,
+  onHubOps,
   onTrash,
   onAdd,
   onAccount,
@@ -419,6 +432,7 @@ export function HomePage({
   const quickTodoCmd = useCommand(send);
   const client = useQueryClient();
   const bootstrapQuery = useWorkspaceBootstrap(workspaceSlug);
+  const integrationsQuery = useIntegrationsOverview();
   const { collapsed, toggle: toggleSidebar } = useSidebarCollapsed();
 
   const [folderId, setFolderId] = useState<string | null | undefined>(undefined);
@@ -643,6 +657,39 @@ export function HomePage({
         run: () => onAdd(),
       },
       {
+        id: 'act:hub-ca-ssh',
+        group: '快速操作',
+        label: '签发 12 小时 SSH 临时登录证书',
+        icon: COMMAND_ICONS.ca,
+        keywords: 'ssh luyca cert 证书 签发 登录',
+        run: () => onHubCa('ssh'),
+      },
+      {
+        id: 'act:hub-ca',
+        group: '快速操作',
+        label: '打开 LuyCA 证书与身份台',
+        icon: COMMAND_ICONS.ca,
+        keywords: 'ca luyca pki mtls spiffe 证书 身份',
+        run: () => onHubCa('certs'),
+      },
+      {
+        id: 'act:hub-ops',
+        group: '快速操作',
+        label: '打开 NekOps 运维与续费台',
+        icon: COMMAND_ICONS.ops,
+        keywords: 'nekops ops server vps 运维 服务器 监控 续费 账单',
+        run: onHubOps,
+      },
+      {
+        id: 'act:inbox',
+        group: '快速操作',
+        label: '打开统一消息中心',
+        hint: data?.counts.unreadInbox ? `${data.counts.unreadInbox} 条未读` : undefined,
+        icon: COMMAND_ICONS.inbox,
+        keywords: 'inbox alert 消息 告警 通知',
+        run: onInbox,
+      },
+      {
         id: 'act:todos',
         group: '快速操作',
         label: '打开待办事项',
@@ -748,6 +795,19 @@ export function HomePage({
     isLocal: session.local,
     authMode: session.authMode,
     pendingTodosCount: data?.counts.pendingTodos,
+    unreadInboxCount: integrationsQuery.data?.unreadInboxCount ?? data?.counts.unreadInbox,
+    onInbox: () => {
+      setMobileMenu(false);
+      onInbox();
+    },
+    onHubCa: () => {
+      setMobileMenu(false);
+      onHubCa('ssh');
+    },
+    onHubOps: () => {
+      setMobileMenu(false);
+      onHubOps();
+    },
     workspaces: (data?.workspaces ?? []).map(ws => ({
       id: ws.id,
       name: ws.name,
@@ -919,6 +979,60 @@ export function HomePage({
               title={item.config?.title}
               filter={item.config?.todoFilter ?? 'today'}
               onOpenAll={() => onTodos()}
+            />
+          ),
+        };
+
+      case 'luyca.overview':
+        return {
+          label: 'LuyCA 证书与身份',
+          node: (
+            <LuycaOverviewCard
+              snapshot={integrationsQuery.data?.luyca ?? null}
+              editing={layout.editing}
+              onOpenHub={tab => onHubCa(tab)}
+              onConfigure={onAccount}
+            />
+          ),
+        };
+
+      case 'nekops.overview':
+        return {
+          label: '服务器集群',
+          node: (
+            <NekopsOverviewCard
+              snapshot={integrationsQuery.data?.nekops ?? null}
+              editing={layout.editing}
+              onOpenHub={onHubOps}
+              onConfigure={onAccount}
+            />
+          ),
+        };
+
+      case 'nekops.node':
+        return {
+          label: item.config?.title || (item.config?.nodeKey ? `节点 ${item.config.nodeKey}` : '单节点监控'),
+          node: (
+            <NekopsNodeCard
+              snapshot={integrationsQuery.data?.nekops ?? null}
+              nodeKey={item.config?.nodeKey}
+              customTitle={item.config?.title}
+              editing={layout.editing}
+              onOpenHub={() => onHubOps()}
+              onConfigure={onAccount}
+            />
+          ),
+        };
+
+      case 'nekops.renewals':
+        return {
+          label: '资产与续费',
+          node: (
+            <NekopsRenewalsCard
+              snapshot={integrationsQuery.data?.nekops ?? null}
+              editing={layout.editing}
+              onOpenHub={onHubOps}
+              onConfigure={onAccount}
             />
           ),
         };
@@ -1136,11 +1250,13 @@ export function HomePage({
             workspaces={data.workspaces}
             activeId={data.activeWorkspace.id}
             editingLayout={layout.editing}
+            unreadInbox={integrationsQuery.data?.unreadInboxCount ?? data.counts.unreadInbox}
             onSelect={onSelectWorkspace}
             onCreate={() => setWorkspaceModal('create')}
             onManage={() => setWorkspaceModal('manage')}
             onAddWidget={() => setWidgetCenterOpen(true)}
             onBeginLayout={beginLayout}
+            onOpenInbox={onInbox}
           />
         )}
 
@@ -1273,6 +1389,7 @@ export function HomePage({
         <WidgetCenterModal
           profile={layout.profile}
           folders={folders}
+          nodes={integrationsQuery.data?.nekops?.nodes ?? []}
           onAdd={(type, config) => {
             layout.addWidget(type, config);
             setNotice('组件已添加到当前工作空间');
@@ -1341,6 +1458,7 @@ export function HomePage({
         entries={commandEntries}
         onOpenMemos={q => onMemos(q)}
         onOpenTodos={q => onTodos(q)}
+        onOpenHub={view => (view === 'hub-ca' ? onHubCa('certs') : onHubOps())}
         onQuickCreateTodo={handleQuickCreateTodo}
       />
 

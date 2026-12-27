@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from 'react';
 import {
+  Bell,
   CheckSquare,
   ChevronLeft,
   ChevronRight,
@@ -8,7 +9,9 @@ import {
   LayoutGrid,
   Plus,
   Search,
+  Server,
   Settings2,
+  ShieldCheck,
   SlidersHorizontal,
   Star,
   StickyNote,
@@ -80,8 +83,12 @@ interface WorkspaceSidebarBaseProps {
   isLocal: boolean;
   authMode?: 'local' | 'cloudflare-access' | 'mtls';
   pendingTodosCount?: number;
+  unreadInboxCount?: number;
   onOpenCommandPalette: () => void;
   onBrandClick: () => void;
+  onInbox?: () => void;
+  onHubCa?: () => void;
+  onHubOps?: () => void;
   groups: SidebarGroupItem[];
 }
 
@@ -104,7 +111,7 @@ export interface HomepageSidebarProps extends WorkspaceSidebarBaseProps {
 
 export interface LibrarySidebarProps extends WorkspaceSidebarBaseProps {
   variant: 'workspace';
-  activeNav: 'all' | 'pinned' | 'trash' | 'memos' | 'todos' | 'filtered';
+  activeNav: 'all' | 'pinned' | 'trash' | 'memos' | 'todos' | 'inbox' | 'hub-ca' | 'hub-ops' | 'filtered';
   counts?: { active: number; pinned: number; trash: number };
   tags: SidebarTagItem[];
   onHome: () => void;
@@ -350,6 +357,20 @@ export function WorkspaceSidebarContent(props: WorkspaceSidebarProps) {
               collapsed={collapsed}
               onClick={props.onMemos}
             />
+            {props.onInbox && (
+              <SidebarNavButton
+                icon={<Bell className="size-4" />}
+                label="消息中心"
+                ariaLabel="消息中心"
+                badge={
+                  props.unreadInboxCount && props.unreadInboxCount > 0
+                    ? props.unreadInboxCount
+                    : undefined
+                }
+                collapsed={collapsed}
+                onClick={props.onInbox}
+              />
+            )}
             {props.onTrash && (
               <SidebarNavButton
                 icon={<Trash2 className="size-4" />}
@@ -405,6 +426,21 @@ export function WorkspaceSidebarContent(props: WorkspaceSidebarProps) {
               collapsed={collapsed}
               onClick={props.onMemos}
             />
+            {props.onInbox && (
+              <SidebarNavButton
+                icon={<Bell className="size-4" />}
+                label="消息中心"
+                ariaLabel="消息中心"
+                badge={
+                  props.unreadInboxCount && props.unreadInboxCount > 0
+                    ? props.unreadInboxCount
+                    : undefined
+                }
+                active={props.activeNav === 'inbox'}
+                collapsed={collapsed}
+                onClick={props.onInbox}
+              />
+            )}
             <SidebarNavButton
               icon={<Trash2 className="size-4" />}
               label="回收站"
@@ -416,6 +452,37 @@ export function WorkspaceSidebarContent(props: WorkspaceSidebarProps) {
           </>
         )}
       </nav>
+
+      {/* Infrastructure Operations Hubs */}
+      {(props.onHubCa || props.onHubOps) && (
+        <section className="mt-1 flex flex-col gap-0.5">
+          {!collapsed && (
+            <div className="px-3 pt-1 pb-0.5">
+              <span className="text-xs font-medium text-muted-foreground">基础设施</span>
+            </div>
+          )}
+          {props.onHubCa && (
+            <SidebarNavButton
+              icon={<ShieldCheck className="size-4" />}
+              label="CA 与身份台"
+              ariaLabel="CA 与身份台"
+              active={props.variant === 'workspace' && props.activeNav === 'hub-ca'}
+              collapsed={collapsed}
+              onClick={props.onHubCa}
+            />
+          )}
+          {props.onHubOps && (
+            <SidebarNavButton
+              icon={<Server className="size-4" />}
+              label="运维与资产台"
+              ariaLabel="运维与资产台"
+              active={props.variant === 'workspace' && props.activeNav === 'hub-ops'}
+              collapsed={collapsed}
+              onClick={props.onHubOps}
+            />
+          )}
+        </section>
+      )}
 
       {/* Scrollable Groups & Tags */}
       <div className="mt-1 flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto pr-0.5 pb-2 [scrollbar-width:thin]">

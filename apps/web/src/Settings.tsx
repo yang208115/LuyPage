@@ -3,6 +3,7 @@ import { ChevronRight, Folder, Image, LogOut, Monitor, Moon, ShieldCheck, Sun, T
 import { useCommand } from './api';
 import { useWorkspace } from './data';
 import { AiSettingsCard } from './AiSettingsCard';
+import { ServiceConnectionSettings } from './ServiceConnectionSettings';
 import { TransferSettings } from './TransferSettings';
 import { useSession } from './session';
 import { ErrorNotice, Modal } from './ui';
@@ -33,6 +34,7 @@ export function Settings({
   const [iconBusy, setIconBusy] = useState(false);
   const [pendingIcons, setPendingIcons] = useState<boolean | null>(null);
   const [iconError, setIconError] = useState<Error | null>(null);
+  const [connNotice, setConnNotice] = useState('');
   const busy = transferBusy || aiBusy || iconBusy;
 
   async function toggleIcons(enabled: boolean) {
@@ -144,6 +146,13 @@ export function Settings({
             <ChevronRight size={16} className="text-muted-foreground" />
           </button>
         </Card>
+
+        {connNotice && (
+          <div className="rounded-xl bg-emerald-500/12 px-3 py-2 text-xs font-medium text-emerald-700 dark:text-emerald-400">
+            {connNotice}
+          </div>
+        )}
+        <ServiceConnectionSettings onNotify={setConnNotice} />
 
         <AiSettingsCard onBusy={setAiBusy} onOrganize={onOrganize} />
 

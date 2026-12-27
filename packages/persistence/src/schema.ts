@@ -1,6 +1,6 @@
 import { desc, sql } from 'drizzle-orm';
 import { check, foreignKey, index, integer, primaryKey, sqliteTable, text, unique } from 'drizzle-orm/sqlite-core';
-import { DEFAULT_PREFERENCES, DEFAULT_HOMEPAGE_PREFERENCES, DEFAULT_HOMEPAGE_LAYOUT, DEFAULT_WORKSPACE_LAYOUT, type HomepageLayout, type LayoutPreferences, type HomepagePreferences, type TodoPriority, type WorkspaceIconKey, type WorkspaceLayout, type WorkspaceTemplate } from '@luypage/contracts';
+import { DEFAULT_PREFERENCES, DEFAULT_HOMEPAGE_PREFERENCES, DEFAULT_HOMEPAGE_LAYOUT, DEFAULT_WORKSPACE_LAYOUT, type ConnectionAuthMode, type ConnectionStatus, type HomepageLayout, type InboxSeverity, type InboxSource, type LayoutPreferences, type HomepagePreferences, type ServiceCredentialSummary, type ServiceProvider, type TodoPriority, type WorkspaceIconKey, type WorkspaceLayout, type WorkspaceTemplate } from '@luypage/contracts';
 
 export const users = sqliteTable('users', {
   id: text('id').primaryKey(), createdAt: text('created_at').notNull(),
@@ -135,4 +135,74 @@ export const todos = sqliteTable('todos', {
   check('todo_completed_boolean', sql`${t.completed} IN (0, 1)`),
   check('todo_position_safe', sql`${t.position} BETWEEN 0 AND 9007199254740991`),
   check('todo_version_positive', sql`${t.version} > 0`),
+]);
+
+export const serviceConnections = sqliteTable('service_connections', {
+  ownerId: text('owner_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  id: text('id').notNull(),
+  provider: text('provider').$type<ServiceProvider>().notNull(),
+  name: text('name').notNull(),
+  baseUrl: text('base_url').notNull(),
+  browserUrl: text('browser_url').notNull(),
+  authMode: text('auth_mode').$type<ConnectionAuthMode>().notNull().default('none'),
+  encryptedCredentials: text('encrypted_credentials'),
+  credentialFlagsJson: text('credential_flags_json', { mode: 'json' }).$type<ServiceCredentialSummary>().notNull(),
+  enabled: integer('enabled', { mode: 'boolean' }).notNull().default(true),
+  pollIntervalSec: integer('poll_interval_sec').notNull().default(120),
+  lastSyncAt: text('last_sync_at'),
+  lastStatus: text('last_status').$type<ConnectionStatus>().notNull().default('idle'),
+  lastError: text('last_error'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+  version: integer('version').notNull().default(1),
+}, t => [
+  primaryKey({ columns: [t.ownerId, t.id] }),
+  unique().on(t.ownerId, t.provider),
+]);
+
+export const serviceSnapshots = sqliteTable('service_snapshots', {
+  ownerId: text('owner_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  provider: text('provider').$type<ServiceProvider>().notNull(),
+  connectionId: text('connection_id').notNull(),
+  payloadJson: text('payload_json').notNull(),
+  fetchedAt: text('fetched_at').notNull(),
+}, t => [
+  primaryKey({ columns: [t.ownerId, t.provider] }),
+  foreignKey({ columns: [t.ownerId, t.connectionId], foreignColumns: [serviceConnections.ownerId, serviceConnections.id] }).onDelete('cascade'),
+]);
+
+export const inboxItems = sqliteTable('inbox_items', {
+  ownerId: text('owner_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  id: text('id').notNull(),
+  source: text('source').$type<InboxSource>().notNull(),
+  dedupKey: text('dedup_key').notNull(),
+  severity: text('severity').$type<InboxSeverity>().notNull(),
+  title: text('title').notNull(),
+  summary: text('summary').notNull(),
+  targetUrl: text('target_url'),
+  targetView: text('target_view').$type<'hub-ca' | 'hub-ops' | 'todos'>(),
+  readAt: text('read_at'),
+  archivedAt: text('archived_at'),
+  firstSeenAt: text('first_seen_at').notNull(),
+  lastSeenAt: text('last_seen_at').notNull(),
+}, t => [
+  primaryKey({ columns: [t.ownerId, t.id] }),
+  unique().on(t.ownerId, t.dedupKey),
+  index('inbox_list_order').on(t.ownerId, t.archivedAt, t.readAt, desc(t.lastSeenAt), t.id),
+]);
+
+export const resourceIndex = sqliteTable('resource_index', {
+  ownerId: text('owner_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  id: text('id').notNull(),
+  source: text('source').$type<'luyca' | 'nekops'>().notNull(),
+  resourceType: text('resource_type').$type<'node' | 'cert' | 'identity' | 'asset' | 'monitor'>().notNull(),
+  title: text('title').notNull(),
+  subtitle: text('subtitle').notNull(),
+  searchKey: text('search_key').notNull(),
+  targetUrl: text('target_url'),
+  targetView: text('target_view').$type<'hub-ca' | 'hub-ops'>().notNull(),
+  updatedAt: text('updated_at').notNull(),
+}, t => [
+  primaryKey({ columns: [t.ownerId, t.id] }),
+  index('resource_index_source').on(t.ownerId, t.source, t.resourceType),
 ]);
