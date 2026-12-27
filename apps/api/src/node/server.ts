@@ -1,0 +1,320 @@
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { createServer as createHttpServer, type Server as HttpServer } from 'node:http';
+import { createServer as createHttpsServer, request as httpsRequest, type Server as HttpsServer } from 'node:https';
+import path from 'node:path';
+import { createAdaptorServer } from '@hono/node-server';
+import { createApp } from '../app';
+import { RevocationGuard } from './luyca-guard';
+import { createNodeAuthMiddleware, registerNodePublicRoutes } from './mtls-auth';
+import { SqliteD1Database } from './sqlite-d1';
+
+export interface LuyPageNodeServerConfig {
+  host: string;
+  port: number;
+  authMode: 'mtls' | 'local';
+  appOrigin: string;
+  ownerDisplayName: string;
+  dbPath: string;
+  migrationsDir: string;
+  staticDir: string;
+  tls?: {
+    certPem: string | Buffer;
+    keyPem: string | Buffer;
+    identityCaPem: string | Buffer;
+  };
+  luyca?: {
+    revocationPubkeyBase64: string;
+    revocationCachePath: string;
+    trustDomain?: string;
+    webhookToken?: string;
+    revocationsPollUrl?: string;
+    pollRootCaPem?: string | Buffer;
+    pollIntervalMs?: number;
+  };
+}
+
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+  '.txt': 'text/plain; charset=utf-8',
+};
+
+function fetchTextWithCa(urlStr: string, caPem?: string | Buffer): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(urlStr);
+    const req = httpsRequest(
+      parsed,
+      {
+        method: 'GET',
+        timeout: 10_000,
+        ...(caPem ? { ca: caPem } : {}),
+      },
+      res => {
+        if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
+          res.resume();
+          reject(new Error(`HTTP ${res.statusCode ?? 0}`));
+          return;
+        }
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+      },
+    );
+    req.on('timeout', () => {
+      req.destroy(new Error('Request timed out'));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+export interface RunningLuyPageNodeServer {
+  server: HttpServer | HttpsServer;
+  sqliteDb: SqliteD1Database;
+  luycaGuard?: RevocationGuard;
+  port: number;
+  close: () => Promise<void>;
+}
+
+export async function startLuyPageNodeServer(
+  config: LuyPageNodeServerConfig,
+): Promise<RunningLuyPageNodeServer> {
+  if (config.authMode === 'local' && !['127.0.0.1', 'localhost', '::1'].includes(config.host)) {
+    throw new Error(
+      `Refusing to bind unauthenticated local mode to non-loopback host "${config.host}". Use authMode="mtls" for VPS exposure.`,
+    );
+  }
+  if (config.authMode === 'mtls' && (!config.tls || !config.luyca)) {
+    throw new Error('authMode="mtls" requires both TLS certificates and LuyCA revocation guard configuration.');
+  }
+
+  const sqliteDb = new SqliteD1Database(config.dbPath);
+  sqliteDb.applyMigrations(config.migrationsDir);
+
+  let luycaGuard: RevocationGuard | undefined;
+  if (config.luyca) {
+    luycaGuard = new RevocationGuard({
+      trustedPublicKeyBase64: config.luyca.revocationPubkeyBase64,
+      cacheFilePath: config.luyca.revocationCachePath,
+      trustDomain: config.luyca.trustDomain,
+    });
+    await luycaGuard.loadFromDisk();
+  }
+
+  let resolvedOrigin = config.appOrigin;
+
+  const authMiddleware = createNodeAuthMiddleware(
+    () => sqliteDb.asD1(),
+    () => resolvedOrigin,
+    {
+      mode: config.authMode,
+      ownerDisplayName: config.ownerDisplayName,
+      luycaGuard,
+      webhookToken: config.luyca?.webhookToken,
+    },
+  );
+
+  const app = createApp(authMiddleware, {
+    registerPublicRoutes: hono =>
+      registerNodePublicRoutes(hono, {
+        mode: config.authMode,
+        luycaGuard,
+        webhookToken: config.luyca?.webhookToken,
+      }),
+  });
+
+  // Static SPA asset hosting for production self-hosted VPS deployment
+  const staticRoot = path.resolve(config.staticDir);
+  if (existsSync(staticRoot)) {
+    app.get('*', c => {
+      if (c.req.path.startsWith('/api/')) {
+        return c.notFound();
+      }
+      const relative = c.req.path === '/' ? 'index.html' : c.req.path.replace(/^\/+/, '');
+      const candidate = path.resolve(staticRoot, relative);
+      if (!candidate.startsWith(staticRoot + path.sep) && candidate !== staticRoot) {
+        return c.text('Forbidden', 403);
+      }
+
+      let fileToServe = candidate;
+      let isImmutableAsset = c.req.path.startsWith('/assets/');
+      if (!existsSync(fileToServe) || !statSync(fileToServe).isFile()) {
+        // SPA fallback for client-side routes (/w/ops, /todos, etc.)
+        if (path.extname(relative) !== '') {
+          return c.text('Not Found', 404);
+        }
+        fileToServe = path.join(staticRoot, 'index.html');
+        isImmutableAsset = false;
+        if (!existsSync(fileToServe)) {
+          return c.text('Frontend build not found. Run `pnpm build` first.', 404);
+        }
+      }
+
+      const ext = path.extname(fileToServe).toLowerCase();
+      const contentType = MIME_TYPES[ext] ?? 'application/octet-stream';
+      const body = readFileSync(fileToServe);
+      return new Response(body, {
+        status: 200,
+        headers: {
+          'Content-Type': contentType,
+          'Cache-Control': isImmutableAsset ? 'public, max-age=31536000, immutable' : 'no-cache',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      });
+    });
+  }
+
+  const server =
+    config.authMode === 'mtls' && config.tls
+      ? createAdaptorServer({
+          fetch: app.fetch,
+          createServer: createHttpsServer,
+          serverOptions: {
+            cert: config.tls.certPem,
+            key: config.tls.keyPem,
+            ca: config.tls.identityCaPem,
+            requestCert: true,
+            // Handshake accepts socket so exempt endpoints (/api/luyca/revocations) and structured
+            // 403 JSON errors work cleanly; mtls-auth strictly verifies socket.authorized === true.
+            rejectUnauthorized: false,
+            minVersion: 'TLSv1.3',
+          },
+        })
+      : createAdaptorServer({
+          fetch: app.fetch,
+          createServer: createHttpServer,
+        });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(config.port, config.host, () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
+
+  const addr = server.address();
+  const actualPort = typeof addr === 'object' && addr ? addr.port : config.port;
+  if (!resolvedOrigin) {
+    const proto = config.authMode === 'mtls' ? 'https' : 'http';
+    resolvedOrigin = `${proto}://${config.host}:${actualPort}`;
+  }
+
+  // Optional 60s background LuyCA revocation polling fallback
+  let pollTimer: NodeJS.Timeout | null = null;
+  if (luycaGuard && config.luyca?.revocationsPollUrl) {
+    const pollUrl = config.luyca.revocationsPollUrl;
+    const pollCa = config.luyca.pollRootCaPem;
+    const intervalMs = config.luyca.pollIntervalMs ?? 60_000;
+    const pollOnce = async () => {
+      try {
+        const raw = await fetchTextWithCa(pollUrl, pollCa);
+        await luycaGuard.ingestEnvelope(raw);
+      } catch (err) {
+        console.warn(
+          JSON.stringify({
+            event: 'luyca_revocation_poll_failed',
+            message: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      }
+    };
+    void pollOnce();
+    pollTimer = setInterval(() => void pollOnce(), intervalMs);
+    pollTimer.unref();
+  }
+
+  const close = async () => {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    sqliteDb.close();
+  };
+
+  return {
+    server: server as HttpServer | HttpsServer,
+    sqliteDb,
+    luycaGuard,
+    port: actualPort,
+    close,
+  };
+}
+
+export function loadConfigFromEnv(env: NodeJS.ProcessEnv = process.env): LuyPageNodeServerConfig {
+  const authMode = (env.LUYPAGE_AUTH_MODE ?? 'mtls') === 'local' ? 'local' : 'mtls';
+  const host = env.LUYPAGE_HOST ?? (authMode === 'local' ? '127.0.0.1' : '0.0.0.0');
+  const port = Number(env.LUYPAGE_PORT ?? 5890);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error(`Invalid LUYPAGE_PORT: ${env.LUYPAGE_PORT}`);
+  }
+
+  const dataDir = path.resolve(env.LUYPAGE_DATA_DIR ?? './data');
+  const dbPath = env.LUYPAGE_DB_PATH ?? path.join(dataDir, 'luypage.db');
+  const migrationsDir = path.resolve(env.LUYPAGE_MIGRATIONS_DIR ?? './packages/persistence/migrations');
+  const staticDir = path.resolve(env.LUYPAGE_STATIC_DIR ?? './apps/web/dist');
+  const appOrigin = env.APP_ORIGIN ?? (authMode === 'local' ? `http://${host}:${port}` : '');
+  const ownerDisplayName = env.LUYPAGE_OWNER_NAME ?? '运阳';
+
+  if (authMode === 'local') {
+    return {
+      host,
+      port,
+      authMode,
+      appOrigin,
+      ownerDisplayName,
+      dbPath,
+      migrationsDir,
+      staticDir,
+    };
+  }
+
+  if (!appOrigin) {
+    throw new Error('APP_ORIGIN (e.g. https://page.int.lyuy.top) is required when LUYPAGE_AUTH_MODE=mtls');
+  }
+  const certPath = env.LUYPAGE_TLS_CERT_PATH;
+  const keyPath = env.LUYPAGE_TLS_KEY_PATH;
+  const identityCaPath = env.LUYPAGE_IDENTITY_CA_PATH;
+  const revocationPubkey = env.LUYCA_REVOCATION_PUBKEY;
+  if (!certPath || !keyPath || !identityCaPath || !revocationPubkey) {
+    throw new Error(
+      'Missing required mTLS settings: LUYPAGE_TLS_CERT_PATH, LUYPAGE_TLS_KEY_PATH, LUYPAGE_IDENTITY_CA_PATH, LUYCA_REVOCATION_PUBKEY',
+    );
+  }
+
+  return {
+    host,
+    port,
+    authMode: 'mtls',
+    appOrigin,
+    ownerDisplayName,
+    dbPath,
+    migrationsDir,
+    staticDir,
+    tls: {
+      certPem: readFileSync(certPath),
+      keyPem: readFileSync(keyPath),
+      identityCaPem: readFileSync(identityCaPath),
+    },
+    luyca: {
+      revocationPubkeyBase64: revocationPubkey,
+      revocationCachePath: env.LUYCA_REVOCATION_CACHE_PATH ?? path.join(dataDir, 'luyca-revocations.json'),
+      trustDomain: env.LUYCA_TRUST_DOMAIN ?? 'luyca.internal',
+      webhookToken: env.LUYCA_WEBHOOK_TOKEN,
+      revocationsPollUrl: env.LUYCA_REVOCATIONS_URL,
+      pollRootCaPem: env.LUYCA_TLS_ROOT_CA_PATH ? readFileSync(env.LUYCA_TLS_ROOT_CA_PATH) : undefined,
+    },
+  };
+}

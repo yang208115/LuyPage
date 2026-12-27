@@ -2,7 +2,15 @@ import { DEFAULT_TILE_APPEARANCE, type TileAppearance } from './tile-appearance'
 import type { HomepageLayout, HomepageDevice } from './homepage-layout';
 import type { WeatherLocation } from './weather';
 export type Id = string;
-export interface Session { user: { id: Id; displayName: string }; local: boolean; loginUrl: string; logoutUrl: string }
+export interface Session {
+  user: { id: Id; displayName: string };
+  local: boolean;
+  loginUrl: string;
+  logoutUrl: string;
+  authMode?: 'local' | 'cloudflare-access' | 'mtls';
+  spiffeId?: string;
+  role?: string;
+}
 export interface IconChoice { type: 'auto' | 'builtin'; key: string | null }
 export const WALLPAPER_IDS = ['sunset-fields', 'blue-lake', 'night-forest'] as const;
 export const SEARCH_PROVIDERS = ['bing', 'baidu', 'google', 'bookmarks'] as const;

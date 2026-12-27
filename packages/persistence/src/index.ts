@@ -9,3 +9,15 @@ export { importBookmarks, exportBookmarks } from './transfers';
 export { saveHomepageLayout } from './homepage-layout';
 export { getAiSettings, getAiCredentials, saveAiSettings, deleteAiSettings, loadAiOrganizeContext, applyAiOrganization } from './ai';
 export { listMemos, findMemo, memoDto, createMemo, updateMemo, deleteMemo } from './memos';
+export { listTodos, findTodo, todoDto, createTodo, updateTodo, deleteTodo, clearCompletedTodos } from './todos';
+export {
+  ensureDefaultWorkspace,
+  listWorkspaces,
+  getWorkspaceBootstrap,
+  createWorkspace,
+  updateWorkspace,
+  reorderWorkspaces,
+  saveWorkspaceLayout,
+  deleteWorkspace,
+  searchGlobalWorkspace,
+} from './workspaces';

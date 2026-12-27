@@ -20,25 +20,30 @@ function formatShortTime(iso: string): string {
 
 export function MemoCard({
   editing,
+  title: customTitle,
+  onlyPinned = false,
   onOpenAll,
   onCreate,
   onSelect,
 }: {
   editing: boolean;
+  title?: string;
+  onlyPinned?: boolean;
   onOpenAll: () => void;
   onCreate: () => void;
   onSelect: (memo: Memo) => void;
 }) {
-  const query = useHomepageMemos();
+  const query = useHomepageMemos(onlyPinned);
   const memos = query.data?.items ?? [];
   const total = query.data?.total ?? 0;
+  const heading = customTitle?.trim() || (onlyPinned ? '置顶备忘录' : '备忘录');
 
   return (
-    <section className="home-memo home-tile glass-surface" aria-label="备忘录">
+    <section className="home-memo home-tile glass-surface" aria-label={heading}>
       <header>
         <div className="home-memo-title">
           <StickyNote size={15} className="shrink-0 text-amber-500" />
-          <h2>备忘录</h2>
+          <h2>{heading}</h2>
           {total > 0 && <span className="home-memo-count tabular-nums">{total}</span>}
         </div>
         <div className="flex items-center gap-1">
@@ -66,7 +71,11 @@ export function MemoCard({
         <p className="home-memo-status" role="status">正在读取备忘录…</p>
       ) : !query.error && !memos.length ? (
         <div className="home-memo-empty">
-          <p>随手记下灵感、待办或常用片段，支持 Markdown 预览。</p>
+          <p>
+            {onlyPinned
+              ? '还没有置顶的备忘录，可将重要排障记录或笔记置顶显示在这里。'
+              : '随手记下灵感、配置或常用片段，支持 Markdown 预览。'}
+          </p>
           <button type="button" disabled={editing} onClick={onCreate}>
             <Plus size={14} />
             写第一条备忘录
@@ -75,7 +84,7 @@ export function MemoCard({
       ) : (
         <div className="home-memo-list">
           {memos.map(memo => {
-            const title = memoDisplayTitle(memo);
+            const itemTitle = memoDisplayTitle(memo);
             const excerpt = memoExcerpt(memo.content, 88);
             return (
               <button
@@ -88,7 +97,7 @@ export function MemoCard({
                 <div className="home-memo-item-head">
                   <span className="home-memo-item-title">
                     {memo.pinned && <Pin size={12} className="shrink-0 text-amber-500" aria-label="已置顶" />}
-                    <span>{title}</span>
+                    <span>{itemTitle}</span>
                   </span>
                   <time dateTime={memo.updatedAt}>{formatShortTime(memo.updatedAt)}</time>
                 </div>

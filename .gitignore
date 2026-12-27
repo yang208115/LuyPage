@@ -4,7 +4,10 @@ dist/
 .env*
 .dev.vars*
 !.env.example
+!.env.vps.example
 !.dev.vars.example
+/data/
+/certs/
 playwright-report/
 test-results/
 coverage/

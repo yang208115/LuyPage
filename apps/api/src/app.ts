@@ -10,8 +10,14 @@ import { registerIconRoutes } from './icons';
 import { registerWeatherRoutes } from './weather';
 import { registerAiRoutes } from './ai';
 import { registerMemoRoutes } from './memos';
+import { registerTodoRoutes } from './todos';
+import { registerWorkspaceRoutes } from './workspaces';
 
-export function createApp(auth: MiddlewareHandler<AppEnv>) {
+export interface CreateAppOptions {
+  registerPublicRoutes?: (app: Hono<AppEnv>) => void;
+}
+
+export function createApp(auth: MiddlewareHandler<AppEnv>, options?: CreateAppOptions) {
   const app = new Hono<AppEnv>();
   app.use('*', secureHeaders({ referrerPolicy: 'no-referrer' }));
   app.use('/api/*', async (c, next) => {
@@ -20,6 +26,7 @@ export function createApp(auth: MiddlewareHandler<AppEnv>) {
     c.header('X-Request-Id', c.get('requestId'));
     await next();
   });
+  options?.registerPublicRoutes?.(app);
   app.use('/api/*', auth);
   app.use('/api/*', (c, next) => bodyLimit({ maxSize: c.req.path === '/api/imports' ? MAX_TRANSFER_BYTES + 1024 : 1_048_576, onError: () => { throw new AppError('PAYLOAD_TOO_LARGE', '请求超过大小限制，请减少本次操作数量。', 413); } })(c, next));
   app.use('/api/*', async (c, next) => {
@@ -30,12 +37,27 @@ export function createApp(auth: MiddlewareHandler<AppEnv>) {
     }
     await next();
   });
-  app.get('/api/session', c => c.json({ user: { id: c.get('ownerId'), displayName: c.get('displayName') }, local: c.get('isLocal'), loginUrl: '/', logoutUrl: c.get('isLocal') ? '/' : '/cdn-cgi/access/logout' } satisfies Session));
+  app.get('/api/session', c => {
+    const authMode = c.get('authMode');
+    const spiffeId = c.get('spiffeId');
+    const role = c.get('role');
+    return c.json({
+      user: { id: c.get('ownerId'), displayName: c.get('displayName') },
+      local: c.get('isLocal'),
+      loginUrl: '/',
+      logoutUrl: c.get('isLocal') || authMode === 'mtls' ? '/' : '/cdn-cgi/access/logout',
+      ...(authMode ? { authMode } : {}),
+      ...(spiffeId ? { spiffeId } : {}),
+      ...(role ? { role } : {}),
+    } satisfies Session);
+  });
   registerRoutes(app);
   registerIconRoutes(app);
   registerWeatherRoutes(app);
   registerAiRoutes(app);
   registerMemoRoutes(app);
+  registerTodoRoutes(app);
+  registerWorkspaceRoutes(app);
   registerTransferRoutes(app);
   app.notFound(c => c.json({ error: { code: 'NOT_FOUND', message: '请求的资源不存在。', requestId: c.get('requestId') ?? crypto.randomUUID() } }, 404));
   app.onError((error, c) => {

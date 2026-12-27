@@ -7,3 +7,5 @@ export * from './tile-appearance';
 export * from './weather';
 export * from './ai';
 export * from './memos';
+export * from './todos';
+export * from './workspaces';

@@ -1,7 +1,21 @@
 import { useState, type ReactNode } from 'react';
 import {
-  ChevronLeft, ChevronRight, Home, LayoutGrid, Plus, Search, Settings2, SlidersHorizontal, Star, StickyNote, Trash2,
+  CheckSquare,
+  ChevronLeft,
+  ChevronRight,
+  Home,
+  Layers,
+  LayoutGrid,
+  Plus,
+  Search,
+  Settings2,
+  SlidersHorizontal,
+  Star,
+  StickyNote,
+  Trash2,
 } from 'lucide-react';
+import type { WorkspaceIconKey } from '@luypage/contracts';
+import { WORKSPACE_ICON_MAP } from '@/widgets/registry';
 import { Button } from '@/components/ui/button';
 import { Kbd } from '@/components/ui/kbd';
 import { groupAccentColor } from '@/lib/group-color';
@@ -50,12 +64,22 @@ export interface SidebarTagItem {
   onClick: () => void;
 }
 
+export interface SidebarWorkspaceItem {
+  id: string;
+  name: string;
+  icon: WorkspaceIconKey;
+  active: boolean;
+  onClick: () => void;
+}
+
 interface WorkspaceSidebarBaseProps {
   collapsed?: boolean;
   onToggleCollapse?: () => void;
   inDrawer?: boolean;
   displayName: string;
   isLocal: boolean;
+  authMode?: 'local' | 'cloudflare-access' | 'mtls';
+  pendingTodosCount?: number;
   onOpenCommandPalette: () => void;
   onBrandClick: () => void;
   groups: SidebarGroupItem[];
@@ -63,11 +87,14 @@ interface WorkspaceSidebarBaseProps {
 
 export interface HomepageSidebarProps extends WorkspaceSidebarBaseProps {
   variant: 'homepage';
+  workspaces?: SidebarWorkspaceItem[];
+  onCreateWorkspace?: () => void;
   layoutEditing: boolean;
   layoutDisabled: boolean;
   settingsDisabled: boolean;
   onLibrary: () => void;
   onMemos: () => void;
+  onTodos: () => void;
   onTrash?: () => void;
   onBeginLayout: () => void;
   onAdd: () => void;
@@ -77,13 +104,14 @@ export interface HomepageSidebarProps extends WorkspaceSidebarBaseProps {
 
 export interface LibrarySidebarProps extends WorkspaceSidebarBaseProps {
   variant: 'workspace';
-  activeNav: 'all' | 'pinned' | 'trash' | 'memos' | 'filtered';
+  activeNav: 'all' | 'pinned' | 'trash' | 'memos' | 'todos' | 'filtered';
   counts?: { active: number; pinned: number; trash: number };
   tags: SidebarTagItem[];
   onHome: () => void;
   onAll: () => void;
   onPinned: () => void;
   onMemos: () => void;
+  onTodos: () => void;
   onTrash: () => void;
   onAdd?: () => void;
   onManageGroups: () => void;
@@ -136,7 +164,13 @@ function SidebarNavButton({
         collapsed && (collapsedLabel ? 'justify-start gap-1.5 px-2' : 'justify-center px-0'),
       )}
     >
-      <span className={cn('flex size-4.5 shrink-0 items-center justify-center', collapsed && collapsedLabel && 'size-3', active && 'text-primary')}>
+      <span
+        className={cn(
+          'flex size-4.5 shrink-0 items-center justify-center',
+          collapsed && collapsedLabel && 'size-3',
+          active && 'text-primary',
+        )}
+      >
         {icon}
       </span>
       {collapsed ? (
@@ -148,7 +182,11 @@ function SidebarNavButton({
       ) : (
         <>
           <span className="min-w-0 flex-1 truncate">{label}</span>
-          {kbd && <Kbd aria-hidden="true" className="ml-auto text-[11px]">{kbd}</Kbd>}
+          {kbd && (
+            <Kbd aria-hidden="true" className="ml-auto text-[11px]">
+              {kbd}
+            </Kbd>
+          )}
           {badge !== undefined && (
             <span className="ml-auto rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium tabular-nums text-muted-foreground">
               {badge}
@@ -162,11 +200,22 @@ function SidebarNavButton({
 
 export function WorkspaceSidebarContent(props: WorkspaceSidebarProps) {
   const collapsed = !!props.collapsed && !props.inDrawer;
+  const authSubtitle =
+    props.authMode === 'mtls'
+      ? 'LuyCA mTLS 工作台'
+      : props.isLocal
+        ? '本地工作台'
+        : '个人私有工作台';
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-1">
-      {/* Brand + Collapse Toggle (matches prototype .br) */}
-      <div className={cn('flex items-center gap-2.5 px-1.5 pt-1 pb-2.5', collapsed && 'justify-between gap-1.5 px-0.5')}>
+      {/* Brand + Collapse Toggle */}
+      <div
+        className={cn(
+          'flex items-center gap-2.5 px-1.5 pt-1 pb-2.5',
+          collapsed && 'justify-between gap-1.5 px-0.5',
+        )}
+      >
         <button
           type="button"
           aria-label={props.variant === 'homepage' ? 'LuyPage 主页' : 'LuyPage 工作台'}
@@ -204,7 +253,7 @@ export function WorkspaceSidebarContent(props: WorkspaceSidebarProps) {
       {/* Quick Search / Command Palette Trigger */}
       <SidebarNavButton
         icon={<Search className="size-4" />}
-        label="快速搜索"
+        label="快速搜索与命令"
         kbd="⌘K"
         ariaLabel="打开快速命令面板"
         title="快速跳转与命令 (⌘K)"
@@ -212,25 +261,87 @@ export function WorkspaceSidebarContent(props: WorkspaceSidebarProps) {
         onClick={props.onOpenCommandPalette}
       />
 
+      {/* Workspaces Switcher Section on Homepage */}
+      {props.variant === 'homepage' && props.workspaces && props.workspaces.length > 0 && (
+        <section className="mt-1 flex flex-col gap-0.5">
+          {!collapsed && (
+            <div className="flex items-center justify-between px-3 pt-1 pb-0.5">
+              <span className="text-xs font-medium text-muted-foreground">工作空间</span>
+              {props.onCreateWorkspace && (
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  className="size-6 rounded-md text-muted-foreground"
+                  aria-label="新建工作空间"
+                  disabled={props.layoutEditing}
+                  onClick={props.onCreateWorkspace}
+                >
+                  <Plus className="size-3.5" />
+                </Button>
+              )}
+            </div>
+          )}
+          <nav aria-label="工作空间列表" className="flex flex-col gap-0.5">
+            {props.workspaces.map((ws, idx) => {
+              const Icon = WORKSPACE_ICON_MAP[ws.icon] ?? Layers;
+              return (
+                <SidebarNavButton
+                  key={ws.id}
+                  icon={<Icon className="size-4" />}
+                  label={ws.name}
+                  kbd={idx < 9 ? `⌥${idx + 1}` : undefined}
+                  active={ws.active}
+                  ariaCurrent={ws.active ? 'page' : undefined}
+                  collapsed={collapsed}
+                  onClick={ws.onClick}
+                />
+              );
+            })}
+          </nav>
+        </section>
+      )}
+
       {/* Primary Navigation */}
-      <nav aria-label={props.variant === 'homepage' ? '主页导航' : '主要导航'} className="flex flex-col gap-0.5">
+      <nav
+        aria-label={props.variant === 'homepage' ? '主页导航' : '主要导航'}
+        className="mt-1 flex flex-col gap-0.5"
+      >
+        {!collapsed && props.variant === 'homepage' && (
+          <div className="px-3 pt-1 pb-0.5">
+            <span className="text-xs font-medium text-muted-foreground">内置应用</span>
+          </div>
+        )}
         {props.variant === 'homepage' ? (
           <>
-            <SidebarNavButton
-              icon={<Home className="size-4" />}
-              label="起始主页"
-              ariaLabel="主页"
-              ariaCurrent="page"
-              active
-              collapsed={collapsed}
-              onClick={props.onBrandClick}
-            />
+            {(!props.workspaces || props.workspaces.length === 0) && (
+              <SidebarNavButton
+                icon={<Home className="size-4" />}
+                label="工作台主页"
+                ariaLabel="主页"
+                ariaCurrent="page"
+                active
+                collapsed={collapsed}
+                onClick={props.onBrandClick}
+              />
+            )}
             <SidebarNavButton
               icon={<LayoutGrid className="size-4" />}
               label="收藏管理"
               ariaLabel="收藏管理"
               collapsed={collapsed}
               onClick={props.onLibrary}
+            />
+            <SidebarNavButton
+              icon={<CheckSquare className="size-4" />}
+              label="待办事项"
+              ariaLabel="待办事项"
+              badge={
+                props.pendingTodosCount && props.pendingTodosCount > 0
+                  ? props.pendingTodosCount
+                  : undefined
+              }
+              collapsed={collapsed}
+              onClick={props.onTodos}
             />
             <SidebarNavButton
               icon={<StickyNote className="size-4" />}
@@ -253,7 +364,7 @@ export function WorkspaceSidebarContent(props: WorkspaceSidebarProps) {
           <>
             <SidebarNavButton
               icon={<Home className="size-4" />}
-              label="起始主页"
+              label="工作台桌面"
               collapsed={collapsed}
               onClick={props.onHome}
             />
@@ -272,6 +383,19 @@ export function WorkspaceSidebarContent(props: WorkspaceSidebarProps) {
               active={props.activeNav === 'pinned'}
               collapsed={collapsed}
               onClick={props.onPinned}
+            />
+            <SidebarNavButton
+              icon={<CheckSquare className="size-4" />}
+              label="待办事项"
+              ariaLabel="待办事项"
+              badge={
+                props.pendingTodosCount && props.pendingTodosCount > 0
+                  ? props.pendingTodosCount
+                  : undefined
+              }
+              active={props.activeNav === 'todos'}
+              collapsed={collapsed}
+              onClick={props.onTodos}
             />
             <SidebarNavButton
               icon={<StickyNote className="size-4" />}
@@ -312,7 +436,10 @@ export function WorkspaceSidebarContent(props: WorkspaceSidebarProps) {
               )}
             </div>
           )}
-          <nav aria-label={props.variant === 'homepage' ? '主页分组' : '分组导航'} className="flex flex-col gap-0.5">
+          <nav
+            aria-label={props.variant === 'homepage' ? '主页分组' : '分组导航'}
+            className="flex flex-col gap-0.5"
+          >
             {props.groups.map(group => {
               const color = groupAccentColor(group.id ?? 'ungrouped');
               return (
@@ -320,7 +447,7 @@ export function WorkspaceSidebarContent(props: WorkspaceSidebarProps) {
                   key={group.id ?? 'ungrouped'}
                   icon={
                     <span
-                      className={cn('rounded-full shrink-0', collapsed ? 'size-[7px]' : 'size-[9px]')}
+                      className={cn('shrink-0 rounded-full', collapsed ? 'size-[7px]' : 'size-[9px]')}
                       style={{
                         backgroundColor: color,
                         boxShadow: `0 0 0 ${collapsed ? '2px' : '3px'} color-mix(in srgb, ${color} 18%, transparent)`,
@@ -389,7 +516,7 @@ export function WorkspaceSidebarContent(props: WorkspaceSidebarProps) {
         )}
       </div>
 
-      {/* Bottom Utility Actions + Profile (matches prototype sidebar bottom) */}
+      {/* Bottom Utility Actions + Profile */}
       <div className="mt-auto flex flex-col gap-1 pt-2">
         {(props.variant === 'homepage' || props.onAdd) && (
           <Button
@@ -451,7 +578,7 @@ export function WorkspaceSidebarContent(props: WorkspaceSidebarProps) {
                 {props.displayName}
               </span>
               <span className="block truncate text-[11px] text-muted-foreground">
-                {props.isLocal ? '本地空间' : '私有空间'}
+                {authSubtitle}
               </span>
             </span>
           )}

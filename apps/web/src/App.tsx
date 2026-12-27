@@ -5,10 +5,11 @@ import {
 } from 'lucide-react';
 import {
   MAX_LAYOUT_OPERATIONS, type AiOrganizeScope, type Bookmark, type HomepageShortcut, type LayoutIndex, type LayoutOperation,
-  type LayoutPreferences, type MutationResult,
+  type LayoutPreferences, type MutationResult, type Todo,
 } from '@luypage/contracts';
+import { useQueryClient } from '@tanstack/react-query';
 import { ApiError, useCommand } from './api';
-import { useBookmarks, useWorkspace } from './data';
+import { localTodayIso, useBookmarks, useWorkspace } from './data';
 import { useSession, SessionNotice } from './session';
 import { asQuery, emptyNavigation, hasFilters, useNavigation } from './NavigationState';
 import { beginLayout, layoutChanged, moveInDraft, preferencesInDraft, type LayoutDraft } from './layout';
@@ -20,6 +21,7 @@ import { CollectionManager } from './CollectionManager';
 import { Settings } from './Settings';
 import { HomePage } from './HomePage';
 import { MemosPage } from './MemosPage';
+import { TodosPage } from './TodosPage';
 import type { BookmarkMenuAction } from './bookmark-context-menu';
 import { ConfirmDialog, EmptyState, ErrorNotice, LoadingCards, Modal, safeWebsite, useBeforeUnload, type Confirmation } from './ui';
 import { DesktopSidebar, WorkspaceSidebarContent, useSidebarCollapsed } from '@/components/WorkspaceSidebar';
@@ -36,6 +38,7 @@ import { cn } from '@/lib/utils';
 export function App() {
   useGlassPointerHighlight();
   const { session, send, expired } = useSession();
+  const queryClient = useQueryClient();
   const command = useCommand(send);
   const layoutCommand = useCommand(send);
   const { collapsed: sidebarCollapsed, toggle: toggleSidebar } = useSidebarCollapsed();
@@ -75,12 +78,26 @@ export function App() {
   const { state: nav, navigate } = useNavigation(leaveLayout);
   const isHomepage = nav.view === 'home';
   const isMemos = nav.view === 'memos';
+  const isTodos = nav.view === 'todos';
 
   useEffect(() => {
-    document.title = `LuyPage · ${nav.view === 'home' ? '私有视觉收藏夹' : nav.view === 'memos' ? '备忘录' : nav.view === 'trash' ? '回收站' : '收藏管理'}`;
+    document.title = `LuyPage · ${
+      nav.view === 'home'
+        ? '个人工作台'
+        : nav.view === 'memos'
+          ? '备忘录'
+          : nav.view === 'todos'
+            ? '待办事项'
+            : nav.view === 'trash'
+              ? '回收站'
+              : '收藏管理'
+    }`;
   }, [nav.view]);
 
-  const { bootstrap, layout, refresh, freshLayout } = useWorkspace(!isHomepage || !!editor || !!manager || settings, !isHomepage && !isMemos);
+  const { bootstrap, layout, refresh, freshLayout } = useWorkspace(
+    !isHomepage || !!editor || !!manager || settings,
+    !isHomepage && !isMemos && !isTodos,
+  );
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -120,8 +137,8 @@ export function App() {
   const filters = useMemo(() => asQuery(nav), [nav]);
   const filtered = hasFilters(nav);
   const trash = nav.view === 'trash';
-  const bookmarks = useBookmarks(filters, trash, !isHomepage && !isMemos);
-  const pinned = useBookmarks({ pinned: true, sort: 'manual' }, false, !isHomepage && !isMemos && !trash && !filtered);
+  const bookmarks = useBookmarks(filters, trash, !isHomepage && !isMemos && !isTodos);
+  const pinned = useBookmarks({ pinned: true, sort: 'manual' }, false, !isHomepage && !isMemos && !isTodos && !trash && !filtered);
   const loaded = useMemo(
     () => [...new Map((bookmarks.data?.pages.flatMap(page => page.items) ?? []).map(item => [item.id, item])).values()],
     [bookmarks.data],
@@ -490,8 +507,11 @@ export function App() {
     return (
       <>
         <HomePage
+          workspaceSlug={nav.workspace}
+          onSelectWorkspace={slug => navigateTo({ ...emptyNavigation, view: 'home', workspace: slug })}
           onLibrary={(groupId, q) => navigateTo({ ...emptyNavigation, groupId: groupId ?? '', q: q ?? '' })}
-          onMemos={() => navigateTo({ ...emptyNavigation, view: 'memos' })}
+          onMemos={q => navigateTo({ ...emptyNavigation, view: 'memos', q: q ?? '' })}
+          onTodos={q => navigateTo({ ...emptyNavigation, view: 'todos', q: q ?? '' })}
           onTrash={() => navigateTo({ ...emptyNavigation, view: 'trash' })}
           onAdd={add}
           onAccount={() => setSettings(true)}
@@ -536,17 +556,23 @@ export function App() {
     onToggleCollapse: toggleSidebar,
     displayName: session.user.displayName,
     isLocal: session.local,
+    authMode: session.authMode,
     onOpenCommandPalette: () => {
       setMobileMenu(false);
       setPaletteOpen(true);
     },
-    onBrandClick: () => navigateTo({ ...emptyNavigation }),
-    activeNav: (isMemos ? 'memos' : trash ? 'trash' : nav.pinned === true && !nav.q && !nav.groupId && !nav.tagIds.length ? 'pinned' : !trash && !filtered ? 'all' : 'filtered') as
-      | 'all'
-      | 'pinned'
-      | 'trash'
-      | 'memos'
-      | 'filtered',
+    onBrandClick: () => navigateTo({ ...emptyNavigation, view: 'home' }),
+    activeNav: (isTodos
+      ? 'todos'
+      : isMemos
+        ? 'memos'
+        : trash
+          ? 'trash'
+          : nav.pinned === true && !nav.q && !nav.groupId && !nav.tagIds.length
+            ? 'pinned'
+            : !trash && !filtered
+              ? 'all'
+              : 'filtered') as 'all' | 'pinned' | 'trash' | 'memos' | 'todos' | 'filtered',
     counts: data?.counts,
     groups: sidebarGroups,
     tags: tags.map(tag => ({
@@ -562,6 +588,7 @@ export function App() {
     onAll: () => navigateTo({ ...emptyNavigation }),
     onPinned: () => navigateTo({ ...emptyNavigation, pinned: true }),
     onMemos: () => navigateTo({ ...emptyNavigation, view: 'memos' }),
+    onTodos: () => navigateTo({ ...emptyNavigation, view: 'todos' }),
     onTrash: () => navigateTo({ ...emptyNavigation, view: 'trash' }),
     onAdd: () => add(nav.groupId && nav.groupId !== 'ungrouped' ? nav.groupId : null),
     onManageGroups: () => openManager('groups'),
@@ -598,6 +625,14 @@ export function App() {
       icon: COMMAND_ICONS.pinned,
       keywords: 'pinned 常用',
       run: () => navigateTo({ ...emptyNavigation, pinned: true }),
+    },
+    {
+      id: 'nav:todos',
+      group: '视图导航',
+      label: '待办事项',
+      icon: COMMAND_ICONS.todo,
+      keywords: 'todo task 待办 任务 清单',
+      run: () => navigateTo({ ...emptyNavigation, view: 'todos' }),
     },
     {
       id: 'nav:memos',
@@ -716,7 +751,13 @@ export function App() {
         <div className="mx-auto flex max-w-[1080px] flex-col gap-5 px-4 py-5 md:px-6 md:py-7">
           <SessionNotice />
 
-          {isMemos ? (
+          {isTodos ? (
+            <TodosPage
+              initialQuery={nav.q}
+              onOpenCommandPalette={() => setPaletteOpen(true)}
+              onNotify={notify}
+            />
+          ) : isMemos ? (
             <MemosPage
               initialQuery={nav.q}
               onOpenCommandPalette={() => setPaletteOpen(true)}
@@ -1207,7 +1248,26 @@ export function App() {
         </div>
       </main>
 
-      <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} entries={commandEntries} />
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        entries={commandEntries}
+        onOpenMemos={q => navigateTo({ ...emptyNavigation, view: 'memos', q: q ?? '' })}
+        onOpenTodos={q => navigateTo({ ...emptyNavigation, view: 'todos', q: q ?? '' })}
+        onQuickCreateTodo={async todoTitle => {
+          await command.execute<MutationResult<Todo>>('/api/todos', 'POST', {
+            title: todoTitle,
+            note: '',
+            priority: 'normal',
+            dueDate: localTodayIso(),
+            pinned: false,
+          });
+          void queryClient.invalidateQueries({ queryKey: ['private', session.user.id, 'todos'] });
+          void queryClient.invalidateQueries({ queryKey: ['private', session.user.id, 'workspace-bootstrap'] });
+          void queryClient.invalidateQueries({ queryKey: ['private', session.user.id, 'global-search'] });
+          notify(`已添加待办：「${todoTitle}」`);
+        }}
+      />
       {overlays}
     </div>
   );

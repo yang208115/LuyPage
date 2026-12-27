@@ -1,6 +1,6 @@
 import { desc, sql } from 'drizzle-orm';
 import { check, foreignKey, index, integer, primaryKey, sqliteTable, text, unique } from 'drizzle-orm/sqlite-core';
-import { DEFAULT_PREFERENCES, DEFAULT_HOMEPAGE_PREFERENCES, DEFAULT_HOMEPAGE_LAYOUT, type HomepageLayout, type LayoutPreferences, type HomepagePreferences } from '@luypage/contracts';
+import { DEFAULT_PREFERENCES, DEFAULT_HOMEPAGE_PREFERENCES, DEFAULT_HOMEPAGE_LAYOUT, DEFAULT_WORKSPACE_LAYOUT, type HomepageLayout, type LayoutPreferences, type HomepagePreferences, type TodoPriority, type WorkspaceIconKey, type WorkspaceLayout, type WorkspaceTemplate } from '@luypage/contracts';
 
 export const users = sqliteTable('users', {
   id: text('id').primaryKey(), createdAt: text('created_at').notNull(),
@@ -83,4 +83,56 @@ export const memos = sqliteTable('memos', {
   index('memos_list_order').on(t.ownerId, desc(t.pinned), desc(t.updatedAt), t.id),
   check('memo_pinned_boolean', sql`${t.pinned} IN (0, 1)`),
   check('memo_version_positive', sql`${t.version} > 0`),
+]);
+
+export const workspaces = sqliteTable('workspaces', {
+  ownerId: text('owner_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  id: text('id').notNull(),
+  slug: text('slug').notNull(),
+  name: text('name').notNull(),
+  nameKey: text('name_key').notNull(),
+  icon: text('icon').$type<WorkspaceIconKey>().notNull().default('home'),
+  template: text('template').$type<WorkspaceTemplate>().notNull().default('daily'),
+  position: integer('position').notNull(),
+  isDefault: integer('is_default', { mode: 'boolean' }).notNull().default(false),
+  wallpaperId: text('wallpaper_id'),
+  layoutJson: text('layout_json', { mode: 'json' }).$type<WorkspaceLayout>().notNull().default(DEFAULT_WORKSPACE_LAYOUT),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+  version: integer('version').notNull().default(1),
+}, t => [
+  primaryKey({ columns: [t.ownerId, t.id] }),
+  unique().on(t.ownerId, t.slug),
+  unique().on(t.ownerId, t.nameKey),
+  index('workspaces_order').on(t.ownerId, t.position, t.id),
+  check('workspace_position_safe', sql`${t.position} BETWEEN 0 AND 9007199254740991`),
+  check('workspace_default_boolean', sql`${t.isDefault} IN (0, 1)`),
+  check('workspace_layout_json', sql`json_valid(${t.layoutJson})`),
+  check('workspace_version_positive', sql`${t.version} > 0`),
+]);
+
+export const todos = sqliteTable('todos', {
+  ownerId: text('owner_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  id: text('id').notNull(),
+  title: text('title').notNull(),
+  note: text('note').notNull().default(''),
+  searchKey: text('search_key').notNull(),
+  priority: text('priority').$type<TodoPriority>().notNull().default('normal'),
+  dueDate: text('due_date'),
+  pinned: integer('pinned', { mode: 'boolean' }).notNull().default(false),
+  completed: integer('completed', { mode: 'boolean' }).notNull().default(false),
+  completedAt: text('completed_at'),
+  position: integer('position').notNull().default(0),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+  version: integer('version').notNull().default(1),
+}, t => [
+  primaryKey({ columns: [t.ownerId, t.id] }),
+  index('todos_pending_order').on(t.ownerId, t.completed, desc(t.pinned), t.dueDate, desc(t.updatedAt), t.id),
+  index('todos_due_date').on(t.ownerId, t.completed, t.dueDate),
+  check('todo_priority_valid', sql`${t.priority} IN ('normal', 'high')`),
+  check('todo_pinned_boolean', sql`${t.pinned} IN (0, 1)`),
+  check('todo_completed_boolean', sql`${t.completed} IN (0, 1)`),
+  check('todo_position_safe', sql`${t.position} BETWEEN 0 AND 9007199254740991`),
+  check('todo_version_positive', sql`${t.version} > 0`),
 ]);

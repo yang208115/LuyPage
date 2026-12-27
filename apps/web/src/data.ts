@@ -1,6 +1,20 @@
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect } from 'react';
-import type { AiSettings, BookmarkPage, BookmarkQuery, Bootstrap, Homepage, LayoutIndex, MemoPage, MemoQuery } from '@luypage/contracts';
+import type {
+  AiSettings,
+  BookmarkPage,
+  BookmarkQuery,
+  Bootstrap,
+  GlobalSearchResult,
+  Homepage,
+  LayoutIndex,
+  MemoPage,
+  MemoQuery,
+  TodoPage,
+  TodoQuery,
+  TodoWidgetFilter,
+  WorkspaceBootstrap,
+} from '@luypage/contracts';
 import { ApiError } from './api';
 import { useSession } from './session';
 
@@ -80,12 +94,89 @@ export function useMemos(filters: MemoQuery, enabled = true) {
   });
 }
 
-export function useHomepageMemos(enabled = true) {
+export function useHomepageMemos(onlyPinned = false, enabled = true) {
   const { session, send, expired } = useSession();
   return useQuery({
-    queryKey: ['private', session.user.id, 'memos', 'homepage'],
-    queryFn: ({ signal }) => send<MemoPage>('/api/memos?limit=6', { signal }),
+    queryKey: ['private', session.user.id, 'memos', 'homepage', onlyPinned],
+    queryFn: ({ signal }) =>
+      send<MemoPage>(`/api/memos?limit=6${onlyPinned ? '&pinned=true' : ''}`, { signal }),
     enabled: enabled && !expired,
     refetchOnWindowFocus: 'always',
+  });
+}
+
+export function localTodayIso(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function useWorkspaceBootstrap(workspaceSlug?: string) {
+  const { session, send, expired } = useSession();
+  const query = useQuery({
+    queryKey: ['private', session.user.id, 'workspace-bootstrap', workspaceSlug ?? ''],
+    queryFn: ({ signal }) => {
+      const params = new URLSearchParams();
+      if (workspaceSlug) params.set('workspace', workspaceSlug);
+      params.set('today', localTodayIso());
+      return send<WorkspaceBootstrap>(`/api/workspaces/bootstrap?${params}`, { signal });
+    },
+    enabled: !expired,
+    refetchOnWindowFocus: 'always',
+  });
+  const { refetch } = query;
+  useEffect(() => {
+    if (expired) return;
+    const onFocus = () => {
+      if (document.visibilityState === 'visible') void refetch();
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [expired, refetch]);
+  return query;
+}
+
+export function useTodos(filters: TodoQuery, enabled = true) {
+  const { session, send, expired } = useSession();
+  return useQuery({
+    queryKey: ['private', session.user.id, 'todos', filters],
+    queryFn: ({ signal }) => {
+      const params = new URLSearchParams();
+      if (filters.q) params.set('q', filters.q);
+      if (filters.status) params.set('status', filters.status);
+      if (filters.priority) params.set('priority', filters.priority);
+      params.set('today', filters.todayDate ?? localTodayIso());
+      params.set('limit', String(filters.limit ?? 100));
+      return send<TodoPage>(`/api/todos?${params}`, { signal });
+    },
+    enabled: enabled && !expired,
+    refetchOnWindowFocus: 'always',
+  });
+}
+
+export function useWidgetTodos(filter: TodoWidgetFilter = 'all', enabled = true) {
+  const query: TodoQuery =
+    filter === 'today'
+      ? { status: 'today', limit: 12 }
+      : filter === 'high'
+        ? { status: 'pending', priority: 'high', limit: 12 }
+        : { status: 'pending', limit: 12 };
+  return useTodos(query, enabled);
+}
+
+export function useGlobalSearch(q: string, enabled: boolean) {
+  const { session, send, expired } = useSession();
+  const trimmed = q.trim();
+  return useQuery({
+    queryKey: ['private', session.user.id, 'global-search', trimmed],
+    queryFn: ({ signal }) => {
+      const params = new URLSearchParams();
+      if (trimmed) params.set('q', trimmed);
+      return send<GlobalSearchResult>(`/api/search?${params}`, { signal });
+    },
+    enabled: enabled && !expired,
+    staleTime: 10_000,
   });
 }

@@ -1,11 +1,38 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type RefObject } from 'react';
 import {
-  ArrowDown, ArrowUpRight, Bookmark, Check, ChevronLeft, ChevronRight, Folder, LayoutGrid, Menu,
-  Plus, RefreshCw, Search, Settings2, ShieldCheck, StickyNote, X,
+  ArrowDown,
+  ArrowUpRight,
+  Bookmark,
+  Check,
+  CheckSquare,
+  ChevronLeft,
+  ChevronRight,
+  Folder,
+  Layers,
+  LayoutGrid,
+  Menu,
+  Plus,
+  RefreshCw,
+  Search,
+  Settings2,
+  ShieldCheck,
+  StickyNote,
+  X,
 } from 'lucide-react';
-import { DEFAULT_HOMEPAGE_PREFERENCES, type HomepageFolder, type HomepageShortcut, type HomepagePreferences, type Memo } from '@luypage/contracts';
+import {
+  DEFAULT_HOMEPAGE_PREFERENCES,
+  type HomepageFolder,
+  type HomepageLayoutProfile,
+  type HomepagePreferences,
+  type HomepageShortcut,
+  type Memo,
+  type MutationResult,
+  type Todo,
+  type WorkspaceWidgetItem,
+} from '@luypage/contracts';
 import { useQueryClient } from '@tanstack/react-query';
-import { useBookmarks, useHomepage } from './data';
+import { useCommand } from './api';
+import { localTodayIso, useBookmarks, useWorkspaceBootstrap } from './data';
 import { useSession, SessionNotice } from './session';
 import { BUILTIN_ICONS, ErrorNotice, Modal, safeWebsite } from './ui';
 import { HomepageSettings, type HomepageDraft } from './HomepageSettings';
@@ -14,11 +41,16 @@ import { calendarDays, externalSearchUrl, SEARCH_OPTIONS, WALLPAPERS } from './h
 import { useWallpaper } from './use-wallpaper';
 import './homepage.css';
 import { AutomaticIcon } from './AutomaticIcon';
-import { HomepageGrid, HomepagePins } from './HomepageGrid';
-import { useHomepageLayout } from './use-homepage-layout';
+import { HomepagePins } from './HomepageGrid';
+import { WorkspaceGrid, type RenderedWidget } from './WorkspaceGrid';
+import { useWorkspaceLayout } from './use-workspace-layout';
 import { WeatherCard } from './WeatherCard';
 import { MemoCard } from './MemoCard';
 import { MemoEditorModal } from './MemoEditorModal';
+import { TodosCard } from './TodosCard';
+import { WidgetCenterModal } from './WidgetCenterModal';
+import { WorkspaceBar, WorkspaceManagerModal } from './WorkspaceManagerModal';
+import { WORKSPACE_ICON_MAP } from './widgets/registry';
 import { isContextMenuKey, useContextMenu, type ContextMenuItem } from './ContextMenu';
 import { bookmarkMenuItems, type BookmarkMenuAction } from './bookmark-context-menu';
 import { DesktopSidebar, WorkspaceSidebarContent, useSidebarCollapsed } from '@/components/WorkspaceSidebar';
@@ -29,8 +61,11 @@ import { groupAccentColor } from '@/lib/group-color';
 import { cn } from '@/lib/utils';
 
 type HomeProps = {
+  workspaceSlug: string;
+  onSelectWorkspace: (slug: string) => void;
   onLibrary: (groupId?: string, query?: string) => void;
-  onMemos: () => void;
+  onMemos: (query?: string) => void;
+  onTodos: (query?: string) => void;
   onTrash: () => void;
   onAdd: (groupId?: string | null, pinned?: boolean) => void;
   onAccount: () => void;
@@ -57,7 +92,14 @@ function useLocalTime() {
 function ClockCard() {
   const now = useLocalTime();
   const hour = now.getHours();
-  const greeting = hour < 6 ? '夜深了，早点休息' : hour < 12 ? '早上好，愿今天从容顺利' : hour < 18 ? '下午好，记得起身走走' : '晚上好，今天辛苦了';
+  const greeting =
+    hour < 6
+      ? '夜深了，早点休息'
+      : hour < 12
+        ? '早上好，愿今天从容顺利'
+        : hour < 18
+          ? '下午好，记得起身走走'
+          : '晚上好，今天辛苦了';
   return (
     <section className="home-clock home-tile glass-surface" aria-label="时钟">
       <div className="flex items-center justify-between gap-2">
@@ -77,7 +119,13 @@ function ClockCard() {
   );
 }
 
-function CalendarCard() {
+function CalendarCard({
+  dueDateSet,
+  onSelectDueDate,
+}: {
+  dueDateSet: Set<string>;
+  onSelectDueDate: () => void;
+}) {
   const now = useLocalTime();
   const [offset, setOffset] = useState(0);
   const month = new Date(now.getFullYear(), now.getMonth() + offset, 1);
@@ -100,24 +148,52 @@ function CalendarCard() {
       </header>
       <div className="calendar-grid">
         {['一', '二', '三', '四', '五', '六', '日'].map(day => (
-          <em className="calendar-weekday" key={day}>{day}</em>
-        ))}
-        {calendarDays(year, monthIndex).map((day, index) => (
-          <span
-            key={index}
-            className={day === now.getDate() && monthIndex === now.getMonth() && year === now.getFullYear() ? 'calendar-current' : ''}
-            aria-current={day === now.getDate() && offset === 0 ? 'date' : undefined}
-          >
+          <em className="calendar-weekday" key={day}>
             {day}
-          </span>
+          </em>
         ))}
+        {calendarDays(year, monthIndex).map((day, index) => {
+          if (!day) return <span key={index} />;
+          const iso = `${year}-${String(monthIndex + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+          const hasDue = dueDateSet.has(iso);
+          const isToday =
+            day === now.getDate() &&
+            monthIndex === now.getMonth() &&
+            year === now.getFullYear();
+          return (
+            <span
+              key={index}
+              onClick={hasDue ? onSelectDueDate : undefined}
+              title={hasDue ? `${iso} 有待办事项到期，点击查看` : undefined}
+              className={cn(
+                'relative',
+                isToday && 'calendar-current',
+                hasDue && 'cursor-pointer font-semibold',
+              )}
+              aria-current={day === now.getDate() && offset === 0 ? 'date' : undefined}
+            >
+              {day}
+              {hasDue && (
+                <i
+                  aria-hidden="true"
+                  className={cn(
+                    'absolute bottom-0.5 left-1/2 size-1 -translate-x-1/2 rounded-full',
+                    isToday ? 'bg-white' : 'bg-sky-500',
+                  )}
+                />
+              )}
+            </span>
+          );
+        })}
       </div>
     </section>
   );
 }
 
 function ShortcutIcon({ bookmark }: { bookmark: HomepageShortcut }) {
-  const Icon = BUILTIN_ICONS.find(item => bookmark.icon.type === 'builtin' && item.key === bookmark.icon.key)?.icon;
+  const Icon = BUILTIN_ICONS.find(
+    item => bookmark.icon.type === 'builtin' && item.key === bookmark.icon.key,
+  )?.icon;
   let hostname = bookmark.url;
   try {
     hostname = new URL(bookmark.url).hostname;
@@ -144,10 +220,20 @@ function ShortcutIcon({ bookmark }: { bookmark: HomepageShortcut }) {
 
 type ShortcutActions = Pick<HomeProps, 'onBookmarkAction' | 'bookmarkActionPending'> & { editing?: boolean };
 
-function Shortcut({ bookmark, onBookmarkAction, bookmarkActionPending, editing }: { bookmark: HomepageShortcut & { pinned?: boolean } } & ShortcutActions) {
+function Shortcut({
+  bookmark,
+  onBookmarkAction,
+  bookmarkActionPending,
+  editing,
+}: { bookmark: HomepageShortcut & { pinned?: boolean } } & ShortcutActions) {
   const menu = useContextMenu();
   const href = safeWebsite(bookmark.url);
-  const items = bookmarkMenuItems(bookmark, action => onBookmarkAction(bookmark, action), menu.notify, bookmarkActionPending);
+  const items = bookmarkMenuItems(
+    bookmark,
+    action => onBookmarkAction(bookmark, action),
+    menu.notify,
+    bookmarkActionPending,
+  );
   const context = {
     onContextMenu: (event: React.MouseEvent<HTMLElement>) => {
       if (!editing) menu.open(event, bookmark.title, items);
@@ -163,7 +249,14 @@ function Shortcut({ bookmark, onBookmarkAction, bookmarkActionPending, editing }
     </>
   );
   return href ? (
-    <a className="home-shortcut" href={href} target="_blank" rel="noopener noreferrer" title={`${bookmark.title}\n${bookmark.url}`} {...context}>
+    <a
+      className="home-shortcut"
+      href={href}
+      target="_blank"
+      rel="noopener noreferrer"
+      title={`${bookmark.title}\n${bookmark.url}`}
+      {...context}
+    >
       {content}
     </a>
   ) : (
@@ -173,14 +266,82 @@ function Shortcut({ bookmark, onBookmarkAction, bookmarkActionPending, editing }
   );
 }
 
-function FolderDialog({ folder, onClose, onAdd, onLibrary, onBookmarkAction, bookmarkActionPending }: {
+function FolderCard({
+  folder,
+  editing,
+  onOpen,
+  onAdd,
+  onLibrary,
+  onBeginLayout,
+}: {
+  folder: HomepageFolder;
+  editing: boolean;
+  onOpen: () => void;
+  onAdd: () => void;
+  onLibrary: () => void;
+  onBeginLayout: () => void;
+}) {
+  const menu = useContextMenu();
+  const items: ContextMenuItem[] = [
+    { label: '打开文件夹', icon: Folder, run: onOpen },
+    { label: '添加收藏到此分组', icon: Plus, run: onAdd, disabled: editing },
+    { label: '在收藏管理中查看', icon: ArrowUpRight, run: onLibrary },
+    { label: '编辑桌面布局', icon: LayoutGrid, run: onBeginLayout, disabled: editing, divider: true },
+  ];
+  const color = groupAccentColor(folder.id ?? 'ungrouped');
+
+  return (
+    <button
+      type="button"
+      disabled={editing}
+      onClick={onOpen}
+      onContextMenu={e => {
+        if (!editing) menu.open(e, folder.name, items);
+      }}
+      onKeyDown={e => {
+        if (!editing && isContextMenuKey(e)) menu.open(e, folder.name, items);
+      }}
+      className="home-folder home-tile glass-surface"
+      aria-label={`${folder.name}，${folder.count} 个网站`}
+    >
+      <div className="home-folder-preview" aria-hidden="true">
+        {folder.preview.length > 0 ? (
+          folder.preview.slice(0, 4).map(site => (
+            <span key={site.id} className="home-folder-mini">
+              <ShortcutIcon bookmark={site} />
+            </span>
+          ))
+        ) : (
+          <span className="home-folder-empty-glyph" style={{ color }}>
+            <Folder size={24} strokeWidth={1.6} />
+          </span>
+        )}
+      </div>
+      <div className="home-folder-meta">
+        <strong>{folder.name}</strong>
+        <span>{folder.count} 个网站</span>
+      </div>
+    </button>
+  );
+}
+
+function FolderDialog({
+  folder,
+  onClose,
+  onAdd,
+  onLibrary,
+  onBookmarkAction,
+  bookmarkActionPending,
+}: {
   folder: HomepageFolder;
   onClose: () => void;
   onAdd: () => void;
   onLibrary: () => void;
 } & ShortcutActions) {
   const query = useBookmarks({ groupId: folder.id ?? 'ungrouped', sort: 'manual', limit: 40 });
-  const items = [...new Map((query.data?.pages.flatMap(page => page.items) ?? []).map(item => [item.id, item])).values()];
+  const items = [
+    ...new Map((query.data?.pages.flatMap(page => page.items) ?? []).map(item => [item.id, item])).values(),
+  ];
   return (
     <Modal
       title={folder.name}
@@ -191,7 +352,9 @@ function FolderDialog({ folder, onClose, onAdd, onLibrary, onBookmarkAction, boo
     >
       <ErrorNotice error={query.error} retry={() => void query.refetch()} />
       {query.isPending ? (
-        <p className="home-dialog-status" role="status">正在打开文件夹…</p>
+        <p className="home-dialog-status" role="status">
+          正在打开文件夹…
+        </p>
       ) : !query.error && !items.length ? (
         <div className="home-folder-empty">
           <Folder size={36} strokeWidth={1.4} />
@@ -238,8 +401,11 @@ function FolderDialog({ folder, onClose, onAdd, onLibrary, onBookmarkAction, boo
 }
 
 export function HomePage({
+  workspaceSlug,
+  onSelectWorkspace,
   onLibrary,
   onMemos,
+  onTodos,
   onTrash,
   onAdd,
   onAccount,
@@ -249,16 +415,21 @@ export function HomePage({
   navigationGuard,
 }: HomeProps) {
   const menu = useContextMenu();
-  const { session } = useSession();
+  const { session, send } = useSession();
+  const quickTodoCmd = useCommand(send);
   const client = useQueryClient();
-  const homepage = useHomepage();
+  const bootstrapQuery = useWorkspaceBootstrap(workspaceSlug);
   const { collapsed, toggle: toggleSidebar } = useSidebarCollapsed();
+
   const [folderId, setFolderId] = useState<string | null | undefined>(undefined);
   const [memoModal, setMemoModal] = useState<{ memo?: Memo; mode: 'edit' | 'preview' } | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [widgetCenterOpen, setWidgetCenterOpen] = useState(false);
+  const [workspaceModal, setWorkspaceModal] = useState<'create' | 'manage' | null>(null);
   const [mobileMenu, setMobileMenu] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [draft, setDraft] = useState<HomepageDraft | null>(null);
+
   const localWallpaper = useWallpaper(
     session.user.id,
     draft?.local
@@ -273,19 +444,29 @@ export function HomePage({
   const [notice, setNotice] = useState('');
   const composing = useRef(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
-  const data = homepage.data;
+
+  const data = bootstrapQuery.data;
   const preferences = draft?.preferences ?? data?.preferences ?? DEFAULT_HOMEPAGE_PREFERENCES;
   const provider = providerOverride ?? preferences.searchProvider;
   const folders = (data?.folders ?? []).filter(folder => folder.id !== null || folder.count > 0);
-  const layout = useHomepageLayout(data, navigationGuard, !!draft);
+  const layout = useWorkspaceLayout(data, navigationGuard, !!draft || !!workspaceModal);
   const pinned = useBookmarks({ pinned: true, sort: 'manual', limit: 20, homepageDevice: layout.device });
   const activeFolder = folderId !== undefined ? folders.find(folder => folder.id === folderId) : undefined;
-  const loadedShortcuts = [...new Map((pinned.data?.pages.flatMap(page => page.items) ?? []).map(item => [item.id, item])).values()];
+  const loadedShortcuts = [
+    ...new Map((pinned.data?.pages.flatMap(page => page.items) ?? []).map(item => [item.id, item])).values(),
+  ];
   const shortcutMap = new Map(loadedShortcuts.map(item => [item.id, item]));
   const shortcuts = [
     ...layout.profile.pinnedOrder.map(id => shortcutMap.get(id)).filter(item => item !== undefined),
     ...loadedShortcuts.filter(item => !layout.profile.pinnedOrder.includes(item.id)),
   ];
+  const dueDateSet = useMemo(() => new Set(data?.todoDueDates ?? []), [data?.todoDueDates]);
+
+  useEffect(() => {
+    if (data?.activeWorkspace.name) {
+      document.title = `LuyPage · ${data.activeWorkspace.name}工作空间`;
+    }
+  }, [data?.activeWorkspace.name]);
 
   useEffect(() => setProviderOverride(null), [preferences.searchProvider]);
   useEffect(() => {
@@ -303,12 +484,25 @@ export function HomePage({
         setPaletteOpen(current => !current);
         return;
       }
+      // Alt + 1..9 switches between workspaces rapidly
+      if (event.altKey && !event.ctrlKey && !event.metaKey && /^[1-9]$/.test(event.key)) {
+        const wsList = data?.workspaces ?? [];
+        const targetWs = wsList[Number(event.key) - 1];
+        if (targetWs && !document.querySelector('dialog[open]')) {
+          event.preventDefault();
+          onSelectWorkspace(targetWs.isDefault ? '' : targetWs.slug);
+          return;
+        }
+      }
       if (
         event.key === '/' &&
         !event.ctrlKey &&
         !event.metaKey &&
         !event.altKey &&
-        !(target instanceof HTMLElement && (target.isContentEditable || target.closest('input, textarea, select, dialog')))
+        !(
+          target instanceof HTMLElement &&
+          (target.isContentEditable || target.closest('input, textarea, select, dialog'))
+        )
       ) {
         event.preventDefault();
         searchInputRef.current?.focus();
@@ -316,7 +510,7 @@ export function HomePage({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [data?.workspaces, onSelectWorkspace]);
 
   function openFolder(folder: HomepageFolder) {
     setMobileMenu(false);
@@ -338,10 +532,35 @@ export function HomePage({
     }
   }
 
+  function openAddWidget() {
+    if (!data) return;
+    if (!layout.editing) {
+      layout.begin();
+    }
+    setWidgetCenterOpen(true);
+  }
+
+  async function handleQuickCreateTodo(title: string) {
+    const trimmed = title.trim();
+    if (!trimmed) return;
+    await quickTodoCmd.execute<MutationResult<Todo>>('/api/todos', 'POST', {
+      title: trimmed,
+      note: '',
+      priority: 'normal',
+      dueDate: localTodayIso(),
+      pinned: false,
+    });
+    void client.invalidateQueries({ queryKey: ['private', session.user.id, 'todos'] });
+    void client.invalidateQueries({ queryKey: ['private', session.user.id, 'workspace-bootstrap'] });
+    void client.invalidateQueries({ queryKey: ['private', session.user.id, 'global-search'] });
+    setNotice(`已添加待办：「${trimmed}」`);
+  }
+
   const backgroundItems: ContextMenuItem[] = [
-    { label: '添加收藏', icon: Plus, run: () => onAdd(), disabled: layout.editing },
+    { label: '添加网站收藏', icon: Plus, run: () => onAdd(), disabled: layout.editing },
+    { label: '添加桌面组件', icon: LayoutGrid, run: openAddWidget, disabled: !data || !!layout.error },
     {
-      label: layout.editing ? '完成布局编辑' : '编辑主页布局',
+      label: layout.editing ? '完成布局编辑' : '编辑工作空间布局',
       icon: LayoutGrid,
       run: () => {
         if (layout.editing) layout.finish();
@@ -349,15 +568,23 @@ export function HomePage({
       },
       disabled: !data || !!layout.error || layout.blocked,
     },
-    { label: '收藏管理', icon: Folder, run: () => onLibrary() },
-    { label: '备忘录', icon: StickyNote, run: onMemos },
-    { label: '新建备忘录', icon: Plus, run: () => setMemoModal({ mode: 'edit' }), disabled: layout.editing },
-    { label: '主页设置', icon: Settings2, run: settings, disabled: !data, divider: true },
     {
-      label: '刷新主页',
+      label: '工作空间管理',
+      icon: Layers,
+      run: () => setWorkspaceModal('manage'),
+      disabled: !data || layout.editing,
+      divider: true,
+    },
+    { label: '收藏管理', icon: Folder, run: () => onLibrary() },
+    { label: '待办事项', icon: CheckSquare, run: () => onTodos() },
+    { label: '备忘录', icon: StickyNote, run: () => onMemos() },
+    { label: '新建备忘录', icon: Plus, run: () => setMemoModal({ mode: 'edit' }), disabled: layout.editing },
+    { label: '主页与壁纸设置', icon: Settings2, run: settings, disabled: !data, divider: true },
+    {
+      label: '刷新工作台',
       icon: RefreshCw,
       run: async () => {
-        await Promise.all([homepage.refetch(), pinned.refetch()]);
+        await Promise.all([bootstrapQuery.refetch(), pinned.refetch()]);
       },
       disabled: layout.editing || !!draft,
     },
@@ -374,91 +601,144 @@ export function HomePage({
     }
   }
 
-  const commandEntries = useMemo<CommandEntry[]>(() => [
-    {
-      id: 'act:add',
-      group: '快速操作',
-      label: '添加收藏',
-      icon: COMMAND_ICONS.add,
-      keywords: 'add bookmark new 新建',
-      run: () => onAdd(),
-    },
-    {
-      id: 'act:library',
-      group: '快速操作',
-      label: '进入收藏管理',
-      icon: COMMAND_ICONS.all,
-      keywords: 'library 收藏管理 全部',
-      run: () => onLibrary(),
-    },
-    {
-      id: 'act:memos',
-      group: '快速操作',
-      label: '打开备忘录',
-      icon: COMMAND_ICONS.memo,
-      keywords: 'memo note 备忘录 笔记 markdown',
-      run: onMemos,
-    },
-    {
-      id: 'act:new-memo',
-      group: '快速操作',
-      label: '新建备忘录',
-      icon: COMMAND_ICONS.add,
-      keywords: 'memo new 新建备忘录 记一笔',
-      run: () => setMemoModal({ mode: 'edit' }),
-    },
-    {
-      id: 'act:trash',
-      group: '快速操作',
-      label: '回收站',
-      icon: COMMAND_ICONS.trash,
-      keywords: 'trash 回收站',
-      run: onTrash,
-    },
-    ...(data && !layout.editing
-      ? [
-          {
-            id: 'act:layout',
-            group: '快速操作',
-            label: '编辑主页布局',
-            icon: COMMAND_ICONS.layout,
-            keywords: 'layout 布局 拖动',
-            run: beginLayout,
-          },
-        ]
-      : []),
-    ...(data
-      ? [
-          {
-            id: 'act:settings',
-            group: '快速操作',
-            label: '打开主页设置',
-            icon: COMMAND_ICONS.settings,
-            keywords: 'settings 壁纸 外观 天气',
-            run: settings,
-          },
-        ]
-      : []),
-    {
-      id: 'act:account',
-      group: '快速操作',
-      label: '账号与更多设置',
-      icon: COMMAND_ICONS.settings,
-      keywords: 'account 导入 导出 账号',
-      run: onAccount,
-    },
-    ...folders.map(folder =>
-      buildGroupCommandEntry(folder.id, folder.name, folder.count, () => openFolder(folder)),
-    ),
-    ...shortcuts.map(item => ({
-      id: `pin:${item.id}`,
-      group: '常用收藏',
-      label: item.title,
-      hint: item.url,
-      icon: <Search className="size-4" />,
-      href: safeWebsite(item.url),
-    })),
-  ], [data, folders, layout.editing, onAccount, onAdd, onLibrary, onMemos, onTrash, shortcuts]);
+  const commandEntries = useMemo<CommandEntry[]>(() => {
+    const wsEntries: CommandEntry[] = (data?.workspaces ?? []).map((ws, idx) => {
+      const Icon = WORKSPACE_ICON_MAP[ws.icon] ?? Layers;
+      const isActive = ws.id === data?.activeWorkspace.id;
+      return {
+        id: `ws:${ws.id}`,
+        group: '工作空间',
+        label: `切换到：${ws.name}`,
+        hint: isActive ? '当前空间' : idx < 9 ? `Alt+${idx + 1}` : undefined,
+        icon: <Icon className="size-4" />,
+        keywords: `workspace 空间 ${ws.name} ${ws.slug}`,
+        run: () => onSelectWorkspace(ws.isDefault ? '' : ws.slug),
+      };
+    });
+
+    return [
+      ...wsEntries,
+      {
+        id: 'act:new-workspace',
+        group: '工作空间',
+        label: '新建工作空间…',
+        icon: COMMAND_ICONS.add,
+        keywords: 'workspace new 新建空间 运维 开发 AI',
+        run: () => setWorkspaceModal('create'),
+      },
+      {
+        id: 'act:add-widget',
+        group: '快速操作',
+        label: '添加桌面组件…',
+        icon: COMMAND_ICONS.layout,
+        keywords: 'widget add 组件中心 小组件',
+        run: openAddWidget,
+      },
+      {
+        id: 'act:add',
+        group: '快速操作',
+        label: '添加网站收藏',
+        icon: COMMAND_ICONS.add,
+        keywords: 'add bookmark new 新建收藏',
+        run: () => onAdd(),
+      },
+      {
+        id: 'act:todos',
+        group: '快速操作',
+        label: '打开待办事项',
+        icon: COMMAND_ICONS.todo,
+        keywords: 'todo task 待办 任务 清单',
+        run: () => onTodos(),
+      },
+      {
+        id: 'act:memos',
+        group: '快速操作',
+        label: '打开备忘录',
+        icon: COMMAND_ICONS.memo,
+        keywords: 'memo note 备忘录 笔记 markdown',
+        run: () => onMemos(),
+      },
+      {
+        id: 'act:new-memo',
+        group: '快速操作',
+        label: '新建 Markdown 备忘录',
+        icon: COMMAND_ICONS.add,
+        keywords: 'memo new 新建备忘录 记一笔',
+        run: () => setMemoModal({ mode: 'edit' }),
+      },
+      {
+        id: 'act:library',
+        group: '快速操作',
+        label: '进入收藏管理',
+        icon: COMMAND_ICONS.all,
+        keywords: 'library 收藏管理 全部',
+        run: () => onLibrary(),
+      },
+      {
+        id: 'act:trash',
+        group: '快速操作',
+        label: '回收站',
+        icon: COMMAND_ICONS.trash,
+        keywords: 'trash 回收站',
+        run: onTrash,
+      },
+      ...(data && !layout.editing
+        ? [
+            {
+              id: 'act:layout',
+              group: '快速操作',
+              label: '编辑当前空间布局',
+              icon: COMMAND_ICONS.layout,
+              keywords: 'layout 布局 拖动 缩放',
+              run: beginLayout,
+            },
+          ]
+        : []),
+      ...(data
+        ? [
+            {
+              id: 'act:settings',
+              group: '快速操作',
+              label: '打开主页与壁纸设置',
+              icon: COMMAND_ICONS.settings,
+              keywords: 'settings 壁纸 外观 天气',
+              run: settings,
+            },
+          ]
+        : []),
+      {
+        id: 'act:account',
+        group: '快速操作',
+        label: '账号与导入导出设置',
+        icon: COMMAND_ICONS.settings,
+        keywords: 'account 导入 导出 账号 AI',
+        run: onAccount,
+      },
+      ...folders.map(folder =>
+        buildGroupCommandEntry(folder.id, folder.name, folder.count, () => openFolder(folder)),
+      ),
+      ...shortcuts.map(item => ({
+        id: `pin:${item.id}`,
+        group: '常用收藏',
+        label: item.title,
+        hint: item.url,
+        icon: <Search className="size-4" />,
+        href: safeWebsite(item.url),
+      })),
+    ];
+  }, [
+    data,
+    folders,
+    layout.editing,
+    onAccount,
+    onAdd,
+    onLibrary,
+    onMemos,
+    onSelectWorkspace,
+    onTodos,
+    onTrash,
+    shortcuts,
+  ]);
 
   const sidebarProps = {
     variant: 'homepage' as const,
@@ -466,6 +746,22 @@ export function HomePage({
     onToggleCollapse: toggleSidebar,
     displayName: session.user.displayName,
     isLocal: session.local,
+    authMode: session.authMode,
+    pendingTodosCount: data?.counts.pendingTodos,
+    workspaces: (data?.workspaces ?? []).map(ws => ({
+      id: ws.id,
+      name: ws.name,
+      icon: ws.icon,
+      active: ws.id === data?.activeWorkspace.id,
+      onClick: () => {
+        setMobileMenu(false);
+        onSelectWorkspace(ws.isDefault ? '' : ws.slug);
+      },
+    })),
+    onCreateWorkspace: () => {
+      setMobileMenu(false);
+      setWorkspaceModal('create');
+    },
     onOpenCommandPalette: () => {
       setMobileMenu(false);
       setPaletteOpen(true);
@@ -473,6 +769,7 @@ export function HomePage({
     onBrandClick: () => {
       setMobileMenu(false);
       setFolderId(undefined);
+      onSelectWorkspace('');
     },
     groups: folders.map(folder => ({
       id: folder.id,
@@ -488,6 +785,10 @@ export function HomePage({
       setMobileMenu(false);
       onMemos();
     },
+    onTodos: () => {
+      setMobileMenu(false);
+      onTodos();
+    },
     onTrash,
     onBeginLayout: beginLayout,
     onAdd: () => {
@@ -501,206 +802,323 @@ export function HomePage({
     },
   };
 
-  const contents = new Map<string, { label: string; node: React.ReactNode }>([
-    [
-      'search',
-      {
-        label: '搜索框',
-        node: (
-          <form className="home-search glass-surface" role="search" onSubmit={submit}>
-            <div className="home-search-engines hidden sm:flex" role="group" aria-label="搜索引擎切换">
-              {SEARCH_OPTIONS.map(option => (
-                <button
-                  key={option.id}
-                  type="button"
-                  onClick={() => setProviderOverride(option.id)}
-                  className={cn(provider === option.id && 'is-active')}
-                >
-                  {option.id === 'bookmarks' ? '收藏' : option.name}
-                </button>
-              ))}
-            </div>
-            <label className="home-search-provider sm:sr-only">
-              <Search size={16} />
-              <select
-                aria-label="搜索方式"
-                value={provider}
-                onChange={event => setProviderOverride(event.target.value as HomepagePreferences['searchProvider'])}
-              >
+  function renderWidget(item: WorkspaceWidgetItem): RenderedWidget | null {
+    switch (item.type) {
+      case 'core.search':
+        return {
+          label: '搜索框',
+          node: (
+            <form className="home-search glass-surface" role="search" onSubmit={submit}>
+              <div className="home-search-engines hidden sm:flex" role="group" aria-label="搜索引擎切换">
                 {SEARCH_OPTIONS.map(option => (
-                  <option key={option.id} value={option.id}>{option.name}</option>
+                  <button
+                    key={option.id}
+                    type="button"
+                    onClick={() => setProviderOverride(option.id)}
+                    className={cn(provider === option.id && 'is-active')}
+                  >
+                    {option.id === 'bookmarks' ? '收藏' : option.name}
+                  </button>
                 ))}
-              </select>
-            </label>
-            <input
-              ref={searchInputRef}
-              type="search"
-              aria-label="主页搜索"
-              maxLength={2000}
-              placeholder={provider === 'bookmarks' ? '在收藏里搜索标题、网址或备注…' : '搜索或输入网址'}
-              value={search}
-              onChange={event => setSearch(event.target.value)}
-              onCompositionStart={() => {
-                composing.current = true;
-              }}
-              onCompositionEnd={() => {
-                composing.current = false;
-              }}
-              onKeyDown={event => {
-                if (event.key === 'Enter' && (event.nativeEvent.isComposing || event.keyCode === 229)) event.preventDefault();
-              }}
-            />
-            <span className="hidden sm:inline-flex" aria-hidden="true">
-              <Kbd>/</Kbd>
-            </span>
-            <button type="submit" className="home-search-submit" aria-label="执行搜索" disabled={!search.trim()}>
-              搜索
-            </button>
-          </form>
-        ),
-      },
-    ],
-    [
-      'favorites',
-      {
-        label: '常用收藏',
-        node: (
-          <section className="home-favorites glass-surface" aria-labelledby="home-favorites-title">
-            <header>
-              <h1 id="home-favorites-title">常用收藏</h1>
-              <div className="flex items-center gap-1">
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className="h-auto px-2 py-1 text-xs font-normal text-muted-foreground hover:text-foreground"
-                  disabled={layout.editing || !data}
-                  onClick={() => setPickerOpen(true)}
-                >
-                  从分组挑选
-                </Button>
-                <button disabled={layout.editing} onClick={() => onLibrary()}>
-                  整理我的收藏
-                  <ArrowUpRight size={14} />
-                </button>
               </div>
-            </header>
-            <ErrorNotice error={pinned.error} retry={() => void pinned.refetch()} />
-            {pinned.isPending ? (
-              <p className="home-pinned-status" role="status">正在加载常用收藏…</p>
-            ) : (
-              <>
-                {!pinned.error && !shortcuts.length && (
-                  <p className="home-pinned-status">
-                    {data?.counts.active ? '把喜欢的网站设为常用，下次从这里出发。' : '从第一个网站开始，构建你的私人导航工作台。'}
-                  </p>
-                )}
-                <HomepagePins
-                  profile={layout.profile}
-                  device={layout.device}
-                  iconSize={preferences.shortcutIconSize}
-                  editing={layout.editing}
-                  disabled={!!layout.error || layout.blocked}
-                  onChange={layout.change}
-                  items={shortcuts.map(bookmark => ({
-                    id: bookmark.id,
-                    title: bookmark.title,
-                    node: (
-                      <Shortcut
-                        bookmark={bookmark}
-                        onBookmarkAction={onBookmarkAction}
-                        bookmarkActionPending={bookmarkActionPending}
-                        editing={layout.editing}
-                      />
-                    ),
-                  }))}
-                  addButton={
-                    <button
-                      className="home-shortcut home-add-shortcut"
-                      disabled={layout.editing}
-                      onClick={() => ((data?.counts.active ?? 0) > 0 ? setPickerOpen(true) : onAdd(null, true))}
-                    >
-                      <span className="home-site-icon">
-                        <Plus size={24} strokeWidth={1.7} />
-                      </span>
-                      <span className="home-shortcut-name">{(data?.counts.active ?? 0) > 0 ? '添加常用' : '添加收藏'}</span>
-                    </button>
+              <label className="home-search-provider sm:sr-only">
+                <Search size={16} />
+                <select
+                  aria-label="搜索方式"
+                  value={provider}
+                  onChange={event =>
+                    setProviderOverride(event.target.value as HomepagePreferences['searchProvider'])
                   }
-                />
-              </>
-            )}
-            {pinned.hasNextPage && (
-              <button className="home-load-more" disabled={pinned.isFetching} onClick={() => void pinned.fetchNextPage()}>
-                <ArrowDown size={14} />
-                {pinned.isFetching ? '正在加载…' : '更多常用收藏'}
+                >
+                  {SEARCH_OPTIONS.map(option => (
+                    <option key={option.id} value={option.id}>
+                      {option.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <input
+                ref={searchInputRef}
+                type="search"
+                aria-label="主页搜索"
+                maxLength={2000}
+                placeholder={
+                  provider === 'bookmarks' ? '在收藏里搜索标题、网址或备注…' : '搜索或输入网址（⌘K 全局命令）'
+                }
+                value={search}
+                onChange={event => setSearch(event.target.value)}
+                onCompositionStart={() => {
+                  composing.current = true;
+                }}
+                onCompositionEnd={() => {
+                  composing.current = false;
+                }}
+                onKeyDown={event => {
+                  if (event.key === 'Enter' && (event.nativeEvent.isComposing || event.keyCode === 229)) {
+                    event.preventDefault();
+                  }
+                }}
+              />
+              <span className="hidden sm:inline-flex" aria-hidden="true">
+                <Kbd>/</Kbd>
+              </span>
+              <button
+                type="submit"
+                className="home-search-submit"
+                aria-label="执行搜索"
+                disabled={!search.trim()}
+              >
+                搜索
               </button>
-            )}
-          </section>
-        ),
-      },
-    ],
-  ]);
+            </form>
+          ),
+        };
 
-  if (preferences.showClock) contents.set('clock', { label: '时钟', node: <ClockCard /> });
-  if (preferences.showCalendar) contents.set('calendar', { label: '日历', node: <CalendarCard /> });
-  if (preferences.showWeather) {
-    contents.set('weather', {
-      label: '天气',
-      node: <WeatherCard location={preferences.weatherLocation} onConfigure={settings} />,
-    });
-  }
-  if (preferences.showMemo) {
-    contents.set('memo', {
-      label: '备忘录',
-      node: (
-        <MemoCard
-          editing={layout.editing}
-          onOpenAll={onMemos}
-          onCreate={() => setMemoModal({ mode: 'edit' })}
-          onSelect={memo => setMemoModal({ memo, mode: 'preview' })}
-        />
-      ),
-    });
+      case 'core.clock':
+        return { label: '时钟', node: <ClockCard /> };
+
+      case 'core.calendar':
+        return {
+          label: '日历',
+          node: <CalendarCard dueDateSet={dueDateSet} onSelectDueDate={() => onTodos()} />,
+        };
+
+      case 'core.weather':
+        return {
+          label: item.config?.title || '天气',
+          node: <WeatherCard location={preferences.weatherLocation} onConfigure={settings} />,
+        };
+
+      case 'efficiency.memo':
+        return {
+          label: item.config?.title || (item.config?.onlyPinnedMemos ? '置顶备忘录' : '备忘录'),
+          node: (
+            <MemoCard
+              editing={layout.editing}
+              title={item.config?.title}
+              onlyPinned={item.config?.onlyPinnedMemos}
+              onOpenAll={() => onMemos()}
+              onCreate={() => setMemoModal({ mode: 'edit' })}
+              onSelect={memo => setMemoModal({ memo, mode: 'preview' })}
+            />
+          ),
+        };
+
+      case 'efficiency.todos':
+        return {
+          label:
+            item.config?.title ||
+            (item.config?.todoFilter === 'high'
+              ? '高优待办'
+              : item.config?.todoFilter === 'today'
+                ? '今日待办'
+                : '待办事项'),
+          node: (
+            <TodosCard
+              editing={layout.editing}
+              title={item.config?.title}
+              filter={item.config?.todoFilter ?? 'today'}
+              onOpenAll={() => onTodos()}
+            />
+          ),
+        };
+
+      case 'bookmarks.folder': {
+        const groupId = item.config?.groupId ?? null;
+        const folder = folders.find(f => f.id === groupId);
+        if (!folder) return null;
+        return {
+          label: folder.name,
+          node: (
+            <FolderCard
+              folder={folder}
+              editing={layout.editing}
+              onOpen={() => openFolder(folder)}
+              onAdd={() => onAdd(folder.id)}
+              onLibrary={() => onLibrary(folder.id ?? 'ungrouped')}
+              onBeginLayout={beginLayout}
+            />
+          ),
+        };
+      }
+
+      case 'bookmarks.favorites': {
+        const compatPinsProfile: HomepageLayoutProfile = {
+          items: [],
+          pinnedOrder: layout.profile.pinnedOrder,
+          pinnedSlots: layout.profile.pinnedSlots,
+          pinnedSizes: layout.profile.pinnedSizes,
+        };
+        return {
+          label: '常用收藏',
+          allowInertBypass: true,
+          node: (
+            <section className="home-favorites glass-surface" aria-labelledby="home-favorites-title">
+              <header>
+                <h1 id="home-favorites-title">常用收藏</h1>
+                <div className="flex items-center gap-1">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-auto px-2 py-1 text-xs font-normal text-muted-foreground hover:text-foreground"
+                    disabled={layout.editing || !data}
+                    onClick={() => setPickerOpen(true)}
+                  >
+                    从分组挑选
+                  </Button>
+                  <button disabled={layout.editing} onClick={() => onLibrary()}>
+                    整理我的收藏
+                    <ArrowUpRight size={14} />
+                  </button>
+                </div>
+              </header>
+              <ErrorNotice error={pinned.error} retry={() => void pinned.refetch()} />
+              {pinned.isPending ? (
+                <p className="home-pinned-status" role="status">
+                  正在加载常用收藏…
+                </p>
+              ) : (
+                <>
+                  {!pinned.error && !shortcuts.length && (
+                    <p className="home-pinned-status">
+                      {data?.counts.active
+                        ? '把喜欢的网站设为常用，下次从这里出发。'
+                        : '从第一个网站开始，构建你的私人导航工作台。'}
+                    </p>
+                  )}
+                  <HomepagePins
+                    profile={compatPinsProfile}
+                    device={layout.device}
+                    iconSize={preferences.shortcutIconSize}
+                    editing={layout.editing}
+                    disabled={!!layout.error || layout.blocked}
+                    onChange={updatedPins =>
+                      layout.change({
+                        ...layout.profile,
+                        pinnedOrder: updatedPins.pinnedOrder,
+                        pinnedSlots: updatedPins.pinnedSlots,
+                        pinnedSizes: updatedPins.pinnedSizes,
+                      })
+                    }
+                    items={shortcuts.map(bookmark => ({
+                      id: bookmark.id,
+                      title: bookmark.title,
+                      node: (
+                        <Shortcut
+                          bookmark={bookmark}
+                          onBookmarkAction={onBookmarkAction}
+                          bookmarkActionPending={bookmarkActionPending}
+                          editing={layout.editing}
+                        />
+                      ),
+                    }))}
+                    addButton={
+                      <button
+                        className="home-shortcut home-add-shortcut"
+                        disabled={layout.editing}
+                        onClick={() =>
+                          (data?.counts.active ?? 0) > 0 ? setPickerOpen(true) : onAdd(null, true)
+                        }
+                      >
+                        <span className="home-site-icon">
+                          <Plus size={24} strokeWidth={1.7} />
+                        </span>
+                        <span className="home-shortcut-name">
+                          {(data?.counts.active ?? 0) > 0 ? '添加常用' : '添加收藏'}
+                        </span>
+                      </button>
+                    }
+                  />
+                </>
+              )}
+              {pinned.hasNextPage && (
+                <button
+                  className="home-load-more"
+                  disabled={pinned.isFetching}
+                  onClick={() => void pinned.fetchNextPage()}
+                >
+                  <ArrowDown size={14} />
+                  {pinned.isFetching ? '正在加载…' : '更多常用收藏'}
+                </button>
+              )}
+            </section>
+          ),
+        };
+      }
+    }
   }
 
-  const wallpaper = WALLPAPERS.find(item => item.id === preferences.wallpaperId)!;
+  const effectiveWallpaperId = data?.activeWorkspace.wallpaperId ?? preferences.wallpaperId;
+  const useCustomLocalWallpaper = !data?.activeWorkspace.wallpaperId && !!localWallpaper.url;
+  const wallpaper = WALLPAPERS.find(item => item.id === effectiveWallpaperId) ?? WALLPAPERS[0]!;
+
+  const appearanceTargets = useMemo(() => {
+    const targets: { id: string; label: string }[] = [];
+    for (const item of layout.profile.items) {
+      const rendered = renderWidget(item);
+      if (rendered) {
+        targets.push({ id: item.id, label: rendered.label });
+      }
+    }
+    return targets;
+  }, [layout.profile.items, folders]);
 
   return (
     <div
       className={cn(
         'homepage transition-[padding] duration-300',
-        `wallpaper-${localWallpaper.url ? 'custom' : preferences.wallpaperId}`,
+        `wallpaper-${useCustomLocalWallpaper ? 'custom' : effectiveWallpaperId}`,
         collapsed ? 'md:pl-[124px]' : 'md:pl-[284px]',
       )}
-      style={{
-        '--home-wallpaper': `url("${localWallpaper.url ?? `/wallpapers/${preferences.wallpaperId}.webp`}")`,
-        '--home-icon-size': `${preferences.shortcutIconSize}px`,
-      } as CSSProperties}
+      style={
+        {
+          '--home-wallpaper': `url("${
+            useCustomLocalWallpaper
+              ? localWallpaper.url
+              : `/wallpapers/${effectiveWallpaperId}.webp`
+          }")`,
+          '--home-icon-size': `${preferences.shortcutIconSize}px`,
+        } as CSSProperties
+      }
       onContextMenu={event => {
         if (
           !(event.target instanceof Element) ||
-          event.target.closest('a, button, input, textarea, select, [contenteditable], dialog, [role="menu"]')
+          event.target.closest(
+            'a, button, input, textarea, select, [contenteditable], dialog, [role="menu"]',
+          )
         ) {
           return;
         }
-        menu.open(event, '主页', backgroundItems);
+        menu.open(event, '工作台桌面', backgroundItems);
       }}
     >
       <div className="home-ambient-orbs" aria-hidden="true" />
-      <a href="#home-content" className="skip-link">跳转到主要内容</a>
+      <a href="#home-content" className="skip-link">
+        跳转到主要内容
+      </a>
       <DesktopSidebar variantSurface="homepage" {...sidebarProps} />
 
       <header className="home-mobile-header glass-surface">
-        <button className="home-icon-button" aria-label="打开主页导航" onClick={() => setMobileMenu(true)}>
+        <button
+          className="home-icon-button"
+          aria-label="打开主页导航"
+          onClick={() => setMobileMenu(true)}
+        >
           <Menu size={20} />
         </button>
         <span className="inline-flex items-center gap-2 text-sm font-semibold text-foreground">
           <span className="grid size-6 place-items-center rounded-md bg-gradient-to-br from-sky-400 to-indigo-500 text-xs font-bold text-white">
             L
           </span>
-          LuyPage
+          {data?.activeWorkspace.name ? `LuyPage · ${data.activeWorkspace.name}` : 'LuyPage'}
         </span>
-        <button className="home-icon-button" aria-label="打开主页设置" disabled={!data} onClick={settings}>
+        <button
+          className="home-icon-button"
+          aria-label="打开主页设置"
+          disabled={!data}
+          onClick={settings}
+        >
           <Settings2 size={19} />
         </button>
       </header>
@@ -708,64 +1126,115 @@ export function HomePage({
       <main className="home-content" id="home-content">
         <div className="home-notices flex flex-col gap-3">
           <SessionNotice />
-          <ErrorNotice error={homepage.error} retry={() => void homepage.refetch()} />
+          <ErrorNotice error={bootstrapQuery.error} retry={() => void bootstrapQuery.refetch()} />
           <ErrorNotice error={localWallpaper.error} retry={localWallpaper.reload} />
           <ErrorNotice error={actionError} />
         </div>
 
+        {data && (
+          <WorkspaceBar
+            workspaces={data.workspaces}
+            activeId={data.activeWorkspace.id}
+            editingLayout={layout.editing}
+            onSelect={onSelectWorkspace}
+            onCreate={() => setWorkspaceModal('create')}
+            onManage={() => setWorkspaceModal('manage')}
+            onAddWidget={() => setWidgetCenterOpen(true)}
+            onBeginLayout={beginLayout}
+          />
+        )}
+
         {layout.editing && (
           <div className="homepage-layout-toolbar glass-surface" aria-label="主页布局编辑">
-            <strong className="text-sm font-semibold">{layout.device === 'mobile' ? '手机布局' : '电脑布局'}</strong>
-            <span role="status" className="rounded-full bg-primary/10 px-2.5 py-0.5 text-xs font-medium text-primary">
+            <strong className="text-sm font-semibold">
+              {data?.activeWorkspace.name ?? '当前空间'} · {layout.device === 'mobile' ? '手机布局' : '电脑布局'}
+            </strong>
+            <span
+              role="status"
+              className="rounded-full bg-primary/10 px-2.5 py-0.5 text-xs font-medium text-primary"
+            >
               {layout.error ? '保存失败' : layout.saving || layout.dirty ? '保存中…' : '已保存'}
             </span>
-            <span className="homepage-pin-hint">拖动组件或网站自由摆放，拖右下角单独缩放图标</span>
-            <button disabled={!layout.canUndo} onClick={layout.undo}>撤销上一步</button>
-            <button disabled={!!layout.error || layout.blocked} onClick={layout.reset}>恢复默认布局</button>
-            <button className="is-primary" disabled={layout.saving} onClick={layout.finish}>完成编辑</button>
-            {layout.blocked && <p className="text-xs text-amber-600">正在保存切换前的布局；保存成功后切换到当前屏幕布局。</p>}
+            <span className="homepage-pin-hint">拖动或缩放组件，点右上角 × 可移除组件</span>
+            <button
+              type="button"
+              disabled={!!layout.error || layout.blocked}
+              onClick={() => setWidgetCenterOpen(true)}
+            >
+              ＋ 添加组件
+            </button>
+            <button type="button" disabled={!layout.canUndo} onClick={layout.undo}>
+              撤销上一步
+            </button>
+            <button type="button" disabled={!!layout.error || layout.blocked} onClick={layout.reset}>
+              恢复默认布局
+            </button>
+            <button type="button" className="is-primary" disabled={layout.saving} onClick={layout.finish}>
+              完成编辑
+            </button>
+            {layout.blocked && (
+              <p className="text-xs text-amber-600">
+                正在保存切换前的布局；保存成功后切换到当前屏幕布局。
+              </p>
+            )}
             <ErrorNotice error={layout.error} />
-            {layout.error && (
-              layout.conflict ? (
+            {layout.error &&
+              (layout.conflict ? (
                 <div className="flex flex-wrap gap-2">
-                  <button disabled={layout.saving} onClick={() => void layout.resolveConflict(false)}>使用最新布局</button>
-                  <button disabled={layout.saving} onClick={() => void layout.resolveConflict(true)}>将当前布局应用到最新版本</button>
+                  <button
+                    type="button"
+                    disabled={layout.saving}
+                    onClick={() => void layout.resolveConflict(false)}
+                  >
+                    使用最新布局
+                  </button>
+                  <button
+                    type="button"
+                    disabled={layout.saving}
+                    onClick={() => void layout.resolveConflict(true)}
+                  >
+                    将当前布局应用到最新版本
+                  </button>
                 </div>
               ) : (
-                <button disabled={layout.saving} onClick={layout.retry}>重试保存</button>
-              )
-            )}
+                <button type="button" disabled={layout.saving} onClick={layout.retry}>
+                  重试保存
+                </button>
+              ))}
           </div>
         )}
 
-        {homepage.isPending ? (
-          <div className="home-tile home-loading glass-surface" role="status">正在准备你的工作台…</div>
+        {bootstrapQuery.isPending ? (
+          <div className="home-tile home-loading glass-surface" role="status">
+            正在准备你的个人工作台…
+          </div>
         ) : (
-          <HomepageGrid
+          <WorkspaceGrid
             appearance={preferences.tileAppearance}
             device={layout.device}
             profile={layout.profile}
             editing={layout.editing}
             disabled={!!layout.error || layout.blocked}
-            contents={contents}
+            renderWidget={renderWidget}
             onChange={layout.change}
+            onRemoveWidget={layout.removeWidget}
           />
         )}
 
         <footer className="home-footer">
           <span>
             <Bookmark size={12} />
-            {localWallpaper.url ? '本地自定义背景' : wallpaper.caption}
+            {useCustomLocalWallpaper ? '本地自定义背景' : wallpaper.caption}
           </span>
           <span>
             <ShieldCheck size={12} />
-            你的私有空间
+            {session.authMode === 'mtls' ? 'LuyCA mTLS 私有工作台' : '你的个人工作台'}
           </span>
         </footer>
       </main>
 
       {mobileMenu && (
-        <Modal title="你的空间" onClose={() => setMobileMenu(false)} className="home-mobile-menu">
+        <Modal title="工作台导航" onClose={() => setMobileMenu(false)} className="home-mobile-menu">
           <WorkspaceSidebarContent inDrawer {...sidebarProps} />
         </Modal>
       )}
@@ -800,22 +1269,40 @@ export function HomePage({
         />
       )}
 
+      {widgetCenterOpen && data && (
+        <WidgetCenterModal
+          profile={layout.profile}
+          folders={folders}
+          onAdd={(type, config) => {
+            layout.addWidget(type, config);
+            setNotice('组件已添加到当前工作空间');
+          }}
+          onClose={() => setWidgetCenterOpen(false)}
+        />
+      )}
+
+      {workspaceModal && data && (
+        <WorkspaceManagerModal
+          initialMode={workspaceModal}
+          workspaces={data.workspaces}
+          onSelectWorkspace={onSelectWorkspace}
+          onNotify={setNotice}
+          onClose={() => setWorkspaceModal(null)}
+        />
+      )}
+
       {draft && (
         <HomepageSettings
-          appearanceTargets={[
-            { id: 'search', label: '搜索框' },
-            { id: 'clock', label: '时钟' },
-            { id: 'calendar', label: '日历' },
-            { id: 'weather', label: '天气' },
-            { id: 'memo', label: '备忘录' },
-            { id: 'favorites', label: '常用收藏' },
-          ]}
+          appearanceTargets={appearanceTargets}
           draft={draft}
           onChange={setDraft}
           onClose={() => setDraft(null)}
           onSaved={() => {
             setDraft(null);
             localWallpaper.reload();
+            void client.invalidateQueries({
+              queryKey: ['private', session.user.id, 'workspace-bootstrap'],
+            });
             setNotice('主页设置已保存');
           }}
           onAccount={onAccount}
@@ -832,17 +1319,30 @@ export function HomePage({
             setMemoModal(null);
             setNotice('备忘录已保存');
             void client.invalidateQueries({ queryKey: ['private', session.user.id, 'memos'] });
+            void client.invalidateQueries({
+              queryKey: ['private', session.user.id, 'workspace-bootstrap'],
+            });
           }}
           onDeleted={() => {
             setMemoModal(null);
             setNotice('备忘录已删除');
             void client.invalidateQueries({ queryKey: ['private', session.user.id, 'memos'] });
+            void client.invalidateQueries({
+              queryKey: ['private', session.user.id, 'workspace-bootstrap'],
+            });
           }}
           onClose={() => setMemoModal(null)}
         />
       )}
 
-      <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} entries={commandEntries} />
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        entries={commandEntries}
+        onOpenMemos={q => onMemos(q)}
+        onOpenTodos={q => onTodos(q)}
+        onQuickCreateTodo={handleQuickCreateTodo}
+      />
 
       {notice && (
         <div className="home-toast glass-surface" role="status">
