@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { DndContext, KeyboardSensor, PointerSensor, useDraggable, useSensor, useSensors, type DragEndEvent, type DragMoveEvent } from '@dnd-kit/core';
+import { DndContext, KeyboardSensor, PointerSensor, defaultKeyboardCoordinateGetter, useDraggable, useSensor, useSensors, type DragEndEvent, type DragMoveEvent, type KeyboardCodes, type KeyboardSensorProps, type SensorInstance } from '@dnd-kit/core';
 import { CSS } from '@dnd-kit/utilities';
 import { Grip, MoveDiagonal2 } from 'lucide-react';
 import { MAX_HOMEPAGE_PIN_SLOT, MIN_SHORTCUT_ICON_SIZE, MAX_SHORTCUT_ICON_SIZE, homepageColumns, type HomepageDevice, type HomepageLayoutProfile, type HomepageTile, type TileAppearance, type TileStyle } from '@luypage/contracts';
@@ -7,6 +7,77 @@ import { tileStyleVariables } from './tile-appearance';
 import { homepagePinSlots, placeHomepagePin, placeHomepageTile, resizeHomepagePin } from '@luypage/domain';
 
 const ROW = 56; const GAP = 16;
+
+const DEFAULT_KEYBOARD_CODES: KeyboardCodes = {
+  start: ['Space', 'Enter'],
+  cancel: ['Escape'],
+  end: ['Space', 'Enter'],
+};
+
+class ImmediateKeyboardSensor implements SensorInstance {
+  static activators = KeyboardSensor.activators;
+  autoScrollEnabled = false;
+  private referenceCoordinates: { x: number; y: number } | null = null;
+  private readonly doc: Document;
+  private readonly win: Window;
+
+  constructor(private readonly props: KeyboardSensorProps) {
+    this.doc = (props.event.target instanceof Node ? props.event.target.ownerDocument : null) ?? document;
+    this.win = this.doc.defaultView ?? window;
+    props.activeNode.node.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    props.onStart({ x: 0, y: 0 });
+    // Attach synchronously so immediate ArrowDown after Space never races a setTimeout(0) listener,
+    // while ignoring the activating Space/Enter event as it finishes bubbling to document.
+    this.win.addEventListener('resize', this.handleCancel);
+    this.win.addEventListener('visibilitychange', this.handleCancel);
+    this.doc.addEventListener('keydown', this.handleKeyDown);
+  }
+
+  private handleKeyDown = (event: Event) => {
+    if (event === this.props.event || !(event instanceof KeyboardEvent)) return;
+    const { active, context, options } = this.props;
+    const codes = options.keyboardCodes ?? DEFAULT_KEYBOARD_CODES;
+
+    if (codes.end.includes(event.code)) {
+      event.preventDefault();
+      this.detach();
+      this.props.onEnd();
+      return;
+    }
+
+    if (codes.cancel.includes(event.code)) {
+      event.preventDefault();
+      this.detach();
+      this.props.onCancel();
+      return;
+    }
+
+    const { collisionRect } = context.current;
+    const currentCoordinates = collisionRect ? { x: collisionRect.left, y: collisionRect.top } : { x: 0, y: 0 };
+    this.referenceCoordinates ??= currentCoordinates;
+    const coordinateGetter = options.coordinateGetter ?? defaultKeyboardCoordinateGetter;
+    const next = coordinateGetter(event, { active, context: context.current, currentCoordinates });
+    if (!next) return;
+
+    event.preventDefault();
+    this.props.onMove({
+      x: next.x - this.referenceCoordinates.x,
+      y: next.y - this.referenceCoordinates.y,
+    });
+  };
+
+  private handleCancel = (event?: Event) => {
+    event?.preventDefault();
+    this.detach();
+    this.props.onCancel();
+  };
+
+  private detach() {
+    this.doc.removeEventListener('keydown', this.handleKeyDown);
+    this.win.removeEventListener('resize', this.handleCancel);
+    this.win.removeEventListener('visibilitychange', this.handleCancel);
+  }
+}
 interface GridProps {
   appearance: TileAppearance; device: HomepageDevice; profile: HomepageLayoutProfile; editing: boolean; disabled: boolean;
   contents: Map<string, { label: string; node: ReactNode }>; onChange: (profile: HomepageLayoutProfile) => void;
@@ -16,7 +87,7 @@ export function HomepageGrid({ appearance, device, profile, editing, disabled, c
   const [preview, setPreview] = useState<HomepageLayoutProfile | null>(null);
   const columns = homepageColumns(device); const stepX = (width + GAP) / columns;
   const metrics = useRef(stepX); metrics.current = stepX;
-  const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 7 } }), useSensor(KeyboardSensor, {
+  const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 7 } }), useSensor(ImmediateKeyboardSensor, {
     coordinateGetter: (event, { currentCoordinates }) => {
       const shifts: Record<string, [number, number]> = { ArrowRight: [metrics.current, 0], ArrowLeft: [-metrics.current, 0], ArrowDown: [0, ROW + GAP], ArrowUp: [0, -ROW - GAP] };
       const shift = shifts[event.code]; if (!shift) return undefined;
@@ -90,7 +161,7 @@ export function HomepagePins({ items, profile, device, iconSize, editing, disabl
   const [preview, setPreview] = useState<number | null>(null);
   const origin = useRef<{ id: string; slot: number; columns: number; stepX: number; row: number; keyboard: boolean; target: number } | null>(null);
   const metrics = useRef({ stepX, row }); metrics.current = { stepX, row };
-  const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 7 } }), useSensor(KeyboardSensor, {
+  const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 7 } }), useSensor(ImmediateKeyboardSensor, {
     scrollBehavior: 'auto',
     coordinateGetter: (event, { currentCoordinates }) => {
       const shifts: Record<string, [number, number]> = { ArrowRight: [metrics.current.stepX, 0], ArrowLeft: [-metrics.current.stepX, 0], ArrowDown: [0, metrics.current.row], ArrowUp: [0, -metrics.current.row] };

@@ -17,4 +17,19 @@ describe('fixed destination icon proxy', () => {
     await expect(fetchWebsiteIcon('example.com')).rejects.toMatchObject({ code: 'ICON_UNAVAILABLE' });
     expect(mock).toHaveBeenCalledTimes(1);
   });
+  it('accepts validated PNG, JPEG and WebP raster icons with nosniff', async () => {
+    const png = new Uint8Array(24); png.set([137, 80, 78, 71, 13, 10, 26, 10]);
+    const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0]);
+    const webp = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50]);
+    const mock = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(png, { headers: { 'Content-Type': 'image/png' } }))
+      .mockResolvedValueOnce(new Response(jpeg, { headers: { 'Content-Type': 'image/jpeg' } }))
+      .mockResolvedValueOnce(new Response(webp, { headers: { 'Content-Type': 'image/webp' } }));
+    for (const expectedType of ['image/png', 'image/jpeg', 'image/webp']) {
+      const res = await fetchWebsiteIcon('github.com');
+      expect(res.headers.get('content-type')).toBe(expectedType);
+      expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+    }
+    expect(mock).toHaveBeenCalledTimes(3);
+  });
 });

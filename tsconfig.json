@@ -22,6 +22,9 @@
       "@cloudflare/vitest-plugin/types"
     ],
     "paths": {
+      "@/*": [
+        "./apps/web/src/*"
+      ],
       "@luypage/contracts": [
         "./packages/contracts/src/index.ts"
       ],

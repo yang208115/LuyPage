@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { BookmarkQuery, Sort } from '@luypage/contracts';
 
 export interface NavigationState {
-  view: 'home' | 'library' | 'trash'; q: string; groupId: string; tagIds: string[]; pinned: boolean | undefined; sort: Sort;
+  view: 'home' | 'library' | 'trash' | 'memos'; q: string; groupId: string; tagIds: string[]; pinned: boolean | undefined; sort: Sort;
 }
 export const emptyNavigation: NavigationState = { view: 'library', q: '', groupId: '', tagIds: [], pinned: undefined, sort: 'manual' };
 export function parseNavigation(search: string): NavigationState {
@@ -11,7 +11,7 @@ export function parseNavigation(search: string): NavigationState {
   const legacyFilters = ['q', 'groupId', 'tagIds', 'pinned', 'sort'].some(key => params.has(key));
   const view = params.get('view');
   return {
-    view: view === 'trash' ? 'trash' : view === 'library' || legacyFilters ? 'library' : 'home', q: (params.get('q') ?? '').slice(0, 2000),
+    view: view === 'trash' ? 'trash' : view === 'memos' ? 'memos' : view === 'library' || legacyFilters ? 'library' : 'home', q: (params.get('q') ?? '').slice(0, 2000),
     groupId: params.get('groupId') ?? '', tagIds: [...new Set((params.get('tagIds') ?? '').split(',').filter(Boolean))].slice(0, 20),
     pinned: params.get('pinned') === 'true' ? true : params.get('pinned') === 'false' ? false : undefined,
     sort: sort === 'created' || sort === 'updated' || sort === 'title' ? sort : 'manual',

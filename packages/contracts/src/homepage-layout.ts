@@ -11,15 +11,15 @@ export const homepageColumns = (device: HomepageDevice) => device === 'mobile' ?
 export const MAX_HOMEPAGE_PIN_SLOT = 100_000;
 export function homepageTileMinimum(id: string, device: HomepageDevice) {
   const mobile = device === 'mobile';
-  return { w: id === 'search' ? (mobile ? 4 : 6) : id === 'favorites' ? 4 : id === 'clock' ? (mobile ? 4 : 5) : id === 'calendar' ? (mobile ? 2 : 4) : mobile ? 2 : 3,
+  return { w: id === 'search' ? (mobile ? 4 : 6) : id === 'favorites' ? 4 : id === 'memo' ? 4 : id === 'clock' ? (mobile ? 4 : 5) : id === 'calendar' ? (mobile ? 2 : 4) : mobile ? 2 : 3,
     h: id === 'search' ? 1 : id === 'favorites' ? 4 : 3 };
 }
 export const homepageLayoutProfileSchema = z.strictObject({
   items: z.array(z.strictObject({
-    id: z.string().regex(/^(search|clock|calendar|weather|favorites|ungrouped|folder:[A-Za-z0-9_-]{1,36})$/),
+    id: z.string().regex(/^(search|clock|calendar|weather|memo|favorites|ungrouped|folder:[A-Za-z0-9_-]{1,36})$/),
     x: z.number().int().min(0).max(11), y: z.number().int().min(0).max(100_000),
     w: z.number().int().min(1).max(12), h: z.number().int().min(1).max(20),
-  })).max(5006).refine(items => new Set(items.map(item => item.id)).size === items.length, '组件不能重复'),
+  })).max(5007).refine(items => new Set(items.map(item => item.id)).size === items.length, '组件不能重复'),
   pinnedOrder: z.array(idSchema).max(50_000).refine(ids => new Set(ids).size === ids.length, '常用网站不能重复'),
   pinnedSlots: z.array(z.number().int().min(0).max(MAX_HOMEPAGE_PIN_SLOT)).max(50_000).optional(),
   pinnedSizes: z.record(idSchema, z.number().int().min(MIN_SHORTCUT_ICON_SIZE).max(MAX_SHORTCUT_ICON_SIZE)).optional(),

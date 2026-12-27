@@ -15,13 +15,50 @@ export function publicIconHostname(url: string): string | null {
   } catch { return null; }
 }
 
+export function iconProviderUrl(hostname: string): string {
+  return `https://t2.gstatic.com/faviconV2?client=SOCIAL&type=FAVICON&fallback_opts=TYPE,SIZE,URL&url=https://${encodeURIComponent(hostname)}&size=64`;
+}
+
+function detectRasterContentType(bytes: Uint8Array, declaredType: string | undefined): string | null {
+  const png = bytes.length >= 24 && [137, 80, 78, 71, 13, 10, 26, 10].every((byte, i) => bytes[i] === byte);
+  if (png && declaredType === 'image/png') return 'image/png';
+
+  const ico = bytes.length >= 22 && bytes[0] === 0 && bytes[1] === 0 && bytes[2] === 1 && bytes[3] === 0 && (bytes[4]! + bytes[5]! * 256) > 0;
+  if (ico && (declaredType === 'image/x-icon' || declaredType === 'image/vnd.microsoft.icon')) return 'image/x-icon';
+
+  const jpeg = bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+  if (jpeg && declaredType === 'image/jpeg') return 'image/jpeg';
+
+  const webp = bytes.length >= 12
+    && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+    && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50;
+  if (webp && declaredType === 'image/webp') return 'image/webp';
+
+  return null;
+}
+
 export async function fetchWebsiteIcon(hostname: string): Promise<Response> {
-  // The destination is constant. User domains are path data, never connection targets.
+  // The destination is constant. User domains are query data, never connection targets.
+  const url = iconProviderUrl(hostname);
+  const cache = typeof caches !== 'undefined' ? await caches.open('luypage-icons-v1').catch(() => undefined) : undefined;
+  const cacheKey = new Request(url);
+  if (cache) {
+    const cached = await cache.match(cacheKey).catch(() => undefined);
+    if (cached) {
+      const contentType = cached.headers.get('content-type') || 'image/png';
+      return new Response(await cached.arrayBuffer(), {
+        headers: { 'Content-Type': contentType, 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' },
+      });
+    }
+  }
+
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 4000);
+  const timeout = setTimeout(() => controller.abort(), 5000);
   try {
-    const response = await fetch(`https://icons.duckduckgo.com/ip3/${encodeURIComponent(hostname)}.ico`, {
-      redirect: 'manual', signal: controller.signal, headers: { Accept: 'image/png,image/x-icon,image/vnd.microsoft.icon' },
+    const response = await fetch(url, {
+      redirect: 'manual',
+      signal: controller.signal,
+      headers: { Accept: 'image/png,image/webp,image/jpeg,image/x-icon,image/vnd.microsoft.icon' },
     });
     if (!response.ok || !response.body) throw new Error('ICON_UNAVAILABLE');
     const reader = response.body.getReader(); const chunks: Uint8Array[] = []; let length = 0;
@@ -35,11 +72,17 @@ export async function fetchWebsiteIcon(hostname: string): Promise<Response> {
     } finally { reader.releaseLock(); }
     const bytes = new Uint8Array(length); let offset = 0;
     for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
-    const png = bytes.length >= 24 && [137, 80, 78, 71, 13, 10, 26, 10].every((byte, i) => bytes[i] === byte);
-    const ico = bytes.length >= 22 && bytes[0] === 0 && bytes[1] === 0 && bytes[2] === 1 && bytes[3] === 0 && (bytes[4]! + bytes[5]! * 256) > 0;
-    const type = response.headers.get('content-type')?.split(';')[0]?.toLowerCase();
-    if ((!png && !ico) || !['image/png', 'image/x-icon', 'image/vnd.microsoft.icon'].includes(type ?? '')) throw new Error('ICON_TYPE');
-    return new Response(bytes, { headers: { 'Content-Type': png ? 'image/png' : 'image/x-icon', 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' } });
+    const declaredType = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
+    const contentType = detectRasterContentType(bytes, declaredType);
+    if (!contentType) throw new Error('ICON_TYPE');
+    if (cache) {
+      await cache.put(cacheKey, new Response(bytes, {
+        headers: { 'Content-Type': contentType, 'Cache-Control': 'public, max-age=86400', 'X-Content-Type-Options': 'nosniff' },
+      })).catch(() => undefined);
+    }
+    return new Response(bytes, {
+      headers: { 'Content-Type': contentType, 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' },
+    });
   } catch {
     throw new AppError('ICON_UNAVAILABLE', '无法获取网站图标，已使用默认图标。', 404);
   } finally { clearTimeout(timeout); controller.abort(); }

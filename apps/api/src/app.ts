@@ -8,6 +8,8 @@ import { registerRoutes } from './routes';
 import { registerTransferRoutes } from './transfers';
 import { registerIconRoutes } from './icons';
 import { registerWeatherRoutes } from './weather';
+import { registerAiRoutes } from './ai';
+import { registerMemoRoutes } from './memos';
 
 export function createApp(auth: MiddlewareHandler<AppEnv>) {
   const app = new Hono<AppEnv>();
@@ -32,6 +34,8 @@ export function createApp(auth: MiddlewareHandler<AppEnv>) {
   registerRoutes(app);
   registerIconRoutes(app);
   registerWeatherRoutes(app);
+  registerAiRoutes(app);
+  registerMemoRoutes(app);
   registerTransferRoutes(app);
   app.notFound(c => c.json({ error: { code: 'NOT_FOUND', message: '请求的资源不存在。', requestId: c.get('requestId') ?? crypto.randomUUID() } }, 404));
   app.onError((error, c) => {

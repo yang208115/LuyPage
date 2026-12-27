@@ -1,6 +1,6 @@
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect } from 'react';
-import type { BookmarkPage, BookmarkQuery, Bootstrap, Homepage, LayoutIndex } from '@luypage/contracts';
+import type { AiSettings, BookmarkPage, BookmarkQuery, Bootstrap, Homepage, LayoutIndex, MemoPage, MemoQuery } from '@luypage/contracts';
 import { ApiError } from './api';
 import { useSession } from './session';
 
@@ -29,6 +29,15 @@ export function useHomepage() {
   return query;
 }
 
+export function useAiSettings(enabled = true) {
+  const { session, send, expired } = useSession();
+  return useQuery({
+    queryKey: ['private', session.user.id, 'ai-settings'],
+    queryFn: ({ signal }) => send<AiSettings>('/api/ai/settings', { signal }),
+    enabled: enabled && !expired,
+  });
+}
+
 export function useBookmarks(filters: BookmarkQuery, trash = false, enabled = true) {
   const { session, send, expired } = useSession();
   return useInfiniteQuery({
@@ -49,5 +58,34 @@ export function useBookmarks(filters: BookmarkQuery, trash = false, enabled = tr
     getNextPageParam: page => page.nextCursor,
     enabled: enabled && !expired,
     retry: (count, error) => !(error instanceof ApiError && [401, 403, 409, 422].includes(error.status)) && count < 1,
+  });
+}
+
+export function useMemos(filters: MemoQuery, enabled = true) {
+  const { session, send, expired } = useSession();
+  return useInfiniteQuery({
+    queryKey: ['private', session.user.id, 'memos', filters],
+    initialPageParam: null as string | null,
+    queryFn: async ({ pageParam, signal }) => {
+      const params = new URLSearchParams();
+      if (filters.q) params.set('q', filters.q);
+      if (filters.pinned !== undefined) params.set('pinned', String(filters.pinned));
+      params.set('limit', String(filters.limit ?? 50));
+      if (pageParam) params.set('cursor', pageParam);
+      return send<MemoPage>(`/api/memos?${params}`, { signal });
+    },
+    getNextPageParam: page => page.nextCursor,
+    enabled: enabled && !expired,
+    retry: (count, error) => !(error instanceof ApiError && [401, 403, 409, 422].includes(error.status)) && count < 1,
+  });
+}
+
+export function useHomepageMemos(enabled = true) {
+  const { session, send, expired } = useSession();
+  return useQuery({
+    queryKey: ['private', session.user.id, 'memos', 'homepage'],
+    queryFn: ({ signal }) => send<MemoPage>('/api/memos?limit=6', { signal }),
+    enabled: enabled && !expired,
+    refetchOnWindowFocus: 'always',
   });
 }

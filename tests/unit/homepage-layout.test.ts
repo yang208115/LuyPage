@@ -57,16 +57,33 @@ describe('homepage grid', () => {
   it('reorders loaded pins without moving unloaded slots', () => {
     expect(reorderLoadedPins(['a', 'hidden1', 'b', 'hidden2', 'c'], ['a', 'b', 'c'], 'c', 'a')).toEqual(['c', 'hidden1', 'a', 'hidden2', 'b']);
   });
-  it('adds weather to older layouts without losing shortcut gaps or existing widget sizes', () => {
+  it('adds weather and memo to older layouts without losing shortcut gaps or existing widget sizes', () => {
     const base = defaultHomepageProfile('desktop', ['folder:a'], ['a', 'b']);
-    base.items = base.items.filter(item => item.id !== 'weather');
+    base.items = base.items.filter(item => item.id !== 'weather' && item.id !== 'memo');
     base.pinnedSlots = [2, 16];
     const next = reconcileHomepageProfile(base, 'desktop', ['folder:a'], ['a', 'b']);
     expect(next.items.filter(item => item.id === 'weather')).toHaveLength(1);
+    expect(next.items.filter(item => item.id === 'memo')).toHaveLength(1);
     expect(next.pinnedSlots).toEqual([2, 16]);
     expect(next.items.find(item => item.id === 'clock')).toEqual(base.items.find(item => item.id === 'clock'));
     noOverlap(next);
     expect(reconcileHomepageProfile(next, 'desktop', ['folder:a'], ['a', 'b'])).toEqual(next);
+  });
+  it('validates memo tile minimum dimensions', () => {
+    const profile = defaultHomepageProfile('desktop', [], []);
+    const memo = profile.items.find(item => item.id === 'memo')!;
+    expect(homepageLayoutSaveSchema.safeParse({
+      operationId: crypto.randomUUID(),
+      baseRevision: 0,
+      device: 'desktop',
+      profile: { ...profile, items: profile.items.map(item => item.id === 'memo' ? { ...memo, w: 3, h: 3 } : item) },
+    }).success).toBe(false);
+    expect(homepageLayoutSaveSchema.safeParse({
+      operationId: crypto.randomUUID(),
+      baseRevision: 0,
+      device: 'desktop',
+      profile: { ...profile, items: profile.items.map(item => item.id === 'memo' ? { ...memo, w: 4, h: 2 } : item) },
+    }).success).toBe(false);
   });
   it('moves a website into an empty cell without closing its original gap', () => {
     const base = defaultHomepageProfile('desktop', [], ['a', 'b', 'c']);

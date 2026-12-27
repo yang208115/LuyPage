@@ -22,7 +22,7 @@ test('appearance previews, cancels, saves global and individual styles and reset
   await expect(clock).toHaveCSS('background-color', 'rgba(24, 54, 79, 0.8)');
   await expect(calendar).toHaveCSS('border-radius', '32px');
   page.once('dialog', dialog => dialog.accept()); await modal.getByRole('button', { name: '取消', exact: true }).click();
-  await expect(clock).toHaveCSS('background-color', 'rgba(35, 46, 39, 0.65)');
+  await expect(clock).toHaveCSS('background-color', 'rgba(255, 255, 255, 0.66)');
   modal = await settings(page, isMobile);
   await modal.getByRole('button', { name: '奶油磁贴配色' }).click();
   await range(page, '磁贴背景透明度', '0'); await range(page, '磁贴圆角', '30');
@@ -42,7 +42,7 @@ test('appearance previews, cancels, saves global and individual styles and reset
   await expect(clock).toHaveCSS('background-color', 'rgb(245, 236, 216)');
   await modal.getByRole('button', { name: '恢复全部磁贴外观' }).click();
   await modal.getByRole('button', { name: '保存主页设置' }).click(); await expect(modal).not.toBeVisible();
-  await expect(clock).toHaveCSS('background-color', 'rgba(35, 46, 39, 0.65)');
+  await expect(clock).toHaveCSS('background-color', 'rgba(255, 255, 255, 0.66)');
 });
 
 test('failed appearance save retains preview and can retry', async ({ page, isMobile }) => {

@@ -29,12 +29,13 @@ export function defaultHomepageProfile(device: HomepageDevice, folderIds: string
     if (x + min.w > columns) { x = 0; y += 3; }
     items.push({ id, x, y, ...min }); x += min.w;
   }
-  items.push({ id: 'favorites', x: 0, y: y + 4, w: columns, h: 5 });
+  items.push({ id: 'memo', x: 0, y: y + 3, w: columns, h: 3 });
+  items.push({ id: 'favorites', x: 0, y: y + 6, w: columns, h: 5 });
   return { items, pinnedOrder: [...pinnedIds], pinnedSlots: pinnedIds.map((_, index) => index), pinnedSizes: {} };
 }
 export function reconcileHomepageProfile(profile: HomepageLayoutProfile | null, device: HomepageDevice, folderIds: string[], pinnedIds: string[]): HomepageLayoutProfile {
   if (!profile) return defaultHomepageProfile(device, folderIds, pinnedIds);
-  const valid = new Set(['search', 'clock', 'calendar', 'weather', 'favorites', ...folderIds, 'ungrouped']);
+  const valid = new Set(['search', 'clock', 'calendar', 'weather', 'memo', 'favorites', ...folderIds, 'ungrouped']);
   const next: HomepageLayoutProfile = { items: profile.items.filter(item => valid.has(item.id)).map(item => clampTile(item, device)), pinnedOrder: mergePinnedOrder(profile.pinnedOrder, pinnedIds) };
   const pinned = new Set(next.pinnedOrder);
   next.pinnedSizes = Object.fromEntries(Object.entries(profile.pinnedSizes ?? {}).filter(([id]) => pinned.has(id)));

@@ -49,6 +49,7 @@ export async function saveHomepagePreferences(db: D1Database, ownerId: string, i
     const previous = homepagePreferencesSchema.parse(JSON.parse(row.homepage_preferences));
     const preferences = homepagePreferencesSchema.parse({ ...input.preferences, tileAppearance: input.preferences.tileAppearance ?? previous.tileAppearance,
       showWeather: input.preferences.showWeather ?? previous.showWeather,
+      showMemo: input.preferences.showMemo ?? previous.showMemo,
       shortcutIconSize: input.preferences.shortcutIconSize ?? previous.shortcutIconSize,
       weatherLocation: input.preferences.weatherLocation === undefined ? previous.weatherLocation : input.preferences.weatherLocation });
     return {

@@ -7,3 +7,5 @@ export { saveLayout, getDefaultLayoutIndex } from './layout';
 export { getHomepage, saveHomepagePreferences } from './homepage';
 export { importBookmarks, exportBookmarks } from './transfers';
 export { saveHomepageLayout } from './homepage-layout';
+export { getAiSettings, getAiCredentials, saveAiSettings, deleteAiSettings, loadAiOrganizeContext, applyAiOrganization } from './ai';
+export { listMemos, findMemo, memoDto, createMemo, updateMemo, deleteMemo } from './memos';

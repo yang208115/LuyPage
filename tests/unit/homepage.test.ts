@@ -6,6 +6,9 @@ describe('homepage navigation and search', () => {
   it('defaults to homepage and preserves existing collection links', () => {
     expect(parseNavigation('').view).toBe('home');
     expect(parseNavigation('?view=library').view).toBe('library');
+    expect(parseNavigation('?view=memos')).toMatchObject({ view: 'memos', q: '' });
+    expect(parseNavigation('?view=memos&q=会议')).toMatchObject({ view: 'memos', q: '会议' });
+    expect(navigationUrl({ ...emptyNavigation, view: 'memos', q: '会议' })).toBe('/?view=memos&q=%E4%BC%9A%E8%AE%AE');
     expect(parseNavigation('?view=trash&q=test').view).toBe('trash');
     for (const search of ['?q=中文', '?groupId=ungrouped', '?tagIds=a,b', '?pinned=false', '?sort=title', '?view=home&q=old']) expect(parseNavigation(search).view).toBe('library');
     expect(navigationUrl({ ...emptyNavigation, view: 'home' })).toBe('/');

@@ -15,19 +15,20 @@ export interface HomepagePreferences {
   showClock: boolean;
   showCalendar: boolean;
   showWeather: boolean;
+  showMemo: boolean;
   weatherLocation: WeatherLocation | null;
   shortcutIconSize: number;
   tileAppearance: TileAppearance;
 }
 export const DEFAULT_HOMEPAGE_PREFERENCES: HomepagePreferences = {
-  wallpaperId: 'sunset-fields', searchProvider: 'bing', showClock: true, showCalendar: true, showWeather: true, weatherLocation: null, shortcutIconSize: DEFAULT_SHORTCUT_ICON_SIZE, tileAppearance: DEFAULT_TILE_APPEARANCE,
+  wallpaperId: 'sunset-fields', searchProvider: 'bing', showClock: true, showCalendar: true, showWeather: true, showMemo: true, weatherLocation: null, shortcutIconSize: DEFAULT_SHORTCUT_ICON_SIZE, tileAppearance: DEFAULT_TILE_APPEARANCE,
 };
 export interface HomepageShortcut { id: Id; title: string; url: string; icon: IconChoice }
 export interface HomepageFolder { id: Id | null; name: string; count: number; preview: HomepageShortcut[] }
 export interface Homepage {
   revision: number; layout: HomepageLayout; pinnedIds: Id[]; preferences: HomepagePreferences; counts: { active: number; pinned: number }; folders: HomepageFolder[];
 }
-export interface HomepageSaveInput { operationId: Id; baseRevision: number; preferences: Omit<HomepagePreferences, 'tileAppearance' | 'showWeather' | 'weatherLocation' | 'shortcutIconSize'> & Partial<Pick<HomepagePreferences, 'tileAppearance' | 'showWeather' | 'weatherLocation' | 'shortcutIconSize'>> }
+export interface HomepageSaveInput { operationId: Id; baseRevision: number; preferences: Omit<HomepagePreferences, 'tileAppearance' | 'showWeather' | 'showMemo' | 'weatherLocation' | 'shortcutIconSize'> & Partial<Pick<HomepagePreferences, 'tileAppearance' | 'showWeather' | 'showMemo' | 'weatherLocation' | 'shortcutIconSize'>> }
 export interface Bookmark {
   id: Id; url: string; title: string; note: string; groupId: Id | null; tagIds: Id[]; pinned: boolean;
   icon: IconChoice; createdAt: string; updatedAt: string; deletedAt: string | null; version: number;

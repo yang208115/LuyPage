@@ -7,8 +7,7 @@ import { ApiError } from './api';
 import { useBeforeUnload } from './ui';
 
 const fingerprint = (profile: HomepageLayoutProfile) => JSON.stringify(profile);
-const folderIds = (home: Homepage) => home.folders.filter(folder => folder.id !== null || folder.count > 0).map(folder => folder.id === null ? 'ungrouped' : `folder:${folder.id}`);
-const profileOf = (home: Homepage, device: HomepageDevice) => reconcileHomepageProfile(home.layout?.[device] ?? null, device, folderIds(home), home.pinnedIds ?? []);
+const profileOf = (home: Homepage, device: HomepageDevice) => reconcileHomepageProfile(home.layout?.[device] ?? null, device, [], home.pinnedIds ?? []);
 interface Editing { device: HomepageDevice; profile: HomepageLayoutProfile; revision: number; saved: string; history: HomepageLayoutProfile[] }
 export function useHomepageLayout(home: Homepage | undefined, guard: RefObject<() => boolean>, settingsOpen: boolean) {
   const { send, session } = useSession(); const client = useQueryClient();
@@ -79,7 +78,7 @@ export function useHomepageLayout(home: Homepage | undefined, guard: RefObject<(
       if (!alive.current) return;
       const state = current.current; if (!state) return;
       const saved = profileOf(latest, state.device);
-      const profile = keep ? reconcileHomepageProfile(state.profile, state.device, folderIds(latest), latest.pinnedIds) : saved;
+      const profile = keep ? reconcileHomepageProfile(state.profile, state.device, [], latest.pinnedIds) : saved;
       client.setQueryData(['private', session.user.id, 'homepage'], latest);
       attempt.current = null; setError(null);
       setEditing({ ...state, profile, revision: latest.revision, saved: fingerprint(saved), history: [] });
@@ -93,6 +92,6 @@ export function useHomepageLayout(home: Homepage | undefined, guard: RefObject<(
     retry: () => { setError(null); setRetry(value => value + 1); }, resolveConflict,
     canUndo: !!editing?.history.length && !error && !blocked,
     undo: () => setEditing(previous => !previous?.history.length ? previous : ({ ...previous, profile: previous.history.at(-1)!, history: previous.history.slice(0, -1) })),
-    reset: () => { if (home && window.confirm('恢复当前设备的默认主页布局？收藏和壁纸不会改变。')) change(defaultHomepageProfile(editing?.device ?? device, folderIds(home), home.pinnedIds)); },
+    reset: () => { if (home && window.confirm('恢复当前设备的默认主页布局？收藏和壁纸不会改变。')) change(defaultHomepageProfile(editing?.device ?? device, [], home.pinnedIds)); },
   };
 }

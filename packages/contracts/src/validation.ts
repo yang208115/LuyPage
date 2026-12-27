@@ -74,7 +74,7 @@ export function normalizeUrl(value: string): { url: string; normalizedUrl: strin
   return { url, normalizedUrl, hostname: parsed.hostname };
 }
 
-function textSchema(max: number, trim = false, min = 0) {
+export function textSchema(max: number, trim = false, min = 0) {
   return z.string().refine((value) => !hasInvalidUnicode(value), '文本包含不合法的 Unicode 字符')
     .transform((value) => trim ? value.trim() : value)
     .refine((value) => codePointLength(value) >= min, '内容不能为空')
@@ -83,8 +83,8 @@ function textSchema(max: number, trim = false, min = 0) {
 
 // Entity IDs are opaque ASCII identifiers; only mutation operation IDs require UUID syntax.
 export const idSchema = z.string().regex(/^[A-Za-z0-9_-]{1,36}$/, '标识必须是 1–36 个 ASCII 字母、数字、短横线或下划线');
-const operationIdSchema = z.uuid();
-const versionSchema = z.number().int().positive();
+export const operationIdSchema = z.uuid();
+export const versionSchema = z.number().int().positive();
 
 function uniqueIds(max?: number) {
   const schema = z.array(idSchema);
@@ -157,6 +157,7 @@ export const homepagePreferencesSchema = z.strictObject({
   showClock: z.boolean(),
   showCalendar: z.boolean(),
   showWeather: z.boolean().default(true),
+  showMemo: z.boolean().default(true),
   weatherLocation: weatherLocationSchema.nullable().default(null),
   shortcutIconSize: shortcutIconSizeSchema.default(DEFAULT_SHORTCUT_ICON_SIZE),
   tileAppearance: tileAppearanceSchema.default(() => ({ defaults: null, overrides: {} })),
@@ -164,7 +165,7 @@ export const homepagePreferencesSchema = z.strictObject({
 export const homepageSaveSchema = z.strictObject({
   operationId: operationIdSchema,
   baseRevision: z.number().int().nonnegative(),
-  preferences: homepagePreferencesSchema.extend({ tileAppearance: tileAppearanceSchema.optional(), showWeather: z.boolean().optional(), weatherLocation: weatherLocationSchema.nullable().optional(), shortcutIconSize: shortcutIconSizeSchema.optional() }),
+  preferences: homepagePreferencesSchema.extend({ tileAppearance: tileAppearanceSchema.optional(), showWeather: z.boolean().optional(), showMemo: z.boolean().optional(), weatherLocation: weatherLocationSchema.nullable().optional(), shortcutIconSize: shortcutIconSizeSchema.optional() }),
 });
 
 export const placementSchema = z.union([

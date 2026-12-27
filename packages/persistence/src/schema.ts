@@ -1,4 +1,4 @@
-import { sql } from 'drizzle-orm';
+import { desc, sql } from 'drizzle-orm';
 import { check, foreignKey, index, integer, primaryKey, sqliteTable, text, unique } from 'drizzle-orm/sqlite-core';
 import { DEFAULT_PREFERENCES, DEFAULT_HOMEPAGE_PREFERENCES, DEFAULT_HOMEPAGE_LAYOUT, type HomepageLayout, type LayoutPreferences, type HomepagePreferences } from '@luypage/contracts';
 
@@ -61,3 +61,26 @@ export const mutationReceipts = sqliteTable('mutation_receipts', {
 export const mutationGuards = sqliteTable('mutation_guards', {
   id: text('id').primaryKey(), passed: integer('passed').notNull(),
 }, t => [check('guard_passed', sql`${t.passed} = 1`)]);
+export const aiSettings = sqliteTable('ai_settings', {
+  ownerId: text('owner_id').primaryKey().references(() => users.id, { onDelete: 'cascade' }),
+  baseUrl: text('base_url').notNull(),
+  apiKey: text('api_key').notNull(),
+  model: text('model').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});
+export const memos = sqliteTable('memos', {
+  ownerId: text('owner_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  id: text('id').notNull(),
+  title: text('title').notNull(),
+  content: text('content').notNull(),
+  searchKey: text('search_key').notNull(),
+  pinned: integer('pinned', { mode: 'boolean' }).notNull().default(false),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+  version: integer('version').notNull().default(1),
+}, t => [
+  primaryKey({ columns: [t.ownerId, t.id] }),
+  index('memos_list_order').on(t.ownerId, desc(t.pinned), desc(t.updatedAt), t.id),
+  check('memo_pinned_boolean', sql`${t.pinned} IN (0, 1)`),
+  check('memo_version_positive', sql`${t.version} > 0`),
+]);

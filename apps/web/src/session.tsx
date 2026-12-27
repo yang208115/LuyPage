@@ -1,8 +1,12 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { ArrowUpRight, LoaderCircle, LockKeyhole, RefreshCw } from 'lucide-react';
+import { ArrowUpRight, Bookmark, LoaderCircle, LockKeyhole, RefreshCw } from 'lucide-react';
 import type { Session } from '@luypage/contracts';
 import { ApiError, isAuthenticationError, request, type PrivateRequest } from './api';
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
+import { Button, buttonVariants } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
+import { cn } from '@/lib/utils';
 
 interface SessionContextValue {
   session: Session; expired: boolean; checking: boolean;
@@ -84,38 +88,87 @@ export function SessionBoundary({ children }: { children: ReactNode }) {
     if (url) window.location.assign(url);
   }
 
-  if (!session) return <main className="session-screen">
-    <div className="session-card">
-      <div className="brand-mark"><LockKeyhole size={26} /></div>
-      <p className="eyebrow">LUYPAGE · 私人导航</p>
-      <h1>{checking ? '正在打开你的小世界' : loggedOut ? '已退出登录' : '先确认是你，再打开收藏'}</h1>
-      <p>{checking ? '正在安全地连接你的收藏空间…' : error?.message || '私有内容与草稿已从当前页面清除。'}</p>
-      {checking ? <LoaderCircle className="spin" aria-label="正在连接" /> : <div className="button-row">
-        <a className="button primary" href="/cdn-cgi/access/login" target="_blank" rel="noreferrer"><ArrowUpRight size={16} />新窗口登录</a>
-        <button onClick={() => void verify().catch(() => undefined)}><RefreshCw size={16} />重新检查</button>
-      </div>}
-      {!checking && <small>生产认证尚未配置时无法进入。开发环境请使用 localhost 的本地服务。</small>}
-    </div>
-  </main>;
+  if (!session) {
+    return (
+      <main className="flex min-h-dvh items-center justify-center bg-background p-6">
+        <Card className="w-full max-w-md p-8 shadow-lg">
+          <div className="mb-6 flex items-center gap-3">
+            <span className="flex size-10 items-center justify-center rounded-xl bg-primary text-primary-foreground shadow-xs">
+              {checking ? <Bookmark className="size-5" /> : <LockKeyhole className="size-5" />}
+            </span>
+            <span className="text-base font-semibold tracking-tight text-foreground">LuyPage</span>
+          </div>
+          <h1 className="text-xl font-semibold tracking-tight text-foreground">
+            {checking ? '正在连接私人空间' : loggedOut ? '已退出登录' : '请先验证你的身份'}
+          </h1>
+          <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
+            {checking ? '正在安全校验会话与本地工作区…' : error?.message || '私有内容与草稿已从当前页面清除。'}
+          </p>
+          <div className="mt-6 flex flex-wrap items-center gap-2.5">
+            {checking ? (
+              <div className="inline-flex items-center gap-2 text-xs text-muted-foreground">
+                <LoaderCircle className="size-4 spin" aria-label="正在连接" />
+                <span>正在校验会话</span>
+              </div>
+            ) : (
+              <>
+                <a className={cn(buttonVariants({ variant: 'default' }))} href="/cdn-cgi/access/login" target="_blank" rel="noreferrer">
+                  <ArrowUpRight data-icon="inline-start" />
+                  新窗口登录
+                </a>
+                <Button variant="outline" onClick={() => void verify().catch(() => undefined)}>
+                  <RefreshCw data-icon="inline-start" />
+                  重新检查
+                </Button>
+              </>
+            )}
+          </div>
+          {!checking && (
+            <p className="mt-5 text-xs text-muted-foreground">
+              生产认证尚未配置时无法进入。开发环境请使用 localhost 的本地服务。
+            </p>
+          )}
+        </Card>
+      </main>
+    );
+  }
 
-  return <SessionContext.Provider value={{ session, expired, checking, send, verify, logout }}>
-    <div key={session.user.id}>
-      {identityChanged && <div className="identity-notice" role="status">已切换登录身份，前一身份的缓存、选择和草稿已清除。<button onClick={() => setIdentityChanged(false)}>知道了</button></div>}
-      {children}
-    </div>
-  </SessionContext.Provider>;
+  return (
+    <SessionContext.Provider value={{ session, expired, checking, send, verify, logout }}>
+      <div key={session.user.id}>
+        {identityChanged && (
+          <div className="relative z-50 flex items-center justify-center gap-3 border-b border-amber-500/30 bg-amber-500/15 px-4 py-2 text-xs text-amber-900 dark:text-amber-100" role="status">
+            <span>已切换登录身份，前一身份的缓存、选择和草稿已清除。</span>
+            <Button variant="outline" size="sm" className="h-6 px-2 text-xs" onClick={() => setIdentityChanged(false)}>知道了</Button>
+          </div>
+        )}
+        {children}
+      </div>
+    </SessionContext.Provider>
+  );
 }
 
 export function SessionNotice() {
   const { session, expired, checking, verify } = useSession();
   if (!expired) return null;
-  return <div className="notice warning" role="alert">
-    <LockKeyhole size={20} />
-    <div><strong>需要重新认证</strong><p>当前表单与布局草稿仍保留。请在新窗口登录同一账号，再返回检查会话；切换账号会清除旧草稿。</p>
-      <div className="button-row">
-        <a className="button small" href={session.loginUrl} target="_blank" rel="noreferrer">新窗口重新认证<ArrowUpRight size={14} /></a>
-        <button className="small" disabled={checking} onClick={() => void verify().catch(() => undefined)}>{checking ? '正在检查…' : '我已登录，检查会话'}</button>
+  return (
+    <Alert variant="warning" role="alert">
+      <LockKeyhole />
+      <div className="min-w-0 flex-1">
+        <AlertTitle>需要重新认证</AlertTitle>
+        <AlertDescription>
+          <p>当前表单与布局草稿仍保留。请在新窗口登录同一账号，再返回检查会话；切换账号会清除旧草稿。</p>
+          <div className="mt-2 flex flex-wrap gap-2">
+            <a className={cn(buttonVariants({ variant: 'outline', size: 'sm' }))} href={session.loginUrl} target="_blank" rel="noreferrer">
+              新窗口重新认证
+              <ArrowUpRight data-icon="inline-end" />
+            </a>
+            <Button variant="default" size="sm" disabled={checking} onClick={() => void verify().catch(() => undefined)}>
+              {checking ? '正在检查…' : '我已登录，检查会话'}
+            </Button>
+          </div>
+        </AlertDescription>
       </div>
-    </div>
-  </div>;
+    </Alert>
+  );
 }

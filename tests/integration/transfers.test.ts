@@ -79,7 +79,7 @@ describe('bookmark transfers and automatic icons', () => {
       expect((await request(alice, `/bookmarks/${builtin.id}/icon`)).status).toBe(404); expect(mock).not.toHaveBeenCalled();
       const response = await request(alice, `/bookmarks/${automatic.id}/icon`); expect(response.status).toBe(200);
       expect(response.headers.get('cache-control')).toContain('no-store');
-      expect(mock.mock.calls[0]?.[0]).toBe('https://icons.duckduckgo.com/ip3/www.cloudflare.com.ico');
+      expect(mock.mock.calls[0]?.[0]).toBe('https://t2.gstatic.com/faviconV2?client=SOCIAL&type=FAVICON&fallback_opts=TYPE,SIZE,URL&url=https://www.cloudflare.com&size=64');
       expect(mock.mock.calls[0]?.[1]?.redirect).toBe('manual');
     } finally { mock.mockRestore(); }
   });
