@@ -1,3 +1,4 @@
+import { applyD1Migrations } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
 import { createMiddleware } from 'hono/factory';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -1586,5 +1587,263 @@ describe('Round 2 D1 Integration Regressions: Atomic Sync Fences, Partial/Malfor
     expect(ovAfterGenuineFail.connections.find(c => c.provider === 'nekops')?.lastStatus).toBe(
       'error',
     );
+  });
+
+  it('Round-5 P1-#10 D1 0010 -> 0011 migration: backfills pre-upgrade active CI failures across all 6 D1 upgrade scenarios and blocks incomparable success runs', async () => {
+    // Rewind 0011 on local D1, seed 6 authentic 0010 accounts while `github_workflow_failures` does NOT exist,
+    // then apply `0011_github_workflow_failures.sql` via `applyD1Migrations` and run all 6 scenarios!
+    await env.DB.prepare("DELETE FROM d1_migrations WHERE name LIKE '0011_%'").run();
+    await env.DB.prepare('DROP TABLE IF EXISTS github_workflow_failures').run();
+
+    const checkBefore = await env.DB.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'github_workflow_failures'",
+    ).first();
+    expect(checkBefore).toBeNull();
+
+    type RawRun = {
+      id?: number;
+      workflow_id: number;
+      name: string;
+      head_branch: string;
+      status: string;
+      conclusion: string | null;
+    };
+    let currentRuns: RawRun[] = [];
+    const d1UpgradeTransport: ConnectorTransport = async req => {
+      if (req.url === 'https://api.github.com/user') {
+        return { status: 200, ok: true, text: '{"login":"yunyang"}' };
+      }
+      if (req.url.includes('/search/issues')) {
+        return { status: 200, ok: true, text: '{"total_count":0,"items":[]}' };
+      }
+      if (req.url === 'https://api.github.com/repos/yunyang/core') {
+        return {
+          status: 200,
+          ok: true,
+          text: '{"full_name":"yunyang/core","default_branch":"main"}',
+        };
+      }
+      if (req.url === 'https://api.github.com/repos/yunyang/core/actions/runs/500') {
+        return {
+          status: 200,
+          ok: true,
+          text: JSON.stringify({
+            id: 500,
+            workflow_id: 100,
+            name: 'CI',
+            head_branch: 'main',
+            status: 'completed',
+            conclusion: 'failure',
+            html_url: 'https://github.com/yunyang/core/actions/runs/500',
+          }),
+        };
+      }
+      if (req.url.startsWith('https://api.github.com/repos/yunyang/core/actions/runs?')) {
+        return {
+          status: 200,
+          ok: true,
+          text: JSON.stringify({ workflow_runs: currentRuns }),
+        };
+      }
+      return { status: 404, ok: false, text: '{}' };
+    };
+
+    const app = buildApp(d1UpgradeTransport);
+    const callOwnerJson = async <T>(
+      owner: string,
+      path: string,
+      method = 'GET',
+      body?: unknown,
+    ): Promise<T> => {
+      const r = await app.fetch(
+        new Request(`http://localhost/api${path}`, {
+          method,
+          headers: {
+            'X-Test-Owner': owner,
+            Origin: env.APP_ORIGIN,
+            'Content-Type': 'application/json',
+          },
+          ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        }),
+        env,
+      );
+      expect(r.ok, await r.clone().text()).toBe(true);
+      return r.json() as Promise<T>;
+    };
+
+    const owners: { id: string; version: number }[] = [];
+    const fetchedAt = '2026-12-28T02:30:00.000Z';
+    try {
+      for (let idx = 0; idx < 6; idx++) {
+        const uid = await createOwner();
+        const saved = await callOwnerJson<MutationResult<ServiceConnection>>(
+          uid,
+          '/integrations/connections',
+          'PUT',
+          {
+            operationId: crypto.randomUUID(),
+            provider: 'github',
+            name: 'GitHub',
+            baseUrl: 'https://api.github.com',
+            authMode: 'bearer',
+            config: { repos: ['yunyang/core'] },
+            credentials: { bearerToken: 'ghp_d1_0010' },
+          },
+        );
+        const snap0010 = JSON.stringify({
+          connectionId: saved.data.id,
+          connectionName: 'GitHub',
+          browserUrl: 'https://github.com/yunyang',
+          fetchedAt,
+          subsetStates: {
+            reviewPrs: 'complete',
+            authoredPrs: 'complete',
+            issues: 'complete',
+            repos: 'complete',
+          },
+          subsetFetchedAt: { repos: fetchedAt },
+          username: 'yunyang',
+          reviewRequestedPrs: [],
+          authoredPrs: [],
+          assignedIssues: [],
+          repos: [
+            {
+              fullName: 'yunyang/core',
+              htmlUrl: 'https://github.com/yunyang/core',
+              defaultBranch: 'main',
+              openIssuesCount: 0,
+              pushedAt: fetchedAt,
+              ciStatus: 'failure',
+              ciWorkflowName: 'CI',
+              ciUrl: 'https://github.com/yunyang/core/actions/runs/500',
+            },
+          ],
+        });
+        await env.DB.prepare(
+          `INSERT INTO service_snapshots (owner_id, connection_id, provider, payload_json, fetched_at)
+           VALUES (?, ?, 'github', ?, ?)`,
+        )
+          .bind(uid, saved.data.id, snap0010, fetchedAt)
+          .run();
+        await env.DB.prepare(
+          `INSERT INTO inbox_items (
+            owner_id, id, source, dedup_key, severity, title, summary, target_url, target_view,
+            first_seen_at, last_seen_at
+          ) VALUES (?, ?, 'github', 'github:ci_failed:yunyang/core', 'warning',
+            'GitHub Actions 构建失败：yunyang/core',
+            '默认分支 main 工作流 CI 最近一次已完成运行未通过',
+            'https://github.com/yunyang/core/actions/runs/500',
+            'hub-dev', ?, ?)`,
+        )
+          .bind(uid, crypto.randomUUID(), fetchedAt, fetchedAt)
+          .run();
+        owners.push({ id: uid, version: saved.data.version });
+      }
+    } finally {
+      // Apply 0011 migration via real Cloudflare D1 `applyD1Migrations`!
+      await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
+    }
+
+    const getSeverity = async (uid: string) => {
+      const page = await callOwnerJson<InboxPage>(uid, '/inbox?filter=all');
+      return page.items.find(i => i.dedupKey === 'github:ci_failed:yunyang/core')?.severity;
+    };
+
+    // 1. Pause & re-enable, then only B (101, Docs) succeeds -> `warning`
+    const paused0 = await callOwnerJson<MutationResult<ServiceConnection>>(
+      owners[0]!.id,
+      '/integrations/connections',
+      'PUT',
+      {
+        operationId: crypto.randomUUID(),
+        provider: 'github',
+        name: 'GitHub',
+        baseUrl: 'https://api.github.com',
+        authMode: 'bearer',
+        config: { repos: ['yunyang/core'] },
+        enabled: false,
+        version: owners[0]!.version,
+      },
+    );
+    await callOwnerJson<MutationResult<ServiceConnection>>(
+      owners[0]!.id,
+      '/integrations/connections',
+      'PUT',
+      {
+        operationId: crypto.randomUUID(),
+        provider: 'github',
+        name: 'GitHub',
+        baseUrl: 'https://api.github.com',
+        authMode: 'bearer',
+        config: { repos: ['yunyang/core'] },
+        enabled: true,
+        version: paused0.data.version,
+      },
+    );
+    currentRuns = [
+      { id: 501, workflow_id: 101, name: 'Docs', head_branch: 'main', status: 'completed', conclusion: 'success' },
+    ];
+    await callOwnerJson(owners[0]!.id, '/integrations/connections/github/sync', 'POST', {});
+    expect(await getSeverity(owners[0]!.id)).toBe('warning');
+
+    // 2. Only B (101, Docs) fails, next round only B (101, Docs) succeeds -> `warning`
+    currentRuns = [
+      { id: 501, workflow_id: 101, name: 'Docs', head_branch: 'main', status: 'completed', conclusion: 'failure' },
+    ];
+    await callOwnerJson(owners[1]!.id, '/integrations/connections/github/sync', 'POST', {});
+    expect(await getSeverity(owners[1]!.id)).toBe('warning');
+    currentRuns = [
+      { id: 502, workflow_id: 101, name: 'Docs', head_branch: 'main', status: 'completed', conclusion: 'success' },
+    ];
+    await callOwnerJson(owners[1]!.id, '/integrations/connections/github/sync', 'POST', {});
+    expect(await getSeverity(owners[1]!.id)).toBe('warning');
+
+    // 3. A's 500 is still re-running (`in_progress`), same-page 499 is `success` -> `warning`
+    currentRuns = [
+      { id: 500, workflow_id: 100, name: 'CI', head_branch: 'main', status: 'in_progress', conclusion: null },
+      { id: 499, workflow_id: 100, name: 'CI', head_branch: 'main', status: 'completed', conclusion: 'success' },
+    ];
+    await callOwnerJson(owners[2]!.id, '/integrations/connections/github/sync', 'POST', {});
+    expect(await getSeverity(owners[2]!.id)).toBe('warning');
+
+    // 4. Same-name workflow 103 ('CI') succeeds, A absent from page -> `warning`
+    currentRuns = [
+      { id: 503, workflow_id: 103, name: 'CI', head_branch: 'main', status: 'completed', conclusion: 'success' },
+    ];
+    await callOwnerJson(owners[3]!.id, '/integrations/connections/github/sync', 'POST', {});
+    expect(await getSeverity(owners[3]!.id)).toBe('warning');
+
+    // 5. Only B (101, Docs) succeeds without pausing -> `warning`
+    currentRuns = [
+      { id: 501, workflow_id: 101, name: 'Docs', head_branch: 'main', status: 'completed', conclusion: 'success' },
+    ];
+    await callOwnerJson(owners[4]!.id, '/integrations/connections/github/sync', 'POST', {});
+    expect(await getSeverity(owners[4]!.id)).toBe('warning');
+
+    // 6. First test incomparable success (missing `id` and timestamp) on A (100) -> stays `warning` & `degraded`,
+    //    then A (100) succeeds on run 504 -> transitions to `resolved`!
+    currentRuns = [
+      { workflow_id: 100, name: 'CI', head_branch: 'main', status: 'completed', conclusion: 'success' },
+    ];
+    const missingOrderRes = await callOwnerJson<{ connection: ServiceConnection }>(
+      owners[5]!.id,
+      '/integrations/connections/github/sync',
+      'POST',
+      {},
+    );
+    expect(missingOrderRes.connection.lastStatus).toBe('degraded');
+    expect(await getSeverity(owners[5]!.id)).toBe('warning');
+
+    currentRuns = [
+      { id: 504, workflow_id: 100, name: 'CI', head_branch: 'main', status: 'completed', conclusion: 'success' },
+    ];
+    const resolvedRes = await callOwnerJson<{ connection: ServiceConnection }>(
+      owners[5]!.id,
+      '/integrations/connections/github/sync',
+      'POST',
+      {},
+    );
+    expect(resolvedRes.connection.lastStatus).toBe('ok');
+    expect(await getSeverity(owners[5]!.id)).toBe('resolved');
   });
 });

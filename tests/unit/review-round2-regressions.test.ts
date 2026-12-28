@@ -22,6 +22,10 @@ import {
   assertStrongMasterKey,
   encryptCredentials,
   fetchConnectorTransport,
+  listInbox,
+  saveServiceConnection,
+  syncServiceConnection,
+  type ConnectorTransport,
 } from '@luypage/persistence';
 import {
   REVOCATION_DOMAIN_PREFIX,
@@ -1431,6 +1435,380 @@ describe('Round 2 Review Regressions: Workload Pinning, TLS 1.3 4-Role Matrix, D
       });
     } finally {
       await new Promise<void>(r => mockNekops.close(() => r()));
+    }
+  });
+
+  it('Round-5 P1-#10: migrates active 0010 GitHub CI failures into 0011 SQLite table across all 6 upgrade scenarios, refuses display-name guessing when unmapped, and blocks incomparable success runs', async () => {
+    const masterKey = randomBytes(32).toString('hex');
+    const allMigrationsDir = path.resolve('packages/persistence/migrations');
+    const mig0010Dir = path.join(tmpDir, 'mig-0010-upgrade-ci');
+    mkdirSync(mig0010Dir, { recursive: true });
+    for (const f of [
+      '0001_core.sql',
+      '0002_jobs.sql',
+      '0003_homepage.sql',
+      '0004_homepage_layout.sql',
+      '0005_ai_settings.sql',
+      '0006_memos.sql',
+      '0007_workspaces_and_todos.sql',
+      '0008_integrations_and_inbox.sql',
+      '0009_phase3_integrations.sql',
+      '0010_sync_fences_and_archive_reason.sql',
+    ]) {
+      copyFileSync(path.join(allMigrationsDir, f), path.join(mig0010Dir, f));
+    }
+
+    const upgradeDbPath = path.join(tmpDir, 'upgrade-0010-to-0011-ci.db');
+    const encGhCreds = await encryptCredentials({ bearerToken: 'ghp_upgrade_tok' }, masterKey);
+    const ownerIds = ['u-up-1', 'u-up-2', 'u-up-3', 'u-up-4', 'u-up-5', 'u-up-6', 'u-up-unmapped', 'u-up-inbox-only'];
+
+    // Step 1: Initialize strictly with 0001..0010 (table `github_workflow_failures` MUST NOT exist yet)
+    // and seed authentic 2660b00-format `service_snapshots` + `inbox_items` (`warning`) for each account!
+    const preDb = new SqliteD1Database(upgradeDbPath);
+    preDb.applyMigrations(mig0010Dir);
+    const preTable = preDb.sqlite
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='github_workflow_failures'")
+      .get();
+    expect(preTable).toBeUndefined();
+
+    const fetchedAt = '2026-12-28T02:00:00.000Z';
+    const legacySnapshotPayload = JSON.stringify({
+      connectionId: 'conn-gh',
+      connectionName: 'GitHub',
+      browserUrl: 'https://github.com/yunyang',
+      fetchedAt,
+      subsetStates: {
+        reviewPrs: 'complete',
+        authoredPrs: 'complete',
+        issues: 'complete',
+        repos: 'complete',
+      },
+      subsetFetchedAt: {
+        reviewPrs: fetchedAt,
+        authoredPrs: fetchedAt,
+        issues: fetchedAt,
+        repos: fetchedAt,
+      },
+      username: 'yunyang',
+      reviewRequestedPrs: [],
+      authoredPrs: [],
+      assignedIssues: [],
+      repos: [
+        {
+          fullName: 'yunyang/core',
+          htmlUrl: 'https://github.com/yunyang/core',
+          defaultBranch: 'main',
+          openIssuesCount: 0,
+          pushedAt: fetchedAt,
+          ciStatus: 'failure',
+          ciWorkflowName: 'CI',
+          ciUrl: 'https://github.com/yunyang/core/actions/runs/500',
+        },
+      ],
+    });
+
+    for (const uid of ownerIds) {
+      preDb.sqlite
+        .prepare("INSERT INTO users (id, created_at) VALUES (?, ?)")
+        .run(uid, fetchedAt);
+      preDb.sqlite
+        .prepare("INSERT INTO workspace_state (owner_id, data_revision) VALUES (?, 1)")
+        .run(uid);
+      preDb.sqlite
+        .prepare(
+          `INSERT INTO service_connections (
+            owner_id, id, instance_uid, sync_seq, provider, name, base_url, browser_url, auth_mode,
+            config_json, encrypted_credentials, credential_flags_json, enabled, poll_interval_sec,
+            last_sync_at, last_status, created_at, updated_at, version
+          ) VALUES (?, 'conn-gh', 'inst-0010', 1, 'github', 'GitHub', 'https://api.github.com', 'https://github.com', 'bearer',
+            '{"repos":["yunyang/core"]}', ?, '{"bearerToken":true,"customHeader":false,"clientCert":false,"caCert":false}',
+            ?, 120, ?, 'ok', ?, ?, 1)`,
+        )
+        .run(uid, encGhCreds, uid === 'u-up-inbox-only' ? 0 : 1, fetchedAt, fetchedAt, fetchedAt);
+      if (uid !== 'u-up-inbox-only') {
+        preDb.sqlite
+          .prepare(
+            `INSERT INTO service_snapshots (owner_id, connection_id, provider, payload_json, fetched_at)
+             VALUES (?, 'conn-gh', 'github', ?, ?)`,
+          )
+          .run(uid, legacySnapshotPayload, fetchedAt);
+      }
+      preDb.sqlite
+        .prepare(
+          `INSERT INTO inbox_items (
+            owner_id, id, source, dedup_key, severity, title, summary, target_url, target_view,
+            first_seen_at, last_seen_at
+          ) VALUES (?, 'inb-ci-1', 'github', 'github:ci_failed:yunyang/core', 'warning',
+            'GitHub Actions 构建失败：yunyang/core',
+            '默认分支 main 工作流 CI 最近一次已完成运行未通过',
+            'https://github.com/yunyang/core/actions/runs/500',
+            'hub-dev', ?, ?)`,
+        )
+        .run(uid, fetchedAt, fetchedAt);
+    }
+    preDb.close();
+
+    // Step 2: Apply 0011 migration on the existing 0010 SQLite file and verify immediate durable backfill!
+    const postDb = new SqliteD1Database(upgradeDbPath);
+    try {
+      const applied = postDb.applyMigrations(allMigrationsDir);
+      expect(applied).toEqual(['0011_github_workflow_failures.sql']);
+
+      const migratedCount = (
+        postDb.sqlite
+          .prepare("SELECT count(*) AS cnt FROM github_workflow_failures WHERE workflow_key = 'legacy:run:500' AND failed_run_id = 500")
+          .get() as { cnt: number }
+      ).cnt;
+      expect(migratedCount).toBe(ownerIds.length);
+
+      const d1 = postDb.asD1();
+      type RunItem = {
+        id?: number;
+        workflow_id: number;
+        name: string;
+        head_branch: string;
+        status: string;
+        conclusion: string | null;
+        updated_at?: string;
+      };
+      let activeRuns: RunItem[] = [];
+      let run500DetailStatus: 'mapped_100' | 'not_found' = 'mapped_100';
+
+      const mockGhTransport: ConnectorTransport = async req => {
+        if (req.url === 'https://api.github.com/user') {
+          return { status: 200, ok: true, text: '{"login":"yunyang"}' };
+        }
+        if (req.url.includes('/search/issues')) {
+          return { status: 200, ok: true, text: '{"total_count":0,"items":[]}' };
+        }
+        if (req.url === 'https://api.github.com/repos/yunyang/core') {
+          return { status: 200, ok: true, text: '{"full_name":"yunyang/core","default_branch":"main"}' };
+        }
+        if (req.url === 'https://api.github.com/repos/yunyang/core/actions/runs/500') {
+          if (run500DetailStatus === 'not_found') {
+            return { status: 404, ok: false, text: '{"message":"Not Found"}' };
+          }
+          return {
+            status: 200,
+            ok: true,
+            text: JSON.stringify({
+              id: 500,
+              workflow_id: 100,
+              name: 'CI',
+              head_branch: 'main',
+              status: 'completed',
+              conclusion: 'failure',
+              html_url: 'https://github.com/yunyang/core/actions/runs/500',
+            }),
+          };
+        }
+        if (req.url.startsWith('https://api.github.com/repos/yunyang/core/actions/runs?')) {
+          return { status: 200, ok: true, text: JSON.stringify({ workflow_runs: activeRuns }) };
+        }
+        return { status: 404, ok: false, text: '{}' };
+      };
+
+      const readSeverity = async (uid: string) => {
+        const page = await listInbox(d1, uid, { filter: 'all' });
+        return page.items.find(i => i.dedupKey === 'github:ci_failed:yunyang/core')?.severity;
+      };
+
+      // Row 1: Pause and re-enable immediately after upgrade, then only B (101, Docs) succeeds -> `warning`
+      const paused1 = await saveServiceConnection(
+        d1,
+        'u-up-1',
+        {
+          operationId: crypto.randomUUID(),
+          provider: 'github',
+          name: 'GitHub',
+          baseUrl: 'https://api.github.com',
+          authMode: 'bearer',
+          config: { repos: ['yunyang/core'] },
+          enabled: false,
+          pollIntervalSec: 120,
+          version: 1,
+        },
+        masterKey,
+      );
+      await saveServiceConnection(
+        d1,
+        'u-up-1',
+        {
+          operationId: crypto.randomUUID(),
+          provider: 'github',
+          name: 'GitHub',
+          baseUrl: 'https://api.github.com',
+          authMode: 'bearer',
+          config: { repos: ['yunyang/core'] },
+          enabled: true,
+          pollIntervalSec: 120,
+          version: paused1.data.version,
+        },
+        masterKey,
+      );
+      activeRuns = [
+        { id: 501, workflow_id: 101, name: 'Docs', head_branch: 'main', status: 'completed', conclusion: 'success' },
+      ];
+      await syncServiceConnection(d1, 'u-up-1', 'github', masterKey, mockGhTransport);
+      expect(await readSeverity('u-up-1')).toBe('warning');
+
+      // Row 2: Only B (101, Docs) fails, next round only B (101, Docs) succeeds -> `warning`
+      activeRuns = [
+        { id: 501, workflow_id: 101, name: 'Docs', head_branch: 'main', status: 'completed', conclusion: 'failure' },
+      ];
+      await syncServiceConnection(d1, 'u-up-2', 'github', masterKey, mockGhTransport);
+      expect(await readSeverity('u-up-2')).toBe('warning');
+      activeRuns = [
+        { id: 502, workflow_id: 101, name: 'Docs', head_branch: 'main', status: 'completed', conclusion: 'success' },
+      ];
+      await syncServiceConnection(d1, 'u-up-2', 'github', masterKey, mockGhTransport);
+      expect(await readSeverity('u-up-2')).toBe('warning');
+
+      // Row 3: A's run 500 is still re-running (`in_progress`) while 499 on same page is `success` -> `warning`
+      activeRuns = [
+        { id: 500, workflow_id: 100, name: 'CI', head_branch: 'main', status: 'in_progress', conclusion: null },
+        { id: 499, workflow_id: 100, name: 'CI', head_branch: 'main', status: 'completed', conclusion: 'success' },
+      ];
+      await syncServiceConnection(d1, 'u-up-3', 'github', masterKey, mockGhTransport);
+      expect(await readSeverity('u-up-3')).toBe('warning');
+
+      // Row 4: Same-name workflow 103 ('CI') succeeds while A (100) is absent from page -> `warning`
+      activeRuns = [
+        { id: 503, workflow_id: 103, name: 'CI', head_branch: 'main', status: 'completed', conclusion: 'success' },
+      ];
+      await syncServiceConnection(d1, 'u-up-4', 'github', masterKey, mockGhTransport);
+      expect(await readSeverity('u-up-4')).toBe('warning');
+
+      // Row 5: Only B (101, Docs) succeeds (plus pause + re-enable + B succeeds again!) -> `warning`
+      activeRuns = [
+        { id: 501, workflow_id: 101, name: 'Docs', head_branch: 'main', status: 'completed', conclusion: 'success' },
+      ];
+      const sync5 = await syncServiceConnection(d1, 'u-up-5', 'github', masterKey, mockGhTransport);
+      expect(await readSeverity('u-up-5')).toBe('warning');
+      const paused5 = await saveServiceConnection(
+        d1,
+        'u-up-5',
+        {
+          operationId: crypto.randomUUID(),
+          provider: 'github',
+          name: 'GitHub',
+          baseUrl: 'https://api.github.com',
+          authMode: 'bearer',
+          config: { repos: ['yunyang/core'] },
+          enabled: false,
+          pollIntervalSec: 120,
+          version: sync5.connection.version,
+        },
+        masterKey,
+      );
+      await saveServiceConnection(
+        d1,
+        'u-up-5',
+        {
+          operationId: crypto.randomUUID(),
+          provider: 'github',
+          name: 'GitHub',
+          baseUrl: 'https://api.github.com',
+          authMode: 'bearer',
+          config: { repos: ['yunyang/core'] },
+          enabled: true,
+          pollIntervalSec: 120,
+          version: paused5.data.version,
+        },
+        masterKey,
+      );
+      await syncServiceConnection(d1, 'u-up-5', 'github', masterKey, mockGhTransport);
+      expect(await readSeverity('u-up-5')).toBe('warning');
+
+      // Row 6: A (100, CI) succeeds on run 504 -> `resolved`!
+      activeRuns = [
+        { id: 504, workflow_id: 100, name: 'CI', head_branch: 'main', status: 'completed', conclusion: 'success' },
+      ];
+      await syncServiceConnection(d1, 'u-up-6', 'github', masterKey, mockGhTransport);
+      expect(await readSeverity('u-up-6')).toBe('resolved');
+
+      // Unmapped Negative: When `/actions/runs/500` returns 404 (no reliable workflow_id mapping),
+      // even a passing `'CI'` run MUST NOT guess by display name -> retains `warning` & marks `degraded`!
+      run500DetailStatus = 'not_found';
+      activeRuns = [
+        { id: 504, workflow_id: 103, name: 'CI', head_branch: 'main', status: 'completed', conclusion: 'success' },
+      ];
+      const unmappedSync = await syncServiceConnection(
+        d1,
+        'u-up-unmapped',
+        'github',
+        masterKey,
+        mockGhTransport,
+      );
+      expect(unmappedSync.connection.lastStatus).toBe('degraded');
+      expect(await readSeverity('u-up-unmapped')).toBe('warning');
+
+      // Paused-on-0010 (inbox-only backfill) case: re-enable -> B succeeds (`warning`) -> A succeeds on 504 (`resolved`)!
+      run500DetailStatus = 'mapped_100';
+      await saveServiceConnection(
+        d1,
+        'u-up-inbox-only',
+        {
+          operationId: crypto.randomUUID(),
+          provider: 'github',
+          name: 'GitHub',
+          baseUrl: 'https://api.github.com',
+          authMode: 'bearer',
+          config: { repos: ['yunyang/core'] },
+          enabled: true,
+          pollIntervalSec: 120,
+          version: 1,
+        },
+        masterKey,
+      );
+      activeRuns = [
+        { id: 501, workflow_id: 101, name: 'Docs', head_branch: 'main', status: 'completed', conclusion: 'success' },
+      ];
+      await syncServiceConnection(d1, 'u-up-inbox-only', 'github', masterKey, mockGhTransport);
+      expect(await readSeverity('u-up-inbox-only')).toBe('warning');
+      activeRuns = [
+        { id: 504, workflow_id: 100, name: 'CI', head_branch: 'main', status: 'completed', conclusion: 'success' },
+      ];
+      await syncServiceConnection(d1, 'u-up-inbox-only', 'github', masterKey, mockGhTransport);
+      expect(await readSeverity('u-up-inbox-only')).toBe('resolved');
+
+      // Boundary Negative: On 0011, A (100) fails at run 500, then returns `success` WITHOUT `id` or timestamp
+      // -> MUST retain `warning` and mark connection `degraded` (`repos: 'partial'`)!
+      activeRuns = [
+        { id: 600, workflow_id: 100, name: 'CI', head_branch: 'main', status: 'completed', conclusion: 'failure' },
+      ];
+      await syncServiceConnection(d1, 'u-up-6', 'github', masterKey, mockGhTransport);
+      expect(await readSeverity('u-up-6')).toBe('warning');
+
+      activeRuns = [
+        { workflow_id: 100, name: 'CI', head_branch: 'main', status: 'completed', conclusion: 'success' },
+      ];
+      const incomparableSync = await syncServiceConnection(
+        d1,
+        'u-up-6',
+        'github',
+        masterKey,
+        mockGhTransport,
+      );
+      expect(incomparableSync.connection.lastStatus).toBe('degraded');
+      expect(incomparableSync.github?.subsetStates?.repos).toBe('partial');
+      expect(await readSeverity('u-up-6')).toBe('warning');
+
+      // Once comparable `id: 601` arrives -> resolves cleanly and restores `ok`!
+      activeRuns = [
+        { id: 601, workflow_id: 100, name: 'CI', head_branch: 'main', status: 'completed', conclusion: 'success' },
+      ];
+      const recoveredComparable = await syncServiceConnection(
+        d1,
+        'u-up-6',
+        'github',
+        masterKey,
+        mockGhTransport,
+      );
+      expect(recoveredComparable.connection.lastStatus).toBe('ok');
+      expect(await readSeverity('u-up-6')).toBe('resolved');
+    } finally {
+      postDb.close();
     }
   });
 });
