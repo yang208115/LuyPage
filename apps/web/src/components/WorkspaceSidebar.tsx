@@ -122,6 +122,7 @@ export interface LibrarySidebarProps extends WorkspaceSidebarBaseProps {
     | 'memos'
     | 'todos'
     | 'inbox'
+    | 'settings'
     | 'hub-ca'
     | 'hub-ops'
     | 'hub-ai'
@@ -651,11 +652,21 @@ export function WorkspaceSidebarContent(props: WorkspaceSidebarProps) {
               collapsed={collapsed}
               onClick={props.onSettings}
             />
+            <SidebarNavButton
+              icon={<ShieldCheck className="size-4" />}
+              label="系统设置"
+              ariaLabel="系统设置"
+              collapsed={collapsed}
+              onClick={props.onAccount}
+            />
           </>
         ) : (
           <SidebarNavButton
             icon={<Settings2 className="size-4" />}
-            label="设置"
+            label="系统设置"
+            ariaLabel="系统设置"
+            active={props.activeNav === 'settings'}
+            ariaCurrent={props.activeNav === 'settings' ? 'page' : undefined}
             collapsed={collapsed}
             onClick={props.onSettings}
           />

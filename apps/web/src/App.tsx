@@ -18,7 +18,8 @@ import { BookmarkEditor } from './BookmarkEditor';
 import { AiOrganizerModal } from './AiOrganizerModal';
 import { BatchEditor } from './BatchEditor';
 import { CollectionManager } from './CollectionManager';
-import { Settings } from './Settings';
+import { Settings, type SettingsSection } from './Settings';
+import type { SettingsProviderFilter } from './ServiceConnectionSettings';
 import { DevHubPage } from './DevHubPage';
 import { HomePage } from './HomePage';
 import { InboxPage } from './InboxPage';
@@ -57,7 +58,10 @@ export function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [editor, setEditor] = useState<{ bookmark?: Bookmark; groupId?: string | null; pinned?: boolean } | null>(null);
   const [manager, setManager] = useState<'groups' | 'tags' | null>(null);
-  const [settings, setSettings] = useState(false);
+  const [settingsFocus, setSettingsFocus] = useState<{
+    section: SettingsSection;
+    provider: SettingsProviderFilter;
+  }>({ section: 'integrations', provider: 'all' });
   const [caHubTab, setCaHubTab] = useState<LuycaHubTab>('ssh');
   const [aiOrganizer, setAiOrganizer] = useState<{ scope?: AiOrganizeScope; groupId?: string; selected?: Bookmark[] } | null>(null);
   const [selectionMode, setSelectionMode] = useState(false);
@@ -86,12 +90,13 @@ export function App() {
   const isMemos = nav.view === 'memos';
   const isTodos = nav.view === 'todos';
   const isInbox = nav.view === 'inbox';
+  const isSettings = nav.view === 'settings';
   const isHubCa = nav.view === 'hub-ca';
   const isHubOps = nav.view === 'hub-ops';
   const isHubAi = nav.view === 'hub-ai';
   const isHubDev = nav.view === 'hub-dev';
   const isCustomPage =
-    isMemos || isTodos || isInbox || isHubCa || isHubOps || isHubAi || isHubDev;
+    isMemos || isTodos || isInbox || isSettings || isHubCa || isHubOps || isHubAi || isHubDev;
 
   useEffect(() => {
     document.title = `LuyPage · ${
@@ -103,22 +108,24 @@ export function App() {
             ? '待办事项'
             : nav.view === 'inbox'
               ? '统一消息中心'
-              : nav.view === 'hub-ca'
-                ? 'LuyCA 证书与身份台'
-                : nav.view === 'hub-ops'
-                  ? 'NekOps 运维与资产台'
-                  : nav.view === 'hub-ai'
-                    ? 'Metapi AI 网关台'
-                    : nav.view === 'hub-dev'
-                      ? 'GitHub 研发与 CI 台'
-                      : nav.view === 'trash'
-                        ? '回收站'
-                        : '收藏管理'
+              : nav.view === 'settings'
+                ? '系统设置'
+                : nav.view === 'hub-ca'
+                  ? 'LuyCA 证书与身份台'
+                  : nav.view === 'hub-ops'
+                    ? 'NekOps 运维与资产台'
+                    : nav.view === 'hub-ai'
+                      ? 'Metapi AI 网关台'
+                      : nav.view === 'hub-dev'
+                        ? 'GitHub 研发与 CI 台'
+                        : nav.view === 'trash'
+                          ? '回收站'
+                          : '收藏管理'
     }`;
   }, [nav.view]);
 
   const { bootstrap, layout, refresh, freshLayout } = useWorkspace(
-    !isHomepage || !!editor || !!manager || settings,
+    !isHomepage || !!editor || !!manager || isSettings,
     !isHomepage && !isCustomPage,
   );
 
@@ -220,9 +227,17 @@ export function App() {
       setEditor({ groupId, pinned });
     }
   }
+  function openSettingsPage(
+    section: SettingsSection = 'integrations',
+    provider: SettingsProviderFilter = 'all',
+  ) {
+    if (leaveLayout()) {
+      setSettingsFocus({ section, provider });
+      navigateTo({ ...emptyNavigation, view: 'settings' });
+    }
+  }
   function openManager(type: 'groups' | 'tags') {
     if (leaveLayout()) {
-      setSettings(false);
       setMobileMenu(false);
       setManager(type);
     }
@@ -249,8 +264,7 @@ export function App() {
 
   async function startLayout() {
     if (layoutLoading || draft) return;
-    if ((isHomepage || trash || filtered) && !navigate({ ...emptyNavigation })) return;
-    setSettings(false);
+    if ((isHomepage || isCustomPage || trash || filtered) && !navigate({ ...emptyNavigation })) return;
     setSelectionMode(false);
     setSelected(new Set());
     setPageError(null);
@@ -455,20 +469,6 @@ export function App() {
         />
       )}
       {manager && <CollectionManager initialTab={manager} groups={groups} tags={tags} onRefresh={() => void refresh()} onClose={() => setManager(null)} />}
-      {settings && (
-        <Settings
-          onClose={() => setSettings(false)}
-          onManage={openManager}
-          onLayout={() => void startLayout()}
-          onOrganize={() => {
-            setSettings(false);
-            if (isHomepage) {
-              navigateTo({ ...emptyNavigation });
-            }
-            setAiOrganizer({});
-          }}
-        />
-      )}
       {aiOrganizer && data && (
         <AiOrganizerModal
           groups={groups}
@@ -478,7 +478,7 @@ export function App() {
           selectedBookmarks={aiOrganizer.selected ?? []}
           onOpenSettings={() => {
             setAiOrganizer(null);
-            setSettings(true);
+            openSettingsPage('ai');
           }}
           onRefresh={() => void refresh()}
           onClose={() => setAiOrganizer(null)}
@@ -545,7 +545,7 @@ export function App() {
           onHubDev={() => navigateTo({ ...emptyNavigation, view: 'hub-dev' })}
           onTrash={() => navigateTo({ ...emptyNavigation, view: 'trash' })}
           onAdd={add}
-          onAccount={() => setSettings(true)}
+          onAccount={() => openSettingsPage('integrations')}
           onBookmarkAction={homepageBookmarkAction}
           bookmarkActionPending={homepageActionPending || command.pending || expired}
           actionError={pageError ?? (!confirmation ? command.error : null)}
@@ -598,33 +598,36 @@ export function App() {
     onHubOps: () => navigateTo({ ...emptyNavigation, view: 'hub-ops' }),
     onHubAi: () => navigateTo({ ...emptyNavigation, view: 'hub-ai' }),
     onHubDev: () => navigateTo({ ...emptyNavigation, view: 'hub-dev' }),
-    activeNav: (isHubDev
-      ? 'hub-dev'
-      : isHubAi
-        ? 'hub-ai'
-        : isHubOps
-          ? 'hub-ops'
-          : isHubCa
-            ? 'hub-ca'
-            : isInbox
-              ? 'inbox'
-              : isTodos
-                ? 'todos'
-                : isMemos
-                  ? 'memos'
-                  : trash
-                    ? 'trash'
-                    : nav.pinned === true && !nav.q && !nav.groupId && !nav.tagIds.length
-                      ? 'pinned'
-                      : !trash && !filtered
-                        ? 'all'
-                        : 'filtered') as
+    activeNav: (isSettings
+      ? 'settings'
+      : isHubDev
+        ? 'hub-dev'
+        : isHubAi
+          ? 'hub-ai'
+          : isHubOps
+            ? 'hub-ops'
+            : isHubCa
+              ? 'hub-ca'
+              : isInbox
+                ? 'inbox'
+                : isTodos
+                  ? 'todos'
+                  : isMemos
+                    ? 'memos'
+                    : trash
+                      ? 'trash'
+                      : nav.pinned === true && !nav.q && !nav.groupId && !nav.tagIds.length
+                        ? 'pinned'
+                        : !trash && !filtered
+                          ? 'all'
+                          : 'filtered') as
       | 'all'
       | 'pinned'
       | 'trash'
       | 'memos'
       | 'todos'
       | 'inbox'
+      | 'settings'
       | 'hub-ca'
       | 'hub-ops'
       | 'hub-ai'
@@ -650,12 +653,7 @@ export function App() {
     onAdd: () => add(nav.groupId && nav.groupId !== 'ungrouped' ? nav.groupId : null),
     onManageGroups: () => openManager('groups'),
     onManageTags: () => openManager('tags'),
-    onSettings: () => {
-      if (leaveLayout()) {
-        setSettings(true);
-        setMobileMenu(false);
-      }
-    },
+    onSettings: () => openSettingsPage('integrations'),
   };
 
   const commandEntries: CommandEntry[] = [
@@ -783,13 +781,11 @@ export function App() {
       : []),
     {
       id: 'act:settings',
-      group: '快速操作',
-      label: '打开设置',
+      group: '视图导航',
+      label: '系统设置',
       icon: COMMAND_ICONS.settings,
-      keywords: 'settings 设置 导入 导出',
-      run: () => {
-        if (leaveLayout()) setSettings(true);
-      },
+      keywords: 'settings 设置 连接器 导入 导出 账号',
+      run: () => openSettingsPage('integrations'),
     },
     ...orderedGroups.map(group =>
       buildGroupCommandEntry(group.id, group.name, group.count, () => navigateTo({ ...emptyNavigation, groupId: group.id })),
@@ -848,28 +844,39 @@ export function App() {
         <div className="mx-auto flex max-w-[1080px] flex-col gap-5 px-4 py-5 md:px-6 md:py-7">
           <SessionNotice />
 
-          {isHubCa ? (
+          {isSettings ? (
+            <Settings
+              initialSection={settingsFocus.section}
+              initialProvider={settingsFocus.provider}
+              onBackHome={() => navigateTo({ ...emptyNavigation, view: 'home' })}
+              onOpenCommandPalette={() => setPaletteOpen(true)}
+              onManage={openManager}
+              onLayout={() => void startLayout()}
+              onOrganize={() => setAiOrganizer({})}
+              onNotify={notify}
+            />
+          ) : isHubCa ? (
             <LuycaHubPage
               initialTab={caHubTab}
-              onOpenSettings={() => setSettings(true)}
+              onOpenSettings={() => openSettingsPage('integrations', 'luyca')}
               onOpenCommandPalette={() => setPaletteOpen(true)}
               onNotify={notify}
             />
           ) : isHubOps ? (
             <NekopsHubPage
-              onOpenSettings={() => setSettings(true)}
+              onOpenSettings={() => openSettingsPage('integrations', 'nekops')}
               onOpenCommandPalette={() => setPaletteOpen(true)}
               onNotify={notify}
             />
           ) : isHubAi ? (
             <MetapiHubPage
-              onOpenSettings={() => setSettings(true)}
+              onOpenSettings={() => openSettingsPage('integrations', 'metapi')}
               onOpenCommandPalette={() => setPaletteOpen(true)}
               onNotify={notify}
             />
           ) : isHubDev ? (
             <DevHubPage
-              onOpenSettings={() => setSettings(true)}
+              onOpenSettings={() => openSettingsPage('integrations', 'github')}
               onOpenCommandPalette={() => setPaletteOpen(true)}
               onNotify={notify}
             />
@@ -1351,7 +1358,7 @@ export function App() {
             <div className="flex items-center justify-center gap-2 py-2 text-xs text-muted-foreground">
               <Sparkles size={14} />
               <span>支持从浏览器 HTML 或 JSON 书签一键导入。</span>
-              <Button variant="link" size="sm" className="h-auto p-0 text-xs" onClick={() => setSettings(true)}>
+              <Button variant="link" size="sm" className="h-auto p-0 text-xs" onClick={() => openSettingsPage('transfer')}>
                 导入与导出说明
               </Button>
             </div>
@@ -1363,9 +1370,7 @@ export function App() {
               variant="link"
               size="sm"
               className="h-auto p-0 text-xs text-muted-foreground"
-              onClick={() => {
-                if (leaveLayout()) setSettings(true);
-              }}
+              onClick={() => openSettingsPage('integrations')}
             >
               <CircleHelp data-icon="inline-start" />
               使用与设置

@@ -8,6 +8,7 @@ export type WorkspaceView =
   | 'memos'
   | 'todos'
   | 'inbox'
+  | 'settings'
   | 'hub-ca'
   | 'hub-ops'
   | 'hub-ai'
@@ -42,6 +43,7 @@ const PATH_TO_VIEW: Record<string, WorkspaceView> = {
   '/memos': 'memos',
   '/todos': 'todos',
   '/inbox': 'inbox',
+  '/settings': 'settings',
   '/hub/ca': 'hub-ca',
   '/hub/ops': 'hub-ops',
   '/hub/ai': 'hub-ai',
@@ -55,6 +57,7 @@ const VIEW_TO_PATH: Record<WorkspaceView, string> = {
   memos: '/memos',
   todos: '/todos',
   inbox: '/inbox',
+  settings: '/settings',
   'hub-ca': '/hub/ca',
   'hub-ops': '/hub/ops',
   'hub-ai': '/hub/ai',
@@ -69,6 +72,7 @@ function parseQueryView(viewParam: string | null): WorkspaceView | null {
     case 'memos':
     case 'todos':
     case 'inbox':
+    case 'settings':
     case 'hub-ca':
     case 'hub-ops':
     case 'hub-ai':

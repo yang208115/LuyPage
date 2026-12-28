@@ -11,6 +11,7 @@ describe('homepage navigation and search', () => {
     expect(parseNavigation('', '/hub/ai').view).toBe('hub-ai');
     expect(parseNavigation('', '/hub/dev').view).toBe('hub-dev');
     expect(parseNavigation('', '/inbox').view).toBe('inbox');
+    expect(parseNavigation('', '/settings').view).toBe('settings');
     expect(parseNavigation('', '/todos').view).toBe('todos');
     expect(parseNavigation('', '/bookmarks').view).toBe('library');
     expect(parseNavigation('', '/bookmarks/trash').view).toBe('trash');

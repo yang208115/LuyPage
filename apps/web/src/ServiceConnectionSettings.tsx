@@ -32,6 +32,7 @@ import { Card } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { NativeSelect } from '@/components/ui/native-select';
 import { Textarea } from '@/components/ui/textarea';
+import { cn } from '@/lib/utils';
 
 type SingletonProvider = 'luyca' | 'nekops' | 'metapi' | 'github' | 'cloudflare';
 
@@ -438,7 +439,7 @@ function ProviderConnectorForm({
           </div>
         </div>
 
-        <div className="grid gap-2.5 sm:grid-cols-3">
+        <div className="grid gap-3 sm:grid-cols-[minmax(130px,0.75fr)_minmax(240px,1.55fr)_minmax(120px,0.7fr)]">
           <div className="flex flex-col gap-1">
             <label className="text-xs text-muted-foreground">显示名称</label>
             <Input
@@ -843,7 +844,7 @@ function CustomHttpConnectorsSection({
           onSubmit={e => void handleCreate(e)}
           className="flex flex-col gap-2.5 rounded-xl border border-border/65 bg-background/50 p-3"
         >
-          <div className="grid gap-2.5 sm:grid-cols-3">
+          <div className="grid gap-3 sm:grid-cols-[minmax(130px,0.75fr)_minmax(240px,1.55fr)_minmax(120px,0.7fr)]">
             <div className="flex flex-col gap-1">
               <label className="text-xs text-muted-foreground">服务名称</label>
               <Input
@@ -873,7 +874,7 @@ function CustomHttpConnectorsSection({
             </div>
           </div>
 
-          <div className="grid gap-2.5 sm:grid-cols-3">
+          <div className="grid gap-3 sm:grid-cols-[minmax(130px,0.75fr)_minmax(240px,1.55fr)_minmax(120px,0.7fr)]">
             <div className="flex flex-col gap-1">
               <label className="text-xs text-muted-foreground">认证方式</label>
               <NativeSelect
@@ -942,25 +943,103 @@ function CustomHttpConnectorsSection({
   );
 }
 
+export type SettingsProviderFilter =
+  | 'all'
+  | 'luyca'
+  | 'nekops'
+  | 'metapi'
+  | 'github'
+  | 'cloudflare'
+  | 'custom_http';
+
+const PROVIDER_FILTER_ITEMS: { id: SettingsProviderFilter; label: string }[] = [
+  { id: 'all', label: '全部服务' },
+  { id: 'luyca', label: 'LuyCA' },
+  { id: 'nekops', label: 'NekOps' },
+  { id: 'metapi', label: 'Metapi' },
+  { id: 'github', label: 'GitHub' },
+  { id: 'cloudflare', label: 'Cloudflare' },
+  { id: 'custom_http', label: '自定义 HTTP' },
+];
+
 export function ServiceConnectionSettings({
   onNotify,
+  initialProvider = 'all',
 }: {
   onNotify: (message: string) => void;
+  initialProvider?: SettingsProviderFilter;
 }) {
   const overview = useIntegrationsOverview();
+  const [activeFilter, setActiveFilter] = useState<SettingsProviderFilter>(initialProvider);
   const connections = overview.data?.connections ?? [];
   const customConnections = connections.filter(c => c.provider === 'custom_http');
 
+  useEffect(() => {
+    setActiveFilter(initialProvider);
+  }, [initialProvider]);
+
+  function statusDotColor(provider: SettingsProviderFilter): string | null {
+    if (provider === 'all') return null;
+    if (provider === 'custom_http') {
+      if (customConnections.length === 0) return null;
+      return customConnections.some(c => c.lastStatus === 'error')
+        ? 'bg-destructive'
+        : 'bg-emerald-500';
+    }
+    const hit = connections.find(c => c.provider === provider);
+    if (!hit || !hit.enabled) return null;
+    if (hit.lastStatus === 'ok') return 'bg-emerald-500';
+    if (hit.lastStatus === 'degraded') return 'bg-amber-500';
+    if (hit.lastStatus === 'error') return 'bg-destructive';
+    return 'bg-muted-foreground/50';
+  }
+
+  const builtinProviders = (['luyca', 'nekops', 'metapi', 'github', 'cloudflare'] as const).filter(
+    p => activeFilter === 'all' || activeFilter === p,
+  );
+
   return (
-    <section className="flex flex-col gap-3">
-      <div>
-        <h3 className="text-sm font-semibold text-foreground">基础设施与研发服务连接器</h3>
-        <p className="mt-0.5 text-xs text-muted-foreground">
-          连接自建 LuyCA、NekOps、Metapi、GitHub、Cloudflare 或自定义 JSON 接口后，桌面组件、命令面板（`@` 前缀）与统一消息中心将自动聚合最新状态
-        </p>
+    <section className="flex flex-col gap-4">
+      <div className="flex flex-col gap-3">
+        <div>
+          <h2 className="text-base font-semibold text-foreground">基础设施与研发服务连接器</h2>
+          <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+            连接自建 LuyCA、NekOps、Metapi、GitHub、Cloudflare 或自定义 JSON 接口后，桌面组件、命令面板（`@` 前缀）与统一消息中心将自动聚合最新状态。
+          </p>
+        </div>
+
+        <div
+          className="flex flex-wrap items-center gap-1.5"
+          role="tablist"
+          aria-label="按服务筛选连接器"
+        >
+          {PROVIDER_FILTER_ITEMS.map(item => {
+            const active = activeFilter === item.id;
+            const dot = statusDotColor(item.id);
+            return (
+              <button
+                key={item.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setActiveFilter(item.id)}
+                className={cn(
+                  'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors',
+                  active
+                    ? 'border-primary/40 bg-primary/12 text-primary'
+                    : 'border-border bg-card/70 text-muted-foreground hover:bg-accent hover:text-foreground',
+                )}
+              >
+                {dot && <span className={cn('size-1.5 rounded-full', dot)} aria-hidden="true" />}
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </div>
       </div>
+
       <ErrorNotice error={overview.error} retry={() => void overview.refetch()} />
-      {(['luyca', 'nekops', 'metapi', 'github', 'cloudflare'] as const).map(provider => {
+      {builtinProviders.map(provider => {
         const existing = connections.find(c => c.provider === provider);
         return (
           <ProviderConnectorForm
@@ -973,7 +1052,9 @@ export function ServiceConnectionSettings({
           />
         );
       })}
-      <CustomHttpConnectorsSection connections={customConnections} onSaved={onNotify} />
+      {(activeFilter === 'all' || activeFilter === 'custom_http') && (
+        <CustomHttpConnectorsSection connections={customConnections} onSaved={onNotify} />
+      )}
     </section>
   );
 }
