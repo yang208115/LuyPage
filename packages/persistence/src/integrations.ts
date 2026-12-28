@@ -991,6 +991,15 @@ export async function saveServiceConnection(
                 existing.provider,
               ),
             );
+            if (existing.provider === 'github') {
+              stmts.push(
+                statement(
+                  db,
+                  'DELETE FROM github_workflow_failures WHERE owner_id = ?',
+                  ownerId,
+                ),
+              );
+            }
           } else if (browserUrlChanged) {
             stmts.push(
               statement(
@@ -1066,6 +1075,11 @@ export async function deleteServiceConnection(
         statement(db, 'DELETE FROM resource_index WHERE owner_id = ? AND source = ?', ownerId, existing.provider),
         statement(db, 'DELETE FROM inbox_items WHERE owner_id = ? AND source = ?', ownerId, existing.provider),
       );
+      if (existing.provider === 'github') {
+        stmts.push(
+          statement(db, 'DELETE FROM github_workflow_failures WHERE owner_id = ?', ownerId),
+        );
+      }
     }
 
     return {
@@ -1584,7 +1598,14 @@ async function persistSyncErrorAtomically(
   try {
     await db.batch(fencedErrorBatch);
   } catch (err) {
-    if (isFenceAbortError(err)) return;
+    if (isFenceAbortError(err)) {
+      // P2-#11: Unified 409 SYNC_SUPERSEDED semantics even when the superseded sync encountered an upstream error!
+      throw new AppError(
+        'SYNC_SUPERSEDED',
+        '当前同步结果已被更新的连接配置或更新一轮同步取代，未写入过期错误状态。',
+        409,
+      );
+    }
     throw err;
   }
 }
@@ -1723,8 +1744,32 @@ export async function syncServiceConnection(
 
     if (row.provider === 'github') {
       const prev = previousPayloadJson ? (JSON.parse(previousPayloadJson) as GithubSnapshot) : null;
-      const { snapshot, status, warningError, signals, resources, scope } =
-        await pullGithubSnapshot(row, credentials, config, scopedTransport, prev, nowIso);
+      const existingFailuresRes = await statement(
+        db,
+        `SELECT repo_full_name, branch, workflow_key, workflow_name, failed_run_id, failed_at, html_url
+         FROM github_workflow_failures
+         WHERE owner_id = ?`,
+        ownerId,
+      ).all<StoredGithubWorkflowFailure>();
+      const {
+        snapshot,
+        status,
+        warningError,
+        signals,
+        resources,
+        scope,
+        workflowFailureStmts,
+      } = await pullGithubSnapshot(
+        db,
+        ownerId,
+        row,
+        credentials,
+        config,
+        scopedTransport,
+        prev,
+        existingFailuresRes.results,
+        nowIso,
+      );
       const reconcileStmts = await reconcileSourceInboxAndIndex(
         db,
         ownerId,
@@ -1742,7 +1787,7 @@ export async function syncServiceConnection(
         snapshot,
         status,
         warningError,
-        reconcileStmts,
+        [...workflowFailureStmts, ...reconcileStmts],
         nowIso,
       );
       return { connection, github: snapshot };
@@ -2831,12 +2876,84 @@ async function pullMetapiSnapshot(
   };
 }
 
+interface StoredGithubWorkflowFailure {
+  repo_full_name: string;
+  branch: string;
+  workflow_key: string;
+  workflow_name: string;
+  failed_run_id: number | null;
+  failed_at: string | null;
+  html_url: string | null;
+}
+
+interface RawGithubWorkflowRun {
+  id?: number;
+  workflow_id?: number;
+  path?: string;
+  name?: string;
+  head_branch?: string;
+  status?: string;
+  conclusion?: string | null;
+  html_url?: string;
+  created_at?: string;
+  run_started_at?: string;
+  updated_at?: string;
+}
+
+function deriveGithubWorkflowKey(run: RawGithubWorkflowRun): string {
+  if (typeof run.workflow_id === 'number' && Number.isFinite(run.workflow_id)) {
+    return `id:${run.workflow_id}`;
+  }
+  if (typeof run.path === 'string' && run.path.trim().length > 0) {
+    return `path:${run.path.trim()}`;
+  }
+  const cleanName =
+    typeof run.name === 'string' && run.name.trim().length > 0 ? run.name.trim() : 'CI';
+  return `name:${cleanName}`;
+}
+
+function extractGithubRunTimestamp(run: RawGithubWorkflowRun): {
+  iso: string | null;
+  ms: number | null;
+} {
+  for (const candidate of [run.updated_at, run.run_started_at, run.created_at]) {
+    if (typeof candidate === 'string' && candidate.trim().length > 0) {
+      const parsed = Date.parse(candidate);
+      if (Number.isFinite(parsed)) {
+        return { iso: candidate, ms: parsed };
+      }
+    }
+  }
+  return { iso: null, ms: null };
+}
+
+function isGithubRunNotOlderThanStoredFailure(
+  candidate: { runId: number | null; tsIso: string | null },
+  stored: StoredGithubWorkflowFailure,
+): boolean {
+  if (candidate.runId !== null && stored.failed_run_id !== null) {
+    if (candidate.runId < stored.failed_run_id) return false;
+    if (candidate.runId > stored.failed_run_id) return true;
+  }
+  if (candidate.tsIso !== null && stored.failed_at !== null) {
+    const candidateMs = Date.parse(candidate.tsIso);
+    const storedMs = Date.parse(stored.failed_at);
+    if (Number.isFinite(candidateMs) && Number.isFinite(storedMs) && candidateMs < storedMs) {
+      return false;
+    }
+  }
+  return true;
+}
+
 async function pullGithubSnapshot(
+  db: D1Database,
+  ownerId: string,
   row: ConnectionRow,
   credentials: ServiceCredentialsInput,
   config: ServiceConnectionConfig,
   transport: ConnectorTransport,
   prev: GithubSnapshot | null,
+  existingFailures: readonly StoredGithubWorkflowFailure[],
   nowIso: string,
 ): Promise<{
   snapshot: GithubSnapshot;
@@ -2845,6 +2962,7 @@ async function pullGithubSnapshot(
   signals: SignalCandidate[];
   resources: IndexedResourceItem[];
   scope: ReconcileScope;
+  workflowFailureStmts: D1PreparedStatement[];
 }> {
   const ghHeaders = {
     Accept: 'application/vnd.github+json',
@@ -2928,6 +3046,7 @@ async function pullGithubSnapshot(
   const authoritativeSignalPrefixes: string[] = [];
   const authoritativeExactSignalKeys: string[] = [];
   const authoritativeResourceTypes: IndexedResourceItem['resourceType'][] = [];
+  const workflowFailureStmts: D1PreparedStatement[] = [];
   const subsetStates: Record<string, SubsetSyncState> = {
     reviewPrs: 'failed',
     authoredPrs: 'failed',
@@ -3001,14 +3120,17 @@ async function pullGithubSnapshot(
     fullName: string;
     htmlUrl: string;
     defaultBranch: string;
+    branchAuthoritative: boolean;
     openIssuesCount: number;
     pushedAt: string | null;
   }[] = [];
 
   if (config.repos && config.repos.length > 0) {
+    const uniqueConfiguredRepos = [...new Set(config.repos)].slice(0, 8);
     repoTargets = await Promise.all(
-      config.repos.slice(0, 8).map(async fullName => {
+      uniqueConfiguredRepos.map(async fullName => {
         const prevRepo = prev?.repos.find(r => r.fullName === fullName);
+        const storedRepoBranch = existingFailures.find(f => f.repo_full_name === fullName)?.branch;
         const metaRes = await transport({
           url: `${row.base_url}/repos/${fullName}`,
           authMode: row.auth_mode,
@@ -3017,10 +3139,16 @@ async function pullGithubSnapshot(
         }).catch(() => null);
         const meta = metaRes?.ok ? parseJsonObjectSafe(metaRes.text) : null;
         if (meta) {
+          const explicitDefaultBranch =
+            typeof meta.default_branch === 'string' && meta.default_branch.trim().length > 0
+              ? meta.default_branch.trim()
+              : null;
           return {
             fullName,
             htmlUrl: String(meta.html_url ?? `https://github.com/${fullName}`),
-            defaultBranch: String(meta.default_branch ?? prevRepo?.defaultBranch ?? 'main'),
+            defaultBranch:
+              explicitDefaultBranch ?? prevRepo?.defaultBranch ?? storedRepoBranch ?? 'main',
+            branchAuthoritative: explicitDefaultBranch !== null,
             openIssuesCount: Number(meta.open_issues_count ?? prevRepo?.openIssuesCount ?? 0),
             pushedAt: (meta.pushed_at as string | null) ?? prevRepo?.pushedAt ?? null,
           };
@@ -3029,7 +3157,8 @@ async function pullGithubSnapshot(
         return {
           fullName,
           htmlUrl: prevRepo?.htmlUrl ?? `https://github.com/${fullName}`,
-          defaultBranch: prevRepo?.defaultBranch ?? 'main',
+          defaultBranch: prevRepo?.defaultBranch ?? storedRepoBranch ?? 'main',
+          branchAuthoritative: false,
           openIssuesCount: prevRepo?.openIssuesCount ?? 0,
           pushedAt: prevRepo?.pushedAt ?? null,
         };
@@ -3044,13 +3173,27 @@ async function pullGithubSnapshot(
       rawRepos = null;
     }
     if (Array.isArray(rawRepos)) {
-      repoTargets = (rawRepos as Record<string, unknown>[]).slice(0, 6).map(r => ({
-        fullName: String(r.full_name),
-        htmlUrl: String(r.html_url ?? `https://github.com/${r.full_name}`),
-        defaultBranch: String(r.default_branch ?? 'main'),
-        openIssuesCount: Number(r.open_issues_count ?? 0),
-        pushedAt: (r.pushed_at as string | null) ?? null,
-      }));
+      const seenNames = new Set<string>();
+      const uniqueRawRepos = (rawRepos as Record<string, unknown>[]).filter(r => {
+        const fn = String(r.full_name ?? '');
+        if (!fn || seenNames.has(fn)) return false;
+        seenNames.add(fn);
+        return true;
+      });
+      repoTargets = uniqueRawRepos.slice(0, 6).map(r => {
+        const explicitDefaultBranch =
+          typeof r.default_branch === 'string' && r.default_branch.trim().length > 0
+            ? r.default_branch.trim()
+            : null;
+        return {
+          fullName: String(r.full_name),
+          htmlUrl: String(r.html_url ?? `https://github.com/${r.full_name}`),
+          defaultBranch: explicitDefaultBranch ?? 'main',
+          branchAuthoritative: explicitDefaultBranch !== null,
+          openIssuesCount: Number(r.open_issues_count ?? 0),
+          pushedAt: (r.pushed_at as string | null) ?? null,
+        };
+      });
       authoritativeResourceTypes.push('repo');
     } else {
       failedSubsets.push('repos 响应不是数组');
@@ -3062,9 +3205,88 @@ async function pullGithubSnapshot(
   let repos: GithubRepoStatus[] = prev?.repos ?? [];
   if (repoTargets.length > 0) {
     let allRepoActionsHealthy = true;
-    repos = await Promise.all(
+    const FAILING_CONCLUSIONS = new Set([
+      'failure',
+      'timed_out',
+      'startup_failure',
+      'action_required',
+    ]);
+
+    const repoResults = await Promise.all(
       repoTargets.map(async repo => {
+        const repoStmts: D1PreparedStatement[] = [];
         const prevRepo = prev?.repos.find(r => r.fullName === repo.fullName);
+
+        if (
+          repo.branchAuthoritative &&
+          existingFailures.some(
+            f => f.repo_full_name === repo.fullName && f.branch !== repo.defaultBranch,
+          )
+        ) {
+          repoStmts.push(
+            statement(
+              db,
+              'DELETE FROM github_workflow_failures WHERE owner_id = ? AND repo_full_name = ? AND branch != ?',
+              ownerId,
+              repo.fullName,
+              repo.defaultBranch,
+            ),
+          );
+        }
+
+        const unrecovered = new Map<string, StoredGithubWorkflowFailure>();
+        for (const f of existingFailures) {
+          if (f.repo_full_name === repo.fullName && f.branch === repo.defaultBranch) {
+            unrecovered.set(f.workflow_key, f);
+          }
+        }
+        // Seamless one-time bridge if a pre-0011 database upgraded mid-outage with no rows yet in `github_workflow_failures`
+        if (
+          unrecovered.size === 0 &&
+          prevRepo?.ciStatus === 'failure' &&
+          prevRepo.defaultBranch === repo.defaultBranch
+        ) {
+          const legacyName = prevRepo.ciWorkflowName?.trim() || 'CI';
+          unrecovered.set(`legacy:${legacyName}`, {
+            repo_full_name: repo.fullName,
+            branch: repo.defaultBranch,
+            workflow_key: `legacy:${legacyName}`,
+            workflow_name: legacyName,
+            failed_run_id: null,
+            failed_at: null,
+            html_url: prevRepo.ciUrl,
+          });
+        }
+
+        const buildFallbackFromUnrecovered = (): GithubRepoStatus => {
+          const currentFailures = [...unrecovered.values()];
+          if (currentFailures.length > 0) {
+            return {
+              fullName: repo.fullName,
+              htmlUrl: repo.htmlUrl,
+              defaultBranch: repo.defaultBranch,
+              openIssuesCount: repo.openIssuesCount,
+              pushedAt: repo.pushedAt,
+              ciStatus: 'failure',
+              ciWorkflowName: [...new Set(currentFailures.map(f => f.workflow_name))].join('、'),
+              ciUrl:
+                currentFailures.find(f => f.html_url)?.html_url ?? prevRepo?.ciUrl ?? null,
+            };
+          }
+          return (
+            prevRepo ?? {
+              fullName: repo.fullName,
+              htmlUrl: repo.htmlUrl,
+              defaultBranch: repo.defaultBranch,
+              openIssuesCount: repo.openIssuesCount,
+              pushedAt: repo.pushedAt,
+              ciStatus: 'unknown',
+              ciWorkflowName: null,
+              ciUrl: null,
+            }
+          );
+        };
+
         // CRITICAL (P1-10): Query ONLY the default branch; NEVER fall back to unfiltered ?per_page=1!
         const runsRes = await transport({
           url: `${row.base_url}/repos/${repo.fullName}/actions/runs?branch=${encodeURIComponent(repo.defaultBranch)}&per_page=30`,
@@ -3076,91 +3298,188 @@ async function pullGithubSnapshot(
         if (!runsRes || !runsRes.ok) {
           allRepoActionsHealthy = false;
           failedSubsets.push(`actions(${repo.fullName}) HTTP ${runsRes?.status ?? 'ERR'}`);
-          return (
-            prevRepo ?? {
-              ...repo,
-              ciStatus: 'unknown',
-              ciWorkflowName: null,
-              ciUrl: null,
-            }
-          );
+          return { repoStatus: buildFallbackFromUnrecovered(), stmts: repoStmts };
         }
 
         const runsObj = parseJsonObjectSafe(runsRes.text);
         if (!runsObj || !Array.isArray(runsObj.workflow_runs)) {
           allRepoActionsHealthy = false;
           failedSubsets.push(`actions(${repo.fullName}) 响应缺少 workflow_runs 数组`);
-          return (
-            prevRepo ?? {
-              ...repo,
-              ciStatus: 'unknown',
-              ciWorkflowName: null,
-              ciUrl: null,
-            }
-          );
+          return { repoStatus: buildFallbackFromUnrecovered(), stmts: repoStmts };
         }
 
-        const workflowRuns = runsObj.workflow_runs as {
-          workflow_id?: number;
-          name?: string;
-          head_branch?: string;
-          status?: string;
-          conclusion?: string | null;
-          html_url?: string;
-        }[];
-
+        const workflowRuns = runsObj.workflow_runs as RawGithubWorkflowRun[];
         // Strictly accept ONLY runs whose `head_branch` explicitly matches `repo.defaultBranch`
         const branchRuns = workflowRuns.filter(run => run.head_branch === repo.defaultBranch);
 
-        // Group runs per workflow so a passing "Docs" workflow or a "skipped"/"neutral" run NEVER clears a failing "CI" workflow!
-        const FAILING_CONCLUSIONS = new Set([
-          'failure',
-          'timed_out',
-          'startup_failure',
-          'action_required',
-        ]);
+        interface AnnotatedRun {
+          run: RawGithubWorkflowRun;
+          index: number;
+          runId: number | null;
+          tsIso: string | null;
+          tsMs: number | null;
+        }
+
+        const groupedRuns = new Map<string, AnnotatedRun[]>();
+        branchRuns.forEach((run, index) => {
+          const wfKey = deriveGithubWorkflowKey(run);
+          const runId =
+            typeof run.id === 'number' && Number.isFinite(run.id) ? run.id : null;
+          const ts = extractGithubRunTimestamp(run);
+          const list = groupedRuns.get(wfKey) ?? [];
+          list.push({ run, index, runId, tsIso: ts.iso, tsMs: ts.ms });
+          groupedRuns.set(wfKey, list);
+        });
 
         interface WorkflowState {
+          key: string;
           name: string;
           latestAnyUrl: string | null;
           hasInProgress: boolean;
           decisiveConclusion: 'success' | 'failure' | null;
           decisiveUrl: string | null;
+          decisiveRunId: number | null;
+          decisiveAt: string | null;
         }
 
         const byWorkflow = new Map<string, WorkflowState>();
-        for (const run of branchRuns) {
-          const wfKey =
-            typeof run.workflow_id === 'number'
-              ? `id:${run.workflow_id}`
-              : `name:${run.name ?? 'CI'}`;
-          let wf = byWorkflow.get(wfKey);
-          if (!wf) {
-            wf = {
-              name: run.name ?? 'CI',
-              latestAnyUrl: run.html_url ?? null,
-              hasInProgress: false,
-              decisiveConclusion: null,
-              decisiveUrl: null,
-            };
-            byWorkflow.set(wfKey, wf);
-          }
-          if (run.status && run.status !== 'completed') {
-            wf.hasInProgress = true;
-          } else if (run.status === 'completed' && wf.decisiveConclusion === null) {
-            if (run.conclusion === 'success') {
-              wf.decisiveConclusion = 'success';
-              wf.decisiveUrl = run.html_url ?? wf.latestAnyUrl;
-            } else if (run.conclusion && FAILING_CONCLUSIONS.has(run.conclusion)) {
-              wf.decisiveConclusion = 'failure';
-              wf.decisiveUrl = run.html_url ?? wf.latestAnyUrl;
+        for (const [wfKey, rawList] of groupedRuns.entries()) {
+          const sorted = [...rawList].sort((a, b) => {
+            if (a.runId !== null && b.runId !== null && a.runId !== b.runId) {
+              return b.runId - a.runId;
             }
-            // Note: `skipped`, `neutral`, `cancelled` intentionally leave `decisiveConclusion === null`!
+            if (a.tsMs !== null && b.tsMs !== null && a.tsMs !== b.tsMs) {
+              return b.tsMs - a.tsMs;
+            }
+            return a.index - b.index;
+          });
+
+          const newest = sorted[0]!;
+          const cleanName =
+            typeof newest.run.name === 'string' && newest.run.name.trim().length > 0
+              ? newest.run.name.trim()
+              : 'CI';
+          const wf: WorkflowState = {
+            key: wfKey,
+            name: cleanName,
+            latestAnyUrl: newest.run.html_url ?? null,
+            hasInProgress: false,
+            decisiveConclusion: null,
+            decisiveUrl: null,
+            decisiveRunId: null,
+            decisiveAt: null,
+          };
+
+          for (const item of sorted) {
+            if (item.run.status && item.run.status !== 'completed') {
+              wf.hasInProgress = true;
+            } else if (item.run.status === 'completed' && wf.decisiveConclusion === null) {
+              if (item.run.conclusion === 'success') {
+                wf.decisiveConclusion = 'success';
+                wf.decisiveUrl = item.run.html_url ?? wf.latestAnyUrl;
+                wf.decisiveRunId = item.runId;
+                wf.decisiveAt = item.tsIso;
+              } else if (item.run.conclusion && FAILING_CONCLUSIONS.has(item.run.conclusion)) {
+                wf.decisiveConclusion = 'failure';
+                wf.decisiveUrl = item.run.html_url ?? wf.latestAnyUrl;
+                wf.decisiveRunId = item.runId;
+                wf.decisiveAt = item.tsIso;
+              }
+              // Note: `skipped`, `neutral`, `cancelled` intentionally leave `decisiveConclusion === null`!
+            }
           }
+
+          byWorkflow.set(wfKey, wf);
         }
 
+        // Reconcile each workflow's latest decisive outcome against persisted `unrecovered` set
+        for (const [wfKey, wf] of byWorkflow.entries()) {
+          const stored = unrecovered.get(wfKey);
+          const legacyKey = `legacy:${wf.name}`;
+          if (wf.decisiveConclusion === 'failure') {
+            if (unrecovered.has(legacyKey)) {
+              unrecovered.delete(legacyKey);
+            }
+            if (
+              !stored ||
+              isGithubRunNotOlderThanStoredFailure(
+                { runId: wf.decisiveRunId, tsIso: wf.decisiveAt },
+                stored,
+              )
+            ) {
+              const nextFailure: StoredGithubWorkflowFailure = {
+                repo_full_name: repo.fullName,
+                branch: repo.defaultBranch,
+                workflow_key: wfKey,
+                workflow_name: wf.name,
+                failed_run_id: wf.decisiveRunId,
+                failed_at: wf.decisiveAt,
+                html_url: wf.decisiveUrl,
+              };
+              unrecovered.set(wfKey, nextFailure);
+              const unchanged =
+                stored !== undefined &&
+                stored.workflow_name === nextFailure.workflow_name &&
+                stored.failed_run_id === nextFailure.failed_run_id &&
+                stored.failed_at === nextFailure.failed_at &&
+                stored.html_url === nextFailure.html_url;
+              if (!unchanged) {
+                repoStmts.push(
+                  statement(
+                    db,
+                    `INSERT INTO github_workflow_failures (
+                      owner_id, repo_full_name, branch, workflow_key, workflow_name,
+                      failed_run_id, failed_at, html_url, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(owner_id, repo_full_name, branch, workflow_key) DO UPDATE SET
+                      workflow_name = excluded.workflow_name,
+                      failed_run_id = excluded.failed_run_id,
+                      failed_at = excluded.failed_at,
+                      html_url = excluded.html_url,
+                      updated_at = excluded.updated_at`,
+                    ownerId,
+                    repo.fullName,
+                    repo.defaultBranch,
+                    wfKey,
+                    nextFailure.workflow_name,
+                    nextFailure.failed_run_id,
+                    nextFailure.failed_at,
+                    nextFailure.html_url,
+                    nowIso,
+                  ),
+                );
+              }
+            }
+          } else if (wf.decisiveConclusion === 'success') {
+            if (
+              stored &&
+              isGithubRunNotOlderThanStoredFailure(
+                { runId: wf.decisiveRunId, tsIso: wf.decisiveAt },
+                stored,
+              )
+            ) {
+              unrecovered.delete(wfKey);
+              repoStmts.push(
+                statement(
+                  db,
+                  'DELETE FROM github_workflow_failures WHERE owner_id = ? AND repo_full_name = ? AND branch = ? AND workflow_key = ?',
+                  ownerId,
+                  repo.fullName,
+                  repo.defaultBranch,
+                  wfKey,
+                ),
+              );
+            }
+            if (unrecovered.has(legacyKey)) {
+              unrecovered.delete(legacyKey);
+            }
+          }
+          // Non-decisive (`in_progress`, `skipped`, `neutral`, `cancelled`) or workflows absent from this page
+          // intentionally leave their `unrecovered` entries untouched!
+        }
+
+        const remainingFailures = [...unrecovered.values()];
         const wfList = [...byWorkflow.values()];
-        const failingWf = wfList.find(w => w.decisiveConclusion === 'failure');
         const passingWfs = wfList.filter(w => w.decisiveConclusion === 'success');
         const anyInProgress = wfList.some(w => w.hasInProgress);
 
@@ -3168,53 +3487,46 @@ async function pullGithubSnapshot(
         let ciWorkflowName: string | null = branchRuns[0]?.name ?? prevRepo?.ciWorkflowName ?? null;
         let ciUrl: string | null = branchRuns[0]?.html_url ?? prevRepo?.ciUrl ?? null;
 
-        if (failingWf) {
+        if (remainingFailures.length > 0) {
           ciStatus = 'failure';
-          ciWorkflowName = failingWf.name;
-          ciUrl = failingWf.decisiveUrl ?? ciUrl;
+          ciWorkflowName = [...new Set(remainingFailures.map(f => f.workflow_name))].join('、');
+          const activeFailingWf = wfList.find(w => w.decisiveConclusion === 'failure');
+          ciUrl =
+            activeFailingWf?.decisiveUrl ??
+            remainingFailures.find(f => f.html_url)?.html_url ??
+            prevRepo?.ciUrl ??
+            ciUrl;
           authoritativeExactSignalKeys.push(`github:ci_failed:${repo.fullName}`);
         } else if (passingWfs.length > 0) {
-          // If a specific workflow was previously recorded as failing, require THAT workflow to also have explicitly succeeded!
-          const prevFailedWfName =
-            prevRepo?.ciStatus === 'failure' ? prevRepo.ciWorkflowName : null;
-          const prevFailedWfExplicitlyRecovered =
-            !prevFailedWfName || passingWfs.some(w => w.name === prevFailedWfName);
-          const anyNonDecisiveCompletedWf = wfList.some(
-            w => w.decisiveConclusion === null && !w.hasInProgress,
-          );
-
-          if (prevFailedWfExplicitlyRecovered && (!anyNonDecisiveCompletedWf || !prevFailedWfName)) {
-            const primaryPass =
-              (prevFailedWfName
-                ? passingWfs.find(w => w.name === prevFailedWfName)
-                : undefined) ?? passingWfs[0]!;
-            ciWorkflowName = primaryPass.name;
-            ciUrl = primaryPass.decisiveUrl ?? ciUrl;
-            ciStatus = anyInProgress ? 'in_progress' : 'success';
-            authoritativeExactSignalKeys.push(`github:ci_failed:${repo.fullName}`);
-          } else {
-            // Another workflow succeeded while the previously failing workflow was skipped/neutral/absent -> retain prior failure!
-            ciStatus = prevRepo?.ciStatus === 'failure' ? 'failure' : 'unknown';
-            ciWorkflowName = prevRepo?.ciWorkflowName ?? ciWorkflowName;
-            ciUrl = prevRepo?.ciUrl ?? ciUrl;
-          }
+          const primaryPass = passingWfs[0]!;
+          ciWorkflowName = primaryPass.name;
+          ciUrl = primaryPass.decisiveUrl ?? ciUrl;
+          ciStatus = anyInProgress ? 'in_progress' : 'success';
+          authoritativeExactSignalKeys.push(`github:ci_failed:${repo.fullName}`);
         } else if (anyInProgress) {
           ciStatus = 'in_progress';
-        } else if (prevRepo?.ciStatus === 'failure') {
-          // Only skipped/neutral/cancelled or empty runs after a failure -> keep failure until an explicit green run!
-          ciStatus = 'failure';
-          ciWorkflowName = prevRepo.ciWorkflowName;
-          ciUrl = prevRepo.ciUrl;
         }
 
         return {
-          ...repo,
-          ciStatus,
-          ciWorkflowName,
-          ciUrl,
+          repoStatus: {
+            fullName: repo.fullName,
+            htmlUrl: repo.htmlUrl,
+            defaultBranch: repo.defaultBranch,
+            openIssuesCount: repo.openIssuesCount,
+            pushedAt: repo.pushedAt,
+            ciStatus,
+            ciWorkflowName,
+            ciUrl,
+          },
+          stmts: repoStmts,
         };
       }),
     );
+
+    repos = repoResults.map(r => r.repoStatus);
+    for (const r of repoResults) {
+      workflowFailureStmts.push(...r.stmts);
+    }
 
     if (allRepoActionsHealthy) {
       subsetStates.repos = 'complete';
@@ -3299,6 +3611,7 @@ async function pullGithubSnapshot(
       authoritativeExactSignalKeys,
       authoritativeResourceTypes,
     },
+    workflowFailureStmts,
   };
 }
 

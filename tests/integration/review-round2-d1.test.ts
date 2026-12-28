@@ -1046,4 +1046,545 @@ describe('Round 2 D1 Integration Regressions: Atomic Sync Fences, Partial/Malfor
       inboxAfterRepoint.items.some(i => i.id === retainedOfflineItem!.id && i.read === true),
     ).toBe(true);
   });
+
+  it('Round-4 P1-#10 & P2-#11: enforces per-workflow_id persisted failure sets across all 6 multi-workflow/pause scenarios and returns 409 SYNC_SUPERSEDED when a superseded sync encounters upstream error', async () => {
+    // -------------------------------------------------------------------------
+    // Part A: All 6 independent GitHub Actions CI scenarios from WORKSPACE_REVIEW_2660b00.md
+    // plus older-run-id re-run protection, each isolated under its own owner!
+    // -------------------------------------------------------------------------
+    type RawRunFixture = {
+      id?: number;
+      workflow_id: number;
+      name: string;
+      head_branch: string;
+      status: string;
+      conclusion: string | null;
+      updated_at?: string;
+    };
+
+    const runIsolatedGithubScenario = async (
+      execute: (helpers: {
+        setRuns: (runs: RawRunFixture[]) => void;
+        syncGithub: () => Promise<{ connection: ServiceConnection }>;
+        getRepoAlertSeverity: () => Promise<string | undefined>;
+        setGithubEnabled: (enabled: boolean, version: number) => Promise<ServiceConnection>;
+        initialConnection: ServiceConnection;
+      }) => Promise<void>,
+    ) => {
+      const scenarioOwner = await createOwner();
+      let currentRuns: RawRunFixture[] = [];
+
+      const ghTransport: ConnectorTransport = async req => {
+        if (req.url === 'https://api.github.com/user') {
+          return { status: 200, ok: true, text: '{"login":"yunyang"}' };
+        }
+        if (req.url.includes('/search/issues')) {
+          return { status: 200, ok: true, text: '{"total_count":0,"items":[]}' };
+        }
+        if (req.url === 'https://api.github.com/repos/yunyang/core') {
+          return {
+            status: 200,
+            ok: true,
+            text: '{"full_name":"yunyang/core","default_branch":"main"}',
+          };
+        }
+        if (req.url.startsWith('https://api.github.com/repos/yunyang/core/actions/runs')) {
+          return {
+            status: 200,
+            ok: true,
+            text: JSON.stringify({ workflow_runs: currentRuns }),
+          };
+        }
+        return { status: 404, ok: false, text: '{}' };
+      };
+
+      const app = buildApp(ghTransport);
+      const callJson = async <T>(path: string, method = 'GET', body?: unknown): Promise<T> => {
+        const r = await app.fetch(
+          new Request(`http://localhost/api${path}`, {
+            method,
+            headers: {
+              'X-Test-Owner': scenarioOwner,
+              Origin: env.APP_ORIGIN,
+              'Content-Type': 'application/json',
+            },
+            ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+          }),
+          env,
+        );
+        expect(r.ok, await r.clone().text()).toBe(true);
+        return r.json() as Promise<T>;
+      };
+
+      const saved = await callJson<MutationResult<ServiceConnection>>(
+        '/integrations/connections',
+        'PUT',
+        {
+          operationId: crypto.randomUUID(),
+          provider: 'github',
+          name: 'GitHub',
+          baseUrl: 'https://api.github.com',
+          authMode: 'bearer',
+          config: { repos: ['yunyang/core'] },
+          credentials: { bearerToken: 'ghp_round4' },
+        },
+      );
+
+      await execute({
+        setRuns: runs => {
+          currentRuns = runs;
+        },
+        syncGithub: () =>
+          callJson<{ connection: ServiceConnection }>(
+            '/integrations/connections/github/sync',
+            'POST',
+            {},
+          ),
+        getRepoAlertSeverity: async () => {
+          const page = await callJson<InboxPage>('/inbox?filter=all');
+          return page.items.find(i => i.dedupKey === 'github:ci_failed:yunyang/core')?.severity;
+        },
+        setGithubEnabled: async (enabled, version) => {
+          const updated = await callJson<MutationResult<ServiceConnection>>(
+            '/integrations/connections',
+            'PUT',
+            {
+              operationId: crypto.randomUUID(),
+              provider: 'github',
+              name: 'GitHub',
+              baseUrl: 'https://api.github.com',
+              authMode: 'bearer',
+              config: { repos: ['yunyang/core'] },
+              enabled,
+              version,
+            },
+          );
+          return updated.data;
+        },
+        initialConnection: saved.data,
+      });
+    };
+
+    // Case 1: A (id:101, name:'CI') fails -> same-name B (id:102, name:'CI') returns 30 green runs while A is absent -> MUST stay `warning`!
+    await runIsolatedGithubScenario(async ({ setRuns, syncGithub, getRepoAlertSeverity }) => {
+      setRuns([
+        {
+          workflow_id: 101,
+          name: 'CI',
+          head_branch: 'main',
+          status: 'completed',
+          conclusion: 'failure',
+        },
+      ]);
+      await syncGithub();
+      expect(await getRepoAlertSeverity()).toBe('warning');
+
+      setRuns(
+        Array.from({ length: 30 }, (_, idx) => ({
+          id: 900 - idx,
+          workflow_id: 102,
+          name: 'CI',
+          head_branch: 'main',
+          status: 'completed',
+          conclusion: 'success',
+        })),
+      );
+      await syncGithub();
+      expect(await getRepoAlertSeverity()).toBe('warning');
+    });
+
+    // Case 2: Both A (id:101) and B (id:102) fail -> only A succeeds -> MUST stay `warning` (until B also succeeds -> `resolved`)!
+    await runIsolatedGithubScenario(async ({ setRuns, syncGithub, getRepoAlertSeverity }) => {
+      setRuns([
+        {
+          workflow_id: 101,
+          name: 'CI',
+          head_branch: 'main',
+          status: 'completed',
+          conclusion: 'failure',
+        },
+        {
+          workflow_id: 102,
+          name: 'Release Check',
+          head_branch: 'main',
+          status: 'completed',
+          conclusion: 'failure',
+        },
+      ]);
+      await syncGithub();
+      expect(await getRepoAlertSeverity()).toBe('warning');
+
+      setRuns([
+        {
+          workflow_id: 101,
+          name: 'CI',
+          head_branch: 'main',
+          status: 'completed',
+          conclusion: 'success',
+        },
+      ]);
+      await syncGithub();
+      expect(await getRepoAlertSeverity()).toBe('warning');
+
+      setRuns([
+        {
+          workflow_id: 102,
+          name: 'Release Check',
+          head_branch: 'main',
+          status: 'completed',
+          conclusion: 'success',
+        },
+      ]);
+      await syncGithub();
+      expect(await getRepoAlertSeverity()).toBe('resolved');
+    });
+
+    // Case 3: A (id:101) fails -> A is `in_progress` -> next round only Docs (id:102) succeeds -> MUST stay `warning`!
+    await runIsolatedGithubScenario(async ({ setRuns, syncGithub, getRepoAlertSeverity }) => {
+      setRuns([
+        {
+          workflow_id: 101,
+          name: 'CI',
+          head_branch: 'main',
+          status: 'completed',
+          conclusion: 'failure',
+        },
+      ]);
+      await syncGithub();
+      expect(await getRepoAlertSeverity()).toBe('warning');
+
+      setRuns([
+        {
+          workflow_id: 101,
+          name: 'CI',
+          head_branch: 'main',
+          status: 'in_progress',
+          conclusion: null,
+        },
+      ]);
+      await syncGithub();
+      expect(await getRepoAlertSeverity()).toBe('warning');
+
+      setRuns([
+        {
+          workflow_id: 102,
+          name: 'Docs',
+          head_branch: 'main',
+          status: 'completed',
+          conclusion: 'success',
+        },
+      ]);
+      await syncGithub();
+      expect(await getRepoAlertSeverity()).toBe('warning');
+    });
+
+    // Case 4: A (id:101) fails -> pause connection (`enabled=false`) -> re-enable (`enabled=true`) -> only Docs (id:102) succeeds -> MUST stay `warning`!
+    await runIsolatedGithubScenario(
+      async ({
+        setRuns,
+        syncGithub,
+        getRepoAlertSeverity,
+        setGithubEnabled,
+        initialConnection,
+      }) => {
+        setRuns([
+          {
+            workflow_id: 101,
+            name: 'CI',
+            head_branch: 'main',
+            status: 'completed',
+            conclusion: 'failure',
+          },
+        ]);
+        const synced = await syncGithub();
+        expect(await getRepoAlertSeverity()).toBe('warning');
+
+        const paused = await setGithubEnabled(false, synced.connection.version || initialConnection.version);
+        await setGithubEnabled(true, paused.version);
+
+        setRuns([
+          {
+            workflow_id: 102,
+            name: 'Docs',
+            head_branch: 'main',
+            status: 'completed',
+            conclusion: 'success',
+          },
+        ]);
+        await syncGithub();
+        expect(await getRepoAlertSeverity()).toBe('warning');
+      },
+    );
+
+    // Case 5: A (id:101) fails -> A succeeds while never-failed Docs (id:102) is `skipped` -> MUST transition to `resolved`!
+    await runIsolatedGithubScenario(async ({ setRuns, syncGithub, getRepoAlertSeverity }) => {
+      setRuns([
+        {
+          workflow_id: 101,
+          name: 'CI',
+          head_branch: 'main',
+          status: 'completed',
+          conclusion: 'failure',
+        },
+      ]);
+      await syncGithub();
+      expect(await getRepoAlertSeverity()).toBe('warning');
+
+      setRuns([
+        {
+          workflow_id: 101,
+          name: 'CI',
+          head_branch: 'main',
+          status: 'completed',
+          conclusion: 'success',
+        },
+        {
+          workflow_id: 102,
+          name: 'Docs',
+          head_branch: 'main',
+          status: 'completed',
+          conclusion: 'skipped',
+        },
+      ]);
+      await syncGithub();
+      expect(await getRepoAlertSeverity()).toBe('resolved');
+    });
+
+    // Case 6 (Control): A fails (`warning`) -> A `skipped` + Docs `success` (`warning`) -> A `success` (`resolved`),
+    // plus older run #499 visible below in-progress rerun of #500 never prematurely resolves #500!
+    await runIsolatedGithubScenario(async ({ setRuns, syncGithub, getRepoAlertSeverity }) => {
+      setRuns([
+        {
+          id: 500,
+          workflow_id: 101,
+          name: 'CI',
+          head_branch: 'main',
+          status: 'completed',
+          conclusion: 'failure',
+        },
+      ]);
+      await syncGithub();
+      expect(await getRepoAlertSeverity()).toBe('warning');
+
+      // In-place rerun of #500 is `in_progress` while older #499 (`success`) is still on page 1 -> stays `warning`!
+      setRuns([
+        {
+          id: 500,
+          workflow_id: 101,
+          name: 'CI',
+          head_branch: 'main',
+          status: 'in_progress',
+          conclusion: null,
+        },
+        {
+          id: 499,
+          workflow_id: 101,
+          name: 'CI',
+          head_branch: 'main',
+          status: 'completed',
+          conclusion: 'success',
+        },
+      ]);
+      await syncGithub();
+      expect(await getRepoAlertSeverity()).toBe('warning');
+
+      // A `skipped` (#501) + Docs `success` (#502) -> stays `warning`!
+      setRuns([
+        {
+          id: 502,
+          workflow_id: 102,
+          name: 'Docs',
+          head_branch: 'main',
+          status: 'completed',
+          conclusion: 'success',
+        },
+        {
+          id: 501,
+          workflow_id: 101,
+          name: 'CI',
+          head_branch: 'main',
+          status: 'completed',
+          conclusion: 'skipped',
+        },
+      ]);
+      await syncGithub();
+      expect(await getRepoAlertSeverity()).toBe('warning');
+
+      // Newer #503 on A explicitly succeeds -> resolves!
+      setRuns([
+        {
+          id: 503,
+          workflow_id: 101,
+          name: 'CI',
+          head_branch: 'main',
+          status: 'completed',
+          conclusion: 'success',
+        },
+      ]);
+      await syncGithub();
+      expect(await getRepoAlertSeverity()).toBe('resolved');
+    });
+
+    // -------------------------------------------------------------------------
+    // Part B (P2-#11): Superseded sync encountering upstream 503 MUST return 409 SYNC_SUPERSEDED
+    // across BOTH config update (v1 -> v2) AND newer concurrent sync commit, while a non-superseded
+    // upstream 503 still returns 502 UPSTREAM_SYNC_FAILED!
+    // -------------------------------------------------------------------------
+    const raceOwner = await createOwner();
+    let releaseV1Err!: () => void;
+    let notifyV1ErrEntered!: () => void;
+    const v1ErrEntered = new Promise<void>(r => {
+      notifyV1ErrEntered = r;
+    });
+    const v1ErrGate = new Promise<void>(r => {
+      releaseV1Err = r;
+    });
+
+    let releaseStaleSameVerErr!: () => void;
+    let notifyStaleSameVerEntered!: () => void;
+    const staleSameVerEntered = new Promise<void>(r => {
+      notifyStaleSameVerEntered = r;
+    });
+    const staleSameVerGate = new Promise<void>(r => {
+      releaseStaleSameVerErr = r;
+    });
+
+    let v1GateUsed = false;
+    let v2Mode: 'pause_then_503' | 'healthy' | 'immediate_503' = 'pause_then_503';
+
+    const errRaceTransport: ConnectorTransport = async req => {
+      if (req.url.startsWith('https://ops-err-v1.int.lyuy.top')) {
+        if (!v1GateUsed && req.url.endsWith('/nodes')) {
+          v1GateUsed = true;
+          notifyV1ErrEntered();
+          await v1ErrGate;
+        }
+        if (req.url.endsWith('/overview')) {
+          return { status: 503, ok: false, text: '{"error":"v1 upstream unavailable"}' };
+        }
+        return { status: 200, ok: true, text: '{"items":[]}' };
+      }
+
+      // v2 endpoint
+      if (v2Mode === 'pause_then_503') {
+        if (req.url.endsWith('/nodes')) {
+          v2Mode = 'healthy';
+          notifyStaleSameVerEntered();
+          await staleSameVerGate;
+          return { status: 503, ok: false, text: '{"error":"late 503"}' };
+        }
+        if (req.url.endsWith('/overview')) {
+          return { status: 503, ok: false, text: '{"error":"late overview 503"}' };
+        }
+        return { status: 200, ok: true, text: '{"items":[]}' };
+      }
+
+      if (v2Mode === 'immediate_503') {
+        return { status: 503, ok: false, text: '{"error":"genuine current failure"}' };
+      }
+
+      if (req.url.endsWith('/overview')) {
+        return {
+          status: 200,
+          ok: true,
+          text: JSON.stringify({
+            nodes: { total: 1, online: 1, offline: 0, warning: 0, critical: 0 },
+            monitors: { total: 0, up: 0, down: 0, degraded: 0, expiringCerts: 0 },
+            assets: { total: 0, activeCount: 0, expiringSoon: 0, estimatedMonthlyCny: 0 },
+          }),
+        };
+      }
+      if (req.url.endsWith('/nodes')) {
+        return {
+          status: 200,
+          ok: true,
+          text: JSON.stringify({
+            items: [{ id: 1, nodeKey: 'ok-node', name: '健康节点', status: 'online' }],
+          }),
+        };
+      }
+      return { status: 200, ok: true, text: '{"items":[]}' };
+    };
+
+    const raceApp = buildApp(errRaceTransport);
+    const callRace = (path: string, method = 'GET', body?: unknown) =>
+      raceApp.fetch(
+        new Request(`http://localhost/api${path}`, {
+          method,
+          headers: {
+            'X-Test-Owner': raceOwner,
+            Origin: env.APP_ORIGIN,
+            'Content-Type': 'application/json',
+          },
+          ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        }),
+        env,
+      );
+
+    const savedErrV1Res = await callRace('/integrations/connections', 'PUT', {
+      operationId: crypto.randomUUID(),
+      provider: 'nekops',
+      name: 'NekOps Err V1',
+      baseUrl: 'https://ops-err-v1.int.lyuy.top',
+      authMode: 'none',
+    });
+    const savedErrV1 = (await savedErrV1Res.json()) as MutationResult<ServiceConnection>;
+
+    // Subcase 1: v1 sync encounters 503 on /overview while /nodes waits; v2 is saved; v1 finishes -> MUST return 409 SYNC_SUPERSEDED!
+    const inFlightErrV1 = callRace('/integrations/connections/nekops/sync', 'POST', {});
+    await v1ErrEntered;
+
+    const savedErrV2Res = await callRace('/integrations/connections', 'PUT', {
+      operationId: crypto.randomUUID(),
+      provider: 'nekops',
+      name: 'NekOps Err V2',
+      baseUrl: 'https://ops-err-v2.int.lyuy.top',
+      authMode: 'none',
+      version: savedErrV1.data.version,
+    });
+    expect(savedErrV2Res.status).toBe(200);
+
+    releaseV1Err();
+    const settledErrV1 = await inFlightErrV1;
+    expect(settledErrV1.status).toBe(409);
+    const settledErrV1Body = (await settledErrV1.json()) as { error: { code: string } };
+    expect(settledErrV1Body.error.code).toBe('SYNC_SUPERSEDED');
+
+    const ovAfterV1Err = await (await callRace('/integrations/overview')).json() as {
+      connections: ServiceConnection[];
+    };
+    expect(ovAfterV1Err.connections.find(c => c.provider === 'nekops')?.lastStatus).toBe('idle');
+
+    // Subcase 2: Same-version concurrent syncs on v2 — older sync pauses & fails with 503 AFTER newer sync commits `ok` -> MUST return 409 SYNC_SUPERSEDED!
+    const staleErrV2 = callRace('/integrations/connections/nekops/sync', 'POST', {});
+    await staleSameVerEntered;
+
+    const freshOkV2 = await callRace('/integrations/connections/nekops/sync', 'POST', {});
+    expect(freshOkV2.status).toBe(200);
+
+    releaseStaleSameVerErr();
+    const settledStaleErrV2 = await staleErrV2;
+    expect(settledStaleErrV2.status).toBe(409);
+    const settledStaleErrBody = (await settledStaleErrV2.json()) as { error: { code: string } };
+    expect(settledStaleErrBody.error.code).toBe('SYNC_SUPERSEDED');
+
+    const ovAfterStaleErr = await (await callRace('/integrations/overview')).json() as {
+      connections: ServiceConnection[];
+    };
+    expect(ovAfterStaleErr.connections.find(c => c.provider === 'nekops')?.lastStatus).toBe('ok');
+
+    // Subcase 3 (Control): Non-superseded active sync encountering 503 MUST still return 502 UPSTREAM_SYNC_FAILED!
+    v2Mode = 'immediate_503';
+    const genuineFailRes = await callRace('/integrations/connections/nekops/sync', 'POST', {});
+    expect(genuineFailRes.status).toBe(502);
+    const genuineFailBody = (await genuineFailRes.json()) as { error: { code: string } };
+    expect(genuineFailBody.error.code).toBe('UPSTREAM_SYNC_FAILED');
+
+    const ovAfterGenuineFail = await (await callRace('/integrations/overview')).json() as {
+      connections: ServiceConnection[];
+    };
+    expect(ovAfterGenuineFail.connections.find(c => c.provider === 'nekops')?.lastStatus).toBe(
+      'error',
+    );
+  });
 });

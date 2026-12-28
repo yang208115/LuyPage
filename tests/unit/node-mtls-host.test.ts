@@ -606,12 +606,13 @@ describe('VPS Node.js native LuyCA SPIFFE mTLS + local SQLite WAL host', () => {
     );
     seedDb.close();
 
-    // Reopen with full 0001..0010 migrations directory -> must detect 0001..0008 baseline and apply 0009 + 0010!
+    // Reopen with full 0001..0011 migrations directory -> must detect 0001..0008 baseline and apply 0009..0011!
     const adoptedDb = new SqliteD1Database(adoptDbPath);
     const newlyApplied = adoptedDb.applyMigrations(allMigrationsDir);
     expect(newlyApplied).toEqual([
       '0009_phase3_integrations.sql',
       '0010_sync_fences_and_archive_reason.sql',
+      '0011_github_workflow_failures.sql',
     ]);
     const userRow = await adoptedDb
       .asD1()

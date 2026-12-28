@@ -1107,7 +1107,39 @@ describe('Round 2 Review Regressions: Workload Pinning, TLS 1.3 4-Role Matrix, D
       reopenNoFk.close();
     }
 
-    // Positive Control: Complete historyless 0008 DB with user + connection + snapshot upgrades cleanly to 0009 & 0010!
+    // Negative Case 5 (Round 4 P1-#13 / 0011): Historyless DB where `github_workflow_failures` has columns & PK,
+    // but is MISSING `FOREIGN KEY (owner_id) REFERENCES users(id)` -> MUST be rejected!
+    const noGhFkPath = path.join(tmpDir, 'bad-gh-failures-nofk.db');
+    const seedNoGhFk = new SqliteD1Database(noGhFkPath);
+    seedNoGhFk.applyMigrations(allMigrationsDir);
+    seedNoGhFk.sqlite.exec(`
+      DROP TABLE _luypage_migrations;
+      DROP TABLE github_workflow_failures;
+      CREATE TABLE github_workflow_failures (
+        owner_id TEXT NOT NULL,
+        repo_full_name TEXT NOT NULL,
+        branch TEXT NOT NULL,
+        workflow_key TEXT NOT NULL,
+        workflow_name TEXT NOT NULL,
+        failed_run_id INTEGER,
+        failed_at TEXT,
+        html_url TEXT,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (owner_id, repo_full_name, branch, workflow_key)
+      );
+    `);
+    seedNoGhFk.close();
+
+    const reopenNoGhFk = new SqliteD1Database(noGhFkPath);
+    try {
+      expect(() => reopenNoGhFk.applyMigrations(allMigrationsDir)).toThrow(
+        /github_workflow_failures.*FOREIGN KEY \(owner_id\)/,
+      );
+    } finally {
+      reopenNoGhFk.close();
+    }
+
+    // Positive Control: Complete historyless 0008 DB with user + connection + snapshot upgrades cleanly to 0009, 0010 & 0011!
     const mig0008Dir = path.join(tmpDir, 'mig-0008-only');
     mkdirSync(mig0008Dir, { recursive: true });
     for (const f of [
@@ -1141,6 +1173,7 @@ describe('Round 2 Review Regressions: Workload Pinning, TLS 1.3 4-Role Matrix, D
       expect(upgraded).toEqual([
         '0009_phase3_integrations.sql',
         '0010_sync_fences_and_archive_reason.sql',
+        '0011_github_workflow_failures.sql',
       ]);
       const connRow = reopen3.sqlite
         .prepare("SELECT instance_uid, sync_seq FROM service_connections WHERE id = 'conn-luyca'")

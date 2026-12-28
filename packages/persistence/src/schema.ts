@@ -211,3 +211,18 @@ export const resourceIndex = sqliteTable('resource_index', {
   primaryKey({ columns: [t.ownerId, t.id] }),
   index('resource_index_source').on(t.ownerId, t.source, t.resourceType),
 ]);
+
+export const githubWorkflowFailures = sqliteTable('github_workflow_failures', {
+  ownerId: text('owner_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  repoFullName: text('repo_full_name').notNull(),
+  branch: text('branch').notNull(),
+  workflowKey: text('workflow_key').notNull(),
+  workflowName: text('workflow_name').notNull(),
+  failedRunId: integer('failed_run_id'),
+  failedAt: text('failed_at'),
+  htmlUrl: text('html_url'),
+  updatedAt: text('updated_at').notNull(),
+}, t => [
+  primaryKey({ columns: [t.ownerId, t.repoFullName, t.branch, t.workflowKey] }),
+  index('github_workflow_failures_repo').on(t.ownerId, t.repoFullName, t.branch),
+]);

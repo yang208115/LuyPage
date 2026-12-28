@@ -840,6 +840,35 @@ const MIGRATION_SPECS: readonly MigrationInvariantSpec[] = [
       ]);
     },
   },
+  {
+    prefix: '0011_',
+    anyArtifactPresent: ctx => ctx.tables.has('github_workflow_failures'),
+    verifyComplete: (ctx, file) => {
+      ctx.assertTableColumns(file, 'github_workflow_failures', [
+        'owner_id',
+        'repo_full_name',
+        'branch',
+        'workflow_key',
+        'workflow_name',
+        'failed_run_id',
+        'failed_at',
+        'html_url',
+        'updated_at',
+      ]);
+      ctx.assertPrimaryKey(file, 'github_workflow_failures', [
+        'owner_id',
+        'repo_full_name',
+        'branch',
+        'workflow_key',
+      ]);
+      ctx.assertForeignKey(file, 'github_workflow_failures', {
+        fromCols: ['owner_id'],
+        parentTable: 'users',
+        toCols: ['id'],
+        onDelete: 'CASCADE',
+      });
+    },
+  },
 ];
 
 function assertDatabaseForeignKeysAndQuickCheck(sqlite: DatabaseSync): void {
