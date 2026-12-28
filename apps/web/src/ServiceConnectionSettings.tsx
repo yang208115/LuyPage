@@ -1,17 +1,22 @@
 import { useState } from 'react';
 import {
+  Bot,
   CheckCircle2,
+  Cloud,
+  GitPullRequest,
   KeyRound,
+  Plus,
   RefreshCw,
   Server,
   ShieldCheck,
   Trash2,
+  Webhook,
 } from 'lucide-react';
 import type {
   ConnectionAuthMode,
+  CustomHttpMetricField,
   MutationResult,
   ServiceConnection,
-  ServiceProvider,
 } from '@luypage/contracts';
 import { useQueryClient } from '@tanstack/react-query';
 import { useCommand } from './api';
@@ -25,12 +30,16 @@ import { Input } from '@/components/ui/input';
 import { NativeSelect } from '@/components/ui/native-select';
 import { Textarea } from '@/components/ui/textarea';
 
-const PROVIDER_META: Record<
-  ServiceProvider,
+type SingletonProvider = 'luyca' | 'nekops' | 'metapi' | 'github' | 'cloudflare';
+
+const SINGLETON_PROVIDER_META: Record<
+  SingletonProvider,
   {
     title: string;
     defaultName: string;
     defaultUrl: string;
+    defaultBrowserUrl: string;
+    defaultAuthMode: ConnectionAuthMode;
     description: string;
     icon: typeof ShieldCheck;
   }
@@ -39,6 +48,8 @@ const PROVIDER_META: Record<
     title: 'LuyCA 私有证书中心',
     defaultName: 'LuyCA',
     defaultUrl: 'https://ca.int.lyuy.top',
+    defaultBrowserUrl: 'https://ca.int.lyuy.top',
+    defaultAuthMode: 'none',
     description:
       '支持公开信任页免凭据聚合，或配置只读 workload / 个人 mTLS 证书开启 SSH 签发与证书列表同步。私钥由 LUYPAGE_MASTER_KEY 经 AES-256-GCM 加密存储。',
     icon: ShieldCheck,
@@ -47,9 +58,41 @@ const PROVIDER_META: Record<
     title: 'NekOps 运维与资产平台',
     defaultName: 'NekOps',
     defaultUrl: 'https://127.0.0.1:5896',
+    defaultBrowserUrl: 'https://ops.int.lyuy.top',
+    defaultAuthMode: 'mtls_cert',
     description:
       '同步服务器节点负载、站点 HTTPS 探测及 VPS/域名/订阅续费台账，支持在工作台一键触发 Agent 实时巡检。',
     icon: Server,
+  },
+  metapi: {
+    title: 'Metapi AI 模型聚合网关',
+    defaultName: 'Metapi',
+    defaultUrl: 'http://127.0.0.1:4000',
+    defaultBrowserUrl: 'http://127.0.0.1:4000',
+    defaultAuthMode: 'bearer',
+    description:
+      '填入 Metapi AUTH_TOKEN，实时同步 24h 模型账单、TTFT 首字延迟与站点渠道状态，支持一键解除冷却与刷新余额。',
+    icon: Bot,
+  },
+  github: {
+    title: 'GitHub 研发动态与 CI',
+    defaultName: 'GitHub',
+    defaultUrl: 'https://api.github.com',
+    defaultBrowserUrl: 'https://github.com',
+    defaultAuthMode: 'bearer',
+    description:
+      '使用只读 Fine-grained PAT 同步待审 PR、名下 Issue 与重点仓库 GitHub Actions 构建状态；构建失败自动进入消息中心。',
+    icon: GitPullRequest,
+  },
+  cloudflare: {
+    title: 'Cloudflare 域名与云服务',
+    defaultName: 'Cloudflare',
+    defaultUrl: 'https://api.cloudflare.com/client/v4',
+    defaultBrowserUrl: 'https://dash.cloudflare.com',
+    defaultAuthMode: 'bearer',
+    description:
+      '建议创建仅含 Zone:Read 与 Account Analytics:Read 权限的只读 API Token，聚合域名活跃状态、24h 请求流量与安全拦截。',
+    icon: Cloud,
   },
 };
 
@@ -58,11 +101,11 @@ function ProviderConnectorForm({
   existing,
   onSaved,
 }: {
-  provider: ServiceProvider;
+  provider: SingletonProvider;
   existing: ServiceConnection | undefined;
   onSaved: (msg: string) => void;
 }) {
-  const meta = PROVIDER_META[provider];
+  const meta = SINGLETON_PROVIDER_META[provider];
   const Icon = meta.icon;
   const { send, session } = useSession();
   const client = useQueryClient();
@@ -71,16 +114,21 @@ function ProviderConnectorForm({
 
   const [name, setName] = useState(existing?.name ?? meta.defaultName);
   const [baseUrl, setBaseUrl] = useState(existing?.baseUrl ?? meta.defaultUrl);
-  const [browserUrl, setBrowserUrl] = useState(existing?.browserUrl ?? meta.defaultUrl);
+  const [browserUrl, setBrowserUrl] = useState(existing?.browserUrl ?? meta.defaultBrowserUrl);
   const [authMode, setAuthMode] = useState<ConnectionAuthMode>(
-    existing?.authMode ?? (provider === 'luyca' ? 'none' : 'mtls_cert'),
+    existing?.authMode ?? meta.defaultAuthMode,
   );
   const [pollIntervalSec, setPollIntervalSec] = useState(existing?.pollIntervalSec ?? 120);
+  const [githubReposInput, setGithubReposInput] = useState(
+    existing?.config?.repos?.join(', ') ?? '',
+  );
   const [bearerToken, setBearerToken] = useState('');
+  const [headerName, setHeaderName] = useState('');
+  const [headerValue, setHeaderValue] = useState('');
   const [clientCertPem, setClientCertPem] = useState('');
   const [clientKeyPem, setClientKeyPem] = useState('');
   const [caCertPem, setCaCertPem] = useState('');
-  const [showPemFields, setShowPemFields] = useState(!existing);
+  const [showCredFields, setShowCredFields] = useState(!existing);
 
   function invalidateAll() {
     void client.invalidateQueries({ queryKey: ['private', session.user.id, 'integrations'] });
@@ -95,9 +143,19 @@ function ProviderConnectorForm({
 
     const credentialsPayload: Record<string, string> = {};
     if (bearerToken.trim()) credentialsPayload.bearerToken = bearerToken.trim();
+    if (headerName.trim()) credentialsPayload.headerName = headerName.trim();
+    if (headerValue.trim()) credentialsPayload.headerValue = headerValue.trim();
     if (clientCertPem.trim()) credentialsPayload.clientCertPem = clientCertPem.trim();
     if (clientKeyPem.trim()) credentialsPayload.clientKeyPem = clientKeyPem.trim();
     if (caCertPem.trim()) credentialsPayload.caCertPem = caCertPem.trim();
+
+    const repos =
+      provider === 'github'
+        ? githubReposInput
+            .split(',')
+            .map(s => s.trim())
+            .filter(Boolean)
+        : undefined;
 
     await saveCmd.execute<MutationResult<ServiceConnection>>(
       '/api/integrations/connections',
@@ -108,6 +166,7 @@ function ProviderConnectorForm({
         baseUrl: baseUrl.trim(),
         browserUrl: browserUrl.trim() || baseUrl.trim(),
         authMode,
+        config: repos && repos.length > 0 ? { repos } : {},
         enabled: true,
         pollIntervalSec,
         ...(Object.keys(credentialsPayload).length > 0 ? { credentials: credentialsPayload } : {}),
@@ -116,10 +175,11 @@ function ProviderConnectorForm({
     );
 
     setBearerToken('');
+    setHeaderValue('');
     setClientCertPem('');
     setClientKeyPem('');
     setCaCertPem('');
-    setShowPemFields(false);
+    setShowCredFields(false);
 
     try {
       await syncCmd.execute(`/api/integrations/connections/${provider}/sync`, 'POST', {});
@@ -147,6 +207,13 @@ function ProviderConnectorForm({
     onSaved(`已移除 ${existing.name} 连接`);
   }
 
+  const hasSavedCreds =
+    !!existing &&
+    (existing.hasCredentials.clientCert ||
+      existing.hasCredentials.caCert ||
+      existing.hasCredentials.bearerToken ||
+      existing.hasCredentials.customHeader);
+
   return (
     <Card className="flex flex-col gap-3.5 border-border/80 bg-popover/50 p-4">
       <div className="flex flex-wrap items-start justify-between gap-2">
@@ -171,7 +238,7 @@ function ProviderConnectorForm({
                   {existing.lastStatus === 'ok'
                     ? '已连通'
                     : existing.lastStatus === 'degraded'
-                      ? '公开只读模式'
+                      ? '部分权限模式'
                       : existing.lastStatus === 'error'
                         ? '同步异常'
                         : '待同步'}
@@ -225,7 +292,7 @@ function ProviderConnectorForm({
       <form onSubmit={e => void handleSaveAndSync(e)} className="flex flex-col gap-3">
         <div className="grid gap-2.5 sm:grid-cols-2">
           <div className="flex flex-col gap-1">
-            <label className="text-xs text-muted-foreground">服务端拉取地址（内网 / 本机）</label>
+            <label className="text-xs text-muted-foreground">API 拉取地址</label>
             <Input
               required
               value={baseUrl}
@@ -234,11 +301,11 @@ function ProviderConnectorForm({
             />
           </div>
           <div className="flex flex-col gap-1">
-            <label className="text-xs text-muted-foreground">浏览器跳转地址（控制台深链）</label>
+            <label className="text-xs text-muted-foreground">浏览器控制台跳转地址</label>
             <Input
               value={browserUrl}
               onChange={e => setBrowserUrl(e.target.value)}
-              placeholder={meta.defaultUrl}
+              placeholder={meta.defaultBrowserUrl}
             />
           </div>
         </div>
@@ -260,12 +327,13 @@ function ProviderConnectorForm({
               value={authMode}
               onChange={e => {
                 setAuthMode(e.target.value as ConnectionAuthMode);
-                setShowPemFields(true);
+                setShowCredFields(true);
               }}
             >
               <option value="none">无客户端凭据（公开接口）</option>
-              <option value="mtls_cert">LuyCA mTLS 客户端证书 (PEM)</option>
               <option value="bearer">Bearer Token</option>
+              <option value="header">自定义请求头 (API Key)</option>
+              <option value="mtls_cert">LuyCA mTLS 客户端证书 (PEM)</option>
             </NativeSelect>
           </div>
           <div className="flex flex-col gap-1">
@@ -280,7 +348,20 @@ function ProviderConnectorForm({
           </div>
         </div>
 
-        {existing && (existing.hasCredentials.clientCert || existing.hasCredentials.caCert || existing.hasCredentials.bearerToken) && (
+        {provider === 'github' && (
+          <div className="flex flex-col gap-1">
+            <label className="text-xs text-muted-foreground">
+              重点监控仓库（可选，逗号分隔 `owner/repo`，留空则自动拉取最近推送的 6 个仓库）
+            </label>
+            <Input
+              value={githubReposInput}
+              onChange={e => setGithubReposInput(e.target.value)}
+              placeholder="例如：lyuy/LuyPage, lyuy/nekops, lyuy/luyca"
+            />
+          </div>
+        )}
+
+        {hasSavedCreds && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-400">
             <span className="inline-flex items-center gap-1.5">
               <CheckCircle2 className="size-3.5" />
@@ -289,6 +370,7 @@ function ProviderConnectorForm({
                 existing.hasCredentials.clientCert && 'mTLS 客户端证书+私钥',
                 existing.hasCredentials.caCert && '自定义 Root CA',
                 existing.hasCredentials.bearerToken && 'Bearer Token',
+                existing.hasCredentials.customHeader && '自定义 Header',
               ]
                 .filter(Boolean)
                 .join('、')}
@@ -298,15 +380,15 @@ function ProviderConnectorForm({
               size="sm"
               variant="ghost"
               className="h-6 px-2 text-xs"
-              onClick={() => setShowPemFields(v => !v)}
+              onClick={() => setShowCredFields(v => !v)}
             >
               <KeyRound className="size-3" />
-              {showPemFields ? '收起凭据输入' : '更换凭据'}
+              {showCredFields ? '收起凭据输入' : '更换凭据'}
             </Button>
           </div>
         )}
 
-        {(showPemFields || !existing) && (
+        {(showCredFields || !existing) && authMode !== 'none' && (
           <div className="flex flex-col gap-2.5 rounded-xl border border-border/60 bg-background/40 p-3">
             {authMode === 'bearer' && (
               <div className="flex flex-col gap-1">
@@ -315,8 +397,34 @@ function ProviderConnectorForm({
                   type="password"
                   value={bearerToken}
                   onChange={e => setBearerToken(e.target.value)}
-                  placeholder={existing?.hasCredentials.bearerToken ? '留空保留原已加密 Token' : '输入访问令牌'}
+                  placeholder={
+                    existing?.hasCredentials.bearerToken ? '留空保留原已加密 Token' : '输入访问令牌'
+                  }
                 />
+              </div>
+            )}
+
+            {authMode === 'header' && (
+              <div className="grid gap-2.5 sm:grid-cols-2">
+                <div className="flex flex-col gap-1">
+                  <label className="text-xs text-muted-foreground">Header 名称</label>
+                  <Input
+                    value={headerName}
+                    onChange={e => setHeaderName(e.target.value)}
+                    placeholder="例如 X-API-Key"
+                  />
+                </div>
+                <div className="flex flex-col gap-1">
+                  <label className="text-xs text-muted-foreground">Header 值</label>
+                  <Input
+                    type="password"
+                    value={headerValue}
+                    onChange={e => setHeaderValue(e.target.value)}
+                    placeholder={
+                      existing?.hasCredentials.customHeader ? '留空保留原已加密密钥' : '输入密钥'
+                    }
+                  />
+                </div>
               </div>
             )}
 
@@ -345,18 +453,20 @@ function ProviderConnectorForm({
               </div>
             )}
 
-            <div className="flex flex-col gap-1">
-              <label className="text-xs text-muted-foreground">
-                服务端 HTTPS 根证书 PEM（可选，内网 `int.lyuy.top` 绿锁请粘贴 `luy-tls-root-ca.crt`）
-              </label>
-              <Textarea
-                rows={2}
-                value={caCertPem}
-                onChange={e => setCaCertPem(e.target.value)}
-                placeholder="-----BEGIN CERTIFICATE-----..."
-                className="font-mono text-[11px]"
-              />
-            </div>
+            {(provider === 'luyca' || provider === 'nekops' || authMode === 'mtls_cert') && (
+              <div className="flex flex-col gap-1">
+                <label className="text-xs text-muted-foreground">
+                  服务端 HTTPS 根证书 PEM（可选，内网 `int.lyuy.top` 绿锁请粘贴 `luy-tls-root-ca.crt`）
+                </label>
+                <Textarea
+                  rows={2}
+                  value={caCertPem}
+                  onChange={e => setCaCertPem(e.target.value)}
+                  placeholder="-----BEGIN CERTIFICATE-----..."
+                  className="font-mono text-[11px]"
+                />
+              </div>
+            )}
           </div>
         )}
 
@@ -370,6 +480,318 @@ function ProviderConnectorForm({
   );
 }
 
+function parseMetricsInput(raw: string): CustomHttpMetricField[] {
+  return raw
+    .split('\n')
+    .map(line => line.trim())
+    .filter(Boolean)
+    .slice(0, 6)
+    .map(line => {
+      const [labelPart = '', pathPart = '', unitPart = ''] = line.split('|').map(s => s.trim());
+      return {
+        label: labelPart || pathPart,
+        path: pathPart || labelPart,
+        ...(unitPart ? { unit: unitPart } : {}),
+      };
+    })
+    .filter(item => item.label && /^[A-Za-z0-9_.-]{1,120}$/.test(item.path));
+}
+
+function serializeMetricsInput(fields: CustomHttpMetricField[] | undefined): string {
+  if (!fields || fields.length === 0) return '';
+  return fields.map(f => (f.unit ? `${f.label} | ${f.path} | ${f.unit}` : `${f.label} | ${f.path}`)).join('\n');
+}
+
+function CustomHttpConnectorsSection({
+  connections,
+  onSaved,
+}: {
+  connections: ServiceConnection[];
+  onSaved: (msg: string) => void;
+}) {
+  const { send, session } = useSession();
+  const client = useQueryClient();
+  const saveCmd = useCommand(send);
+  const syncCmd = useCommand(send);
+
+  const [creating, setCreating] = useState(false);
+  const [name, setName] = useState('');
+  const [baseUrl, setBaseUrl] = useState('');
+  const [browserUrl, setBrowserUrl] = useState('');
+  const [authMode, setAuthMode] = useState<ConnectionAuthMode>('none');
+  const [bearerToken, setBearerToken] = useState('');
+  const [headerName, setHeaderName] = useState('');
+  const [headerValue, setHeaderValue] = useState('');
+  const [metricsText, setMetricsText] = useState('在线设备 | devices_online | 台\n拦截率 | blocked_percentage | %');
+
+  function invalidateAll() {
+    void client.invalidateQueries({ queryKey: ['private', session.user.id, 'integrations'] });
+    void client.invalidateQueries({ queryKey: ['private', session.user.id, 'workspace-bootstrap'] });
+  }
+
+  async function handleCreate(e: React.FormEvent) {
+    e.preventDefault();
+    if (saveCmd.pending || syncCmd.pending) return;
+
+    const credentials: Record<string, string> = {};
+    if (authMode === 'bearer' && bearerToken.trim()) credentials.bearerToken = bearerToken.trim();
+    if (authMode === 'header' && headerName.trim() && headerValue.trim()) {
+      credentials.headerName = headerName.trim();
+      credentials.headerValue = headerValue.trim();
+    }
+
+    const customMetrics = parseMetricsInput(metricsText);
+    const created = await saveCmd.execute<MutationResult<ServiceConnection>>(
+      '/api/integrations/connections',
+      'PUT',
+      {
+        provider: 'custom_http',
+        name: name.trim(),
+        baseUrl: baseUrl.trim(),
+        browserUrl: browserUrl.trim() || baseUrl.trim(),
+        authMode,
+        config: customMetrics.length > 0 ? { customMetrics } : {},
+        enabled: true,
+        pollIntervalSec: 120,
+        ...(Object.keys(credentials).length > 0 ? { credentials } : {}),
+      },
+    );
+
+    setCreating(false);
+    setName('');
+    setBaseUrl('');
+    setBrowserUrl('');
+    setBearerToken('');
+    setHeaderValue('');
+
+    try {
+      await syncCmd.execute(
+        `/api/integrations/connections/${encodeURIComponent(created.data.id)}/sync`,
+        'POST',
+        {},
+      );
+      onSaved(`自定义连接器「${created.data.name}」已创建并完成同步`);
+    } catch {
+      onSaved(`自定义连接器「${created.data.name}」已保存（首次拉取失败，请检查 JSON 地址）`);
+    }
+    invalidateAll();
+  }
+
+  async function handleSyncOne(conn: ServiceConnection) {
+    if (syncCmd.pending) return;
+    await syncCmd.execute(
+      `/api/integrations/connections/${encodeURIComponent(conn.id)}/sync`,
+      'POST',
+      {},
+    );
+    invalidateAll();
+    onSaved(`已刷新「${conn.name}」JSON 指标`);
+  }
+
+  async function handleDeleteOne(conn: ServiceConnection) {
+    if (saveCmd.pending) return;
+    if (!window.confirm(`确定移除自定义连接器「${conn.name}」吗？`)) return;
+    await saveCmd.execute(
+      `/api/integrations/connections/${encodeURIComponent(conn.id)}`,
+      'DELETE',
+      { version: conn.version },
+    );
+    invalidateAll();
+    onSaved(`已移除「${conn.name}」`);
+  }
+
+  return (
+    <Card className="flex flex-col gap-3 border-border/80 bg-popover/50 p-4">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="flex items-start gap-2.5">
+          <span className="mt-0.5 grid size-8 shrink-0 place-items-center rounded-xl bg-cyan-500/12 text-cyan-600 dark:text-cyan-400">
+            <Webhook className="size-4" />
+          </span>
+          <div>
+            <div className="flex items-center gap-2">
+              <strong className="text-sm font-semibold">自定义 HTTP/JSON 状态连接器</strong>
+              <Badge variant="outline" className="text-[10px]">
+                {connections.length} 个已配置
+              </Badge>
+            </div>
+            <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+              零代码接入任意返回 JSON 的自建服务（如 AdGuard Home、Immich、QBittorrent、自定义探针），然后在桌面添加「通用 JSON 状态卡」。
+            </p>
+          </div>
+        </div>
+
+        <Button
+          type="button"
+          size="sm"
+          variant={creating ? 'ghost' : 'outline'}
+          onClick={() => setCreating(v => !v)}
+        >
+          <Plus className="size-3.5" />
+          {creating ? '取消新增' : '新增 JSON 接口'}
+        </Button>
+      </div>
+
+      <ErrorNotice error={saveCmd.error ?? syncCmd.error} />
+
+      {connections.length > 0 && (
+        <div className="flex flex-col gap-2">
+          {connections.map(conn => (
+            <div
+              key={conn.id}
+              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/65 bg-background/55 px-3 py-2 text-xs"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <strong className="font-semibold text-foreground">{conn.name}</strong>
+                  <Badge
+                    variant={conn.lastStatus === 'ok' ? 'secondary' : conn.lastStatus === 'error' ? 'destructive' : 'outline'}
+                    className="text-[10px]"
+                  >
+                    {conn.lastStatus === 'ok' ? '正常' : conn.lastStatus === 'error' ? '拉取失败' : '待同步'}
+                  </Badge>
+                  {conn.config.customMetrics && conn.config.customMetrics.length > 0 && (
+                    <span className="text-[11px] text-muted-foreground">
+                      映射字段：{serializeMetricsInput(conn.config.customMetrics).replace(/\n/g, ' · ')}
+                    </span>
+                  )}
+                </div>
+                <div className="mt-0.5 truncate text-[11px] text-muted-foreground">
+                  {conn.baseUrl}
+                  {conn.lastError ? ` · 错误：${conn.lastError}` : ''}
+                </div>
+              </div>
+              <div className="flex items-center gap-1">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={syncCmd.pending}
+                  onClick={() => void handleSyncOne(conn)}
+                >
+                  <RefreshCw className={syncCmd.pending ? 'size-3 spin' : 'size-3'} />
+                  同步
+                </Button>
+                <Button
+                  type="button"
+                  size="icon-sm"
+                  variant="ghost"
+                  aria-label={`删除 ${conn.name}`}
+                  disabled={saveCmd.pending}
+                  onClick={() => void handleDeleteOne(conn)}
+                  className="text-destructive hover:text-destructive"
+                >
+                  <Trash2 className="size-3.5" />
+                </Button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {creating && (
+        <form
+          onSubmit={e => void handleCreate(e)}
+          className="flex flex-col gap-2.5 rounded-xl border border-border/65 bg-background/50 p-3"
+        >
+          <div className="grid gap-2.5 sm:grid-cols-3">
+            <div className="flex flex-col gap-1">
+              <label className="text-xs text-muted-foreground">服务名称</label>
+              <Input
+                required
+                maxLength={40}
+                value={name}
+                onChange={e => setName(e.target.value)}
+                placeholder="例如 AdGuard Home"
+              />
+            </div>
+            <div className="flex flex-col gap-1">
+              <label className="text-xs text-muted-foreground">JSON 接口地址</label>
+              <Input
+                required
+                value={baseUrl}
+                onChange={e => setBaseUrl(e.target.value)}
+                placeholder="http://192.168.123.1:3000/control/stats"
+              />
+            </div>
+            <div className="flex flex-col gap-1">
+              <label className="text-xs text-muted-foreground">控制台跳转地址（可选）</label>
+              <Input
+                value={browserUrl}
+                onChange={e => setBrowserUrl(e.target.value)}
+                placeholder="http://192.168.123.1:3000"
+              />
+            </div>
+          </div>
+
+          <div className="grid gap-2.5 sm:grid-cols-3">
+            <div className="flex flex-col gap-1">
+              <label className="text-xs text-muted-foreground">认证方式</label>
+              <NativeSelect
+                value={authMode}
+                onChange={e => setAuthMode(e.target.value as ConnectionAuthMode)}
+              >
+                <option value="none">无认证</option>
+                <option value="bearer">Bearer Token</option>
+                <option value="header">自定义 Header</option>
+              </NativeSelect>
+            </div>
+            {authMode === 'bearer' && (
+              <div className="flex flex-col gap-1 sm:col-span-2">
+                <label className="text-xs text-muted-foreground">Bearer Token</label>
+                <Input
+                  type="password"
+                  value={bearerToken}
+                  onChange={e => setBearerToken(e.target.value)}
+                  placeholder="输入访问令牌"
+                />
+              </div>
+            )}
+            {authMode === 'header' && (
+              <>
+                <div className="flex flex-col gap-1">
+                  <label className="text-xs text-muted-foreground">Header 名称</label>
+                  <Input
+                    value={headerName}
+                    onChange={e => setHeaderName(e.target.value)}
+                    placeholder="X-API-Key"
+                  />
+                </div>
+                <div className="flex flex-col gap-1">
+                  <label className="text-xs text-muted-foreground">Header 值</label>
+                  <Input
+                    type="password"
+                    value={headerValue}
+                    onChange={e => setHeaderValue(e.target.value)}
+                    placeholder="输入密钥"
+                  />
+                </div>
+              </>
+            )}
+          </div>
+
+          <div className="flex flex-col gap-1">
+            <label className="text-xs text-muted-foreground">
+              指标提取规则（每行一条：`显示标签 | json.dot.path | 单位`，最多 6 条；留空则自动提取顶层前 4 个字段）
+            </label>
+            <Textarea
+              rows={3}
+              value={metricsText}
+              onChange={e => setMetricsText(e.target.value)}
+              className="font-mono text-xs"
+            />
+          </div>
+
+          <div className="flex justify-end">
+            <Button type="submit" size="sm" disabled={saveCmd.pending || syncCmd.pending}>
+              {saveCmd.pending || syncCmd.pending ? '正在创建并测试…' : '创建并拉取'}
+            </Button>
+          </div>
+        </form>
+      )}
+    </Card>
+  );
+}
+
 export function ServiceConnectionSettings({
   onNotify,
 }: {
@@ -377,17 +799,18 @@ export function ServiceConnectionSettings({
 }) {
   const overview = useIntegrationsOverview();
   const connections = overview.data?.connections ?? [];
+  const customConnections = connections.filter(c => c.provider === 'custom_http');
 
   return (
     <section className="flex flex-col gap-3">
       <div>
-        <h3 className="text-sm font-semibold text-foreground">自建基础设施连接器</h3>
+        <h3 className="text-sm font-semibold text-foreground">基础设施与研发服务连接器</h3>
         <p className="mt-0.5 text-xs text-muted-foreground">
-          连接 LuyCA 与 NekOps 后，首页组件、全局命令面板与统一消息中心会自动同步最新状态
+          连接自建 LuyCA、NekOps、Metapi、GitHub、Cloudflare 或自定义 JSON 接口后，桌面组件、命令面板（`@` 前缀）与统一消息中心将自动聚合最新状态
         </p>
       </div>
       <ErrorNotice error={overview.error} retry={() => void overview.refetch()} />
-      {(['luyca', 'nekops'] as const).map(provider => {
+      {(['luyca', 'nekops', 'metapi', 'github', 'cloudflare'] as const).map(provider => {
         const existing = connections.find(c => c.provider === provider);
         return (
           <ProviderConnectorForm
@@ -398,6 +821,7 @@ export function ServiceConnectionSettings({
           />
         );
       })}
+      <CustomHttpConnectorsSection connections={customConnections} onSaved={onNotify} />
     </section>
   );
 }

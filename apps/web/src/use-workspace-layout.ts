@@ -252,6 +252,72 @@ export function useWorkspaceLayout(
     change(removeWorkspaceWidget(state.profile, instanceId));
   }
 
+  async function updateWidgetConfig(
+    instanceId: string,
+    patch: Partial<WorkspaceWidgetConfig>,
+  ): Promise<void> {
+    const state = current.current;
+    if (state) {
+      if (blocked || error) return;
+      const nextItems = state.profile.items.map(item =>
+        item.id === instanceId
+          ? {
+              ...item,
+              config: {
+                ...(item.config ?? {}),
+                ...patch,
+              },
+            }
+          : item,
+      );
+      change({ ...state.profile, items: nextItems });
+      return;
+    }
+    if (!data || inFlight.current) return;
+    const baseProfile = profileOf(data, device);
+    const updatedProfile: WorkspaceLayoutProfile = {
+      ...baseProfile,
+      items: baseProfile.items.map(item =>
+        item.id === instanceId
+          ? {
+              ...item,
+              config: {
+                ...(item.config ?? {}),
+                ...patch,
+              },
+            }
+          : item,
+      ),
+    };
+    const result = await send<MutationResult<WorkspaceLayout>>(
+      `/api/workspaces/${data.activeWorkspace.id}/layout`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          operationId: crypto.randomUUID(),
+          baseRevision: data.revision,
+          device,
+          profile: updatedProfile,
+        } satisfies SaveWorkspaceLayoutInput),
+      },
+    );
+    client.setQueriesData<WorkspaceBootstrap>(
+      { queryKey: ['private', session.user.id, 'workspace-bootstrap'] },
+      previous =>
+        previous && previous.activeWorkspace.id === data.activeWorkspace.id
+          ? {
+              ...previous,
+              revision: result.revision,
+              activeWorkspace: {
+                ...previous.activeWorkspace,
+                layout: result.data,
+                version: previous.activeWorkspace.version + 1,
+              },
+            }
+          : previous,
+    );
+  }
+
   async function resolveConflict(keep: boolean) {
     if (inFlight.current) return;
     const state = current.current;
@@ -321,6 +387,7 @@ export function useWorkspaceLayout(
     change,
     addWidget,
     removeWidget,
+    updateWidgetConfig,
     retry: () => {
       setError(null);
       setRetry(value => value + 1);

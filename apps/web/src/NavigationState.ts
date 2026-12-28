@@ -2,7 +2,17 @@ import { useEffect, useRef, useState } from 'react';
 import type { BookmarkQuery, Sort } from '@luypage/contracts';
 
 export interface NavigationState {
-  view: 'home' | 'library' | 'trash' | 'memos' | 'todos' | 'inbox' | 'hub-ca' | 'hub-ops';
+  view:
+    | 'home'
+    | 'library'
+    | 'trash'
+    | 'memos'
+    | 'todos'
+    | 'inbox'
+    | 'hub-ca'
+    | 'hub-ops'
+    | 'hub-ai'
+    | 'hub-dev';
   workspace: string;
   q: string;
   groupId: string;
@@ -43,9 +53,13 @@ export function parseNavigation(search: string): NavigationState {
                 ? 'hub-ca'
                 : view === 'hub-ops'
                   ? 'hub-ops'
-                  : view === 'library' || legacyFilters
-                    ? 'library'
-                    : 'home',
+                  : view === 'hub-ai'
+                    ? 'hub-ai'
+                    : view === 'hub-dev'
+                      ? 'hub-dev'
+                      : view === 'library' || legacyFilters
+                        ? 'library'
+                        : 'home',
     workspace,
     q: (params.get('q') ?? '').slice(0, 2000),
     groupId: params.get('groupId') ?? '',

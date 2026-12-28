@@ -3,9 +3,12 @@ import {
   ArrowUpRight,
   Bell,
   Bookmark,
+  Bot,
   CheckSquare,
+  Cloud,
   CreditCard,
   Folder,
+  GitPullRequest,
   Globe,
   Home,
   Layers,
@@ -24,6 +27,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import type { HubTargetView } from '@luypage/contracts';
 import { useGlobalSearch } from '@/data';
 import { safeWebsite } from '@/ui';
 import { Kbd } from '@/components/ui/kbd';
@@ -78,7 +82,7 @@ export function CommandPalette({
   entries: CommandEntry[];
   onOpenMemos?: (q?: string) => void;
   onOpenTodos?: (q?: string) => void;
-  onOpenHub?: (view: 'hub-ca' | 'hub-ops') => void;
+  onOpenHub?: (view: Exclude<HubTargetView, 'todos'>) => void;
   onQuickCreateTodo?: (title: string) => Promise<void> | void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -130,17 +134,37 @@ export function CommandPalette({
             <CreditCard className="size-4 text-amber-500" />
           ) : res.resourceType === 'monitor' ? (
             <Globe className="size-4 text-indigo-500" />
+          ) : res.resourceType === 'model' ? (
+            <Bot className="size-4 text-violet-500" />
+          ) : res.resourceType === 'repo' || res.resourceType === 'pr' ? (
+            <GitPullRequest className="size-4 text-indigo-500" />
+          ) : res.resourceType === 'zone' ? (
+            <Cloud className="size-4 text-orange-500" />
           ) : (
             <ShieldCheck className="size-4 text-emerald-500" />
           );
+        const groupName =
+          res.source === 'luyca'
+            ? 'LuyCA 证书与身份'
+            : res.source === 'nekops'
+              ? 'NekOps 节点与资产'
+              : res.source === 'metapi'
+                ? 'Metapi AI 模型路由'
+                : res.source === 'github'
+                  ? 'GitHub 仓库与 PR'
+                  : 'Cloudflare 托管域名';
+        const externalHref =
+          res.source === 'cloudflare' && res.targetUrl ? safeWebsite(res.targetUrl) : undefined;
         list.push({
           id: `search-res:${res.id}`,
-          group: res.source === 'luyca' ? 'LuyCA 证书与身份' : 'NekOps 节点与资产',
+          group: groupName,
           label: res.title,
           hint: res.subtitle,
           icon,
           keywords: `${res.source} ${res.resourceType} ${res.title} ${res.subtitle}`,
-          run: () => onOpenHub?.(res.targetView),
+          ...(externalHref
+            ? { href: externalHref }
+            : { run: () => onOpenHub?.(res.targetView) }),
         });
       }
     }
@@ -442,4 +466,6 @@ export const COMMAND_ICONS = {
   inbox: <Bell className="size-4" />,
   ca: <ShieldCheck className="size-4" />,
   ops: <Server className="size-4" />,
+  ai: <Bot className="size-4" />,
+  dev: <GitPullRequest className="size-4" />,
 };

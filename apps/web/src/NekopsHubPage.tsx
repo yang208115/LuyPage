@@ -15,7 +15,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { useCommand } from './api';
 import { useIntegrationsOverview } from './data';
 import { useSession } from './session';
-import { ErrorNotice } from './ui';
+import { ErrorNotice, safeWebsite } from './ui';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
@@ -139,15 +139,20 @@ export function NekopsHubPage({
             <RefreshCw className={syncCmd.pending ? 'size-3.5 spin' : 'size-3.5'} />
             同步
           </Button>
-          <a
-            href={snapshot.browserUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex h-8 items-center gap-1 rounded-lg border border-border bg-popover/80 px-3 text-xs font-medium text-foreground transition-colors hover:bg-popover"
-          >
-            NekOps 原生控制台
-            <ArrowUpRight className="size-3.5" />
-          </a>
+          {(() => {
+            const safeBrowserUrl = safeWebsite(snapshot.browserUrl);
+            return safeBrowserUrl ? (
+              <a
+                href={safeBrowserUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex h-8 items-center gap-1 rounded-lg border border-border bg-popover/80 px-3 text-xs font-medium text-foreground transition-colors hover:bg-popover"
+              >
+                NekOps 原生控制台
+                <ArrowUpRight className="size-3.5" />
+              </a>
+            ) : null;
+          })()}
         </div>
       </header>
 
@@ -217,15 +222,20 @@ export function NekopsHubPage({
                       <Stethoscope className="size-3.5" />
                       巡检
                     </Button>
-                    <a
-                      href={`${snapshot.browserUrl}/nodes`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex h-8 items-center gap-1 rounded-lg border border-border bg-popover/70 px-2.5 text-xs hover:bg-popover"
-                    >
-                      <Terminal className="size-3.5" />
-                      终端
-                    </a>
+                    {(() => {
+                      const safeBase = safeWebsite(snapshot.browserUrl)?.replace(/\/+$/, '');
+                      return safeBase ? (
+                        <a
+                          href={`${safeBase}/nodes`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex h-8 items-center gap-1 rounded-lg border border-border bg-popover/70 px-2.5 text-xs hover:bg-popover"
+                        >
+                          <Terminal className="size-3.5" />
+                          终端
+                        </a>
+                      ) : null;
+                    })()}
                   </div>
                 </div>
 

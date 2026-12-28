@@ -3,12 +3,13 @@ import { Check, Plus } from 'lucide-react';
 import type {
   HomepageFolder,
   NekopsNodeSnapshot,
+  ServiceConnection,
   TodoWidgetFilter,
   WidgetType,
   WorkspaceLayoutProfile,
   WorkspaceWidgetConfig,
 } from '@luypage/contracts';
-import { WIDGET_CATALOG } from './widgets/registry';
+import { WIDGET_CATALOG, type WidgetCategory } from './widgets/registry';
 import { Modal } from './ui';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -19,12 +20,14 @@ export function WidgetCenterModal({
   profile,
   folders,
   nodes = [],
+  customHttpConnections = [],
   onAdd,
   onClose,
 }: {
   profile: WorkspaceLayoutProfile;
   folders: HomepageFolder[];
   nodes?: NekopsNodeSnapshot[];
+  customHttpConnections?: ServiceConnection[];
   onAdd: (type: WidgetType, config?: WorkspaceWidgetConfig) => void;
   onClose: () => void;
 }) {
@@ -45,8 +48,18 @@ export function WidgetCenterModal({
   const [memoTitle, setMemoTitle] = useState('');
   const [nodeKey, setNodeKey] = useState<string>(nodes[0]?.nodeKey ?? '');
   const [nodeCustomTitle, setNodeCustomTitle] = useState('');
+  const [shortcutGroupTitle, setShortcutGroupTitle] = useState('');
+  const [shortcutNetworkMode, setShortcutNetworkMode] = useState<'lan' | 'wan'>('lan');
+  const [customConnId, setCustomConnId] = useState<string>(customHttpConnections[0]?.id ?? '');
+  const [customMetricTitle, setCustomMetricTitle] = useState('');
 
-  const categories = ['基础组件', '个人效率', '基础设施'] as const;
+  const categories: readonly WidgetCategory[] = [
+    '基础组件',
+    '个人效率',
+    '基础设施',
+    '研发与 AI',
+    '自定义扩展',
+  ];
 
   function handleAdd(type: WidgetType) {
     if (type === 'bookmarks.folder') {
@@ -80,6 +93,22 @@ export function WidgetCenterModal({
       onClose();
       return;
     }
+    if (type === 'custom.shortcut-group') {
+      onAdd(type, {
+        networkMode: shortcutNetworkMode,
+        ...(shortcutGroupTitle.trim() ? { title: shortcutGroupTitle.trim() } : {}),
+      });
+      onClose();
+      return;
+    }
+    if (type === 'custom.http-metric') {
+      onAdd(type, {
+        ...(customConnId ? { connectionId: customConnId } : {}),
+        ...(customMetricTitle.trim() ? { title: customMetricTitle.trim() } : {}),
+      });
+      onClose();
+      return;
+    }
     onAdd(type);
     onClose();
   }
@@ -87,7 +116,7 @@ export function WidgetCenterModal({
   return (
     <Modal
       title="组件中心"
-      subtitle="为当前工作空间挑选组件，同类型多实例组件可绑定不同筛选或分组"
+      subtitle="为当前工作空间挑选组件，同类型多实例组件可绑定不同筛选、节点或自定义连接器"
       onClose={onClose}
       wide
     >
@@ -220,6 +249,55 @@ export function WidgetCenterModal({
                             maxLength={40}
                             value={nodeCustomTitle}
                             onChange={e => setNodeCustomTitle(e.target.value)}
+                          />
+                        </div>
+                      )}
+
+                      {entry.type === 'custom.shortcut-group' && (
+                        <div className="grid gap-2 pt-1 sm:grid-cols-2">
+                          <NativeSelect
+                            aria-label="默认地址模式"
+                            value={shortcutNetworkMode}
+                            onChange={e => setShortcutNetworkMode(e.target.value as 'lan' | 'wan')}
+                          >
+                            <option value="lan">默认内网 IP 直连</option>
+                            <option value="wan">默认公网 / 穿透域名</option>
+                          </NativeSelect>
+                          <Input
+                            placeholder="分组标题（如 家庭 PVE）"
+                            maxLength={40}
+                            value={shortcutGroupTitle}
+                            onChange={e => setShortcutGroupTitle(e.target.value)}
+                          />
+                        </div>
+                      )}
+
+                      {entry.type === 'custom.http-metric' && (
+                        <div className="grid gap-2 pt-1 sm:grid-cols-2">
+                          {customHttpConnections.length > 0 ? (
+                            <NativeSelect
+                              aria-label="选择自定义 JSON 连接器"
+                              value={customConnId}
+                              onChange={e => setCustomConnId(e.target.value)}
+                            >
+                              {customHttpConnections.map(c => (
+                                <option key={c.id} value={c.id}>
+                                  {c.name}
+                                </option>
+                              ))}
+                            </NativeSelect>
+                          ) : (
+                            <Input
+                              disabled
+                              value=""
+                              placeholder="添加后在设置中配置 JSON 接口"
+                            />
+                          )}
+                          <Input
+                            placeholder="自定义标题（可选）"
+                            maxLength={40}
+                            value={customMetricTitle}
+                            onChange={e => setCustomMetricTitle(e.target.value)}
                           />
                         </div>
                       )}

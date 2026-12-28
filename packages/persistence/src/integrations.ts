@@ -1,9 +1,21 @@
 import {
   AppError,
+  assertSafeConnectorUrl,
   isValidIsoDate,
   searchKey,
+  SINGLETON_PROVIDERS,
+  type CloudflareSnapshot,
+  type CloudflareZoneSummary,
   type ConnectionAuthMode,
   type ConnectionStatus,
+  type CustomHttpEvaluatedMetric,
+  type CustomHttpMetricField,
+  type CustomHttpSnapshot,
+  type GithubIssueItem,
+  type GithubPrItem,
+  type GithubRepoStatus,
+  type GithubSnapshot,
+  type HubTargetView,
   type InboxActionInput,
   type InboxCounts,
   type InboxItem,
@@ -21,6 +33,10 @@ import {
   type LuycaSignSshUserInput,
   type LuycaSnapshot,
   type LuycaTemplateSummary,
+  type MetapiAccountSummary,
+  type MetapiRouteSummary,
+  type MetapiSiteSummary,
+  type MetapiSnapshot,
   type MutationResult,
   type NekopsAssetSnapshot,
   type NekopsInspectNodeInput,
@@ -29,6 +45,7 @@ import {
   type NekopsSnapshot,
   type SaveServiceConnectionInput,
   type ServiceConnection,
+  type ServiceConnectionConfig,
   type ServiceCredentialSummary,
   type ServiceCredentialsInput,
   type ServiceProvider,
@@ -60,8 +77,22 @@ export interface ConnectorResponse {
 
 export type ConnectorTransport = (req: ConnectorRequestOptions) => Promise<ConnectorResponse>;
 
+const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+const FORBIDDEN_CUSTOM_HEADERS = new Set([
+  'host',
+  'content-length',
+  'transfer-encoding',
+  'connection',
+  'upgrade',
+  'cookie',
+]);
+
 export const fetchConnectorTransport: ConnectorTransport = async req => {
-  if (req.authMode === 'mtls_cert' && (req.credentials?.clientCertPem || req.credentials?.clientKeyPem)) {
+  const safeUrl = assertSafeConnectorUrl(req.url);
+  if (
+    req.authMode === 'mtls_cert' &&
+    (req.credentials?.clientCertPem || req.credentials?.clientKeyPem)
+  ) {
     throw new AppError(
       'MTLS_REQUIRES_NODE_HOST',
       'mTLS 客户端证书直连仅在自有 VPS Node.js 宿主下支持。',
@@ -70,24 +101,39 @@ export const fetchConnectorTransport: ConnectorTransport = async req => {
   }
   const headers: Record<string, string> = {
     Accept: 'application/json',
+    'User-Agent': 'LuyPage-Workspace/1.0',
     ...req.headers,
   };
   if (req.authMode === 'bearer' && req.credentials?.bearerToken) {
     headers.Authorization = `Bearer ${req.credentials.bearerToken}`;
+  } else if (
+    req.authMode === 'header' &&
+    req.credentials?.headerName &&
+    req.credentials?.headerValue
+  ) {
+    const hName = req.credentials.headerName.trim();
+    if (!FORBIDDEN_CUSTOM_HEADERS.has(hName.toLowerCase())) {
+      headers[hName] = req.credentials.headerValue;
+    }
   }
   if (req.body !== undefined && !headers['Content-Type']) {
     headers['Content-Type'] = 'application/json';
   }
-  const res = await fetch(req.url, {
+  const res = await fetch(safeUrl, {
     method: req.method ?? 'GET',
     headers,
+    redirect: 'manual',
     ...(req.body !== undefined ? { body: req.body } : {}),
     signal: AbortSignal.timeout(req.timeoutMs ?? 10_000),
   });
-  const text = await res.text();
+  const buf = await res.arrayBuffer();
+  if (buf.byteLength > MAX_RESPONSE_BYTES) {
+    throw new Error('上游服务响应超过 2 MiB 安全上限');
+  }
+  const text = new TextDecoder().decode(buf);
   return {
     status: res.status,
-    ok: res.ok,
+    ok: res.status >= 200 && res.status < 300,
     text,
   };
 };
@@ -100,6 +146,7 @@ interface ConnectionRow {
   base_url: string;
   browser_url: string;
   auth_mode: ConnectionAuthMode;
+  config_json?: string;
   encrypted_credentials: string | null;
   credential_flags_json: string;
   enabled: number;
@@ -121,19 +168,69 @@ interface InboxRow {
   title: string;
   summary: string;
   target_url: string | null;
-  target_view: 'hub-ca' | 'hub-ops' | 'todos' | null;
+  target_view: HubTargetView | null;
   read_at: string | null;
   archived_at: string | null;
   first_seen_at: string;
   last_seen_at: string;
 }
 
+const UNSAFE_OBJECT_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
+
+export function extractJsonPathValue(root: unknown, dotPath: string): string {
+  const segments = dotPath
+    .split('.')
+    .map(s => s.trim())
+    .filter(Boolean);
+  let cursor: unknown = root;
+  for (const seg of segments) {
+    if (UNSAFE_OBJECT_KEYS.has(seg)) return '—';
+    if (cursor === null || cursor === undefined) return '—';
+    if (Array.isArray(cursor)) {
+      if (!/^\d+$/.test(seg)) return '—';
+      cursor = cursor[Number(seg)];
+    } else if (typeof cursor === 'object') {
+      if (!Object.prototype.hasOwnProperty.call(cursor, seg)) return '—';
+      cursor = (cursor as Record<string, unknown>)[seg];
+    } else {
+      return '—';
+    }
+  }
+  if (cursor === null || cursor === undefined) return '—';
+  if (typeof cursor === 'boolean') return cursor ? 'true' : 'false';
+  if (typeof cursor === 'number') {
+    return Number.isInteger(cursor) ? String(cursor) : cursor.toFixed(2).replace(/\.00$/, '');
+  }
+  if (typeof cursor === 'string') return cursor.slice(0, 120);
+  if (Array.isArray(cursor)) return `${cursor.length} 项`;
+  return 'Object';
+}
+
 export function connectionDto(row: ConnectionRow): ServiceConnection {
-  let flags: ServiceCredentialSummary = { bearerToken: false, clientCert: false, caCert: false };
+  let flags: ServiceCredentialSummary = {
+    bearerToken: false,
+    customHeader: false,
+    clientCert: false,
+    caCert: false,
+  };
+  let config: ServiceConnectionConfig = {};
   try {
-    flags = JSON.parse(row.credential_flags_json) as ServiceCredentialSummary;
+    const parsedFlags = JSON.parse(row.credential_flags_json) as Partial<ServiceCredentialSummary>;
+    flags = {
+      bearerToken: Boolean(parsedFlags.bearerToken),
+      customHeader: Boolean(parsedFlags.customHeader),
+      clientCert: Boolean(parsedFlags.clientCert),
+      caCert: Boolean(parsedFlags.caCert),
+    };
   } catch {
     /* keep safe default */
+  }
+  if (row.config_json) {
+    try {
+      config = JSON.parse(row.config_json) as ServiceConnectionConfig;
+    } catch {
+      /* keep empty config */
+    }
   }
   return {
     id: row.id,
@@ -142,6 +239,7 @@ export function connectionDto(row: ConnectionRow): ServiceConnection {
     baseUrl: row.base_url,
     browserUrl: row.browser_url,
     authMode: row.auth_mode,
+    config,
     enabled: Boolean(row.enabled),
     pollIntervalSec: row.poll_interval_sec,
     hasCredentials: flags,
@@ -188,8 +286,16 @@ export async function getIntegrationsOverview(
   await reconcileTodoInboxItems(db, ownerId, todayDate);
 
   const results = await db.batch([
-    statement(db, 'SELECT * FROM service_connections WHERE owner_id = ? ORDER BY created_at ASC, id ASC', ownerId),
-    statement(db, 'SELECT provider, payload_json FROM service_snapshots WHERE owner_id = ?', ownerId),
+    statement(
+      db,
+      'SELECT * FROM service_connections WHERE owner_id = ? ORDER BY created_at ASC, id ASC',
+      ownerId,
+    ),
+    statement(
+      db,
+      'SELECT connection_id, provider, payload_json FROM service_snapshots WHERE owner_id = ?',
+      ownerId,
+    ),
     statement(
       db,
       'SELECT count(*) AS unread FROM inbox_items WHERE owner_id = ? AND archived_at IS NULL AND read_at IS NULL',
@@ -198,15 +304,32 @@ export async function getIntegrationsOverview(
   ]);
 
   const connections = (results[0]!.results as unknown as ConnectionRow[]).map(connectionDto);
-  const snapshots = results[1]!.results as { provider: ServiceProvider; payload_json: string }[];
+  const snapshots = results[1]!.results as {
+    connection_id: string;
+    provider: ServiceProvider;
+    payload_json: string;
+  }[];
+
   let luyca: LuycaSnapshot | null = null;
   let nekops: NekopsSnapshot | null = null;
+  let metapi: MetapiSnapshot | null = null;
+  let github: GithubSnapshot | null = null;
+  let cloudflare: CloudflareSnapshot | null = null;
+  const customHttp: Record<string, CustomHttpSnapshot> = {};
 
   for (const snap of snapshots) {
     if (snap.provider === 'luyca') {
       luyca = JSON.parse(snap.payload_json) as LuycaSnapshot;
     } else if (snap.provider === 'nekops') {
       nekops = JSON.parse(snap.payload_json) as NekopsSnapshot;
+    } else if (snap.provider === 'metapi') {
+      metapi = JSON.parse(snap.payload_json) as MetapiSnapshot;
+    } else if (snap.provider === 'github') {
+      github = JSON.parse(snap.payload_json) as GithubSnapshot;
+    } else if (snap.provider === 'cloudflare') {
+      cloudflare = JSON.parse(snap.payload_json) as CloudflareSnapshot;
+    } else if (snap.provider === 'custom_http') {
+      customHttp[snap.connection_id] = JSON.parse(snap.payload_json) as CustomHttpSnapshot;
     }
   }
 
@@ -214,6 +337,10 @@ export async function getIntegrationsOverview(
     connections,
     luyca,
     nekops,
+    metapi,
+    github,
+    cloudflare,
+    customHttp,
     unreadInboxCount: (results[2]!.results[0] as { unread: number } | undefined)?.unread ?? 0,
   };
 }
@@ -225,15 +352,36 @@ export async function saveServiceConnection(
   masterSecret: string,
 ): Promise<MutationResult<ServiceConnection>> {
   return mutate(db, ownerId, input.operationId, ['connection.save', input], async state => {
-    const existing = await statement(
-      db,
-      'SELECT * FROM service_connections WHERE owner_id = ? AND provider = ?',
-      ownerId,
-      input.provider,
-    ).first<ConnectionRow>();
+    const isSingleton = SINGLETON_PROVIDERS.includes(input.provider);
+    const existing = isSingleton
+      ? await statement(
+          db,
+          'SELECT * FROM service_connections WHERE owner_id = ? AND provider = ?',
+          ownerId,
+          input.provider,
+        ).first<ConnectionRow>()
+      : input.id
+        ? await statement(
+            db,
+            'SELECT * FROM service_connections WHERE owner_id = ? AND id = ?',
+            ownerId,
+            input.id,
+          ).first<ConnectionRow>()
+        : null;
 
     if (existing && input.version !== undefined && existing.version !== input.version) {
       throw conflict();
+    }
+
+    if (!existing && input.provider === 'custom_http') {
+      const countRow = await statement(
+        db,
+        "SELECT count(*) AS cnt FROM service_connections WHERE owner_id = ? AND provider = 'custom_http'",
+        ownerId,
+      ).first<{ cnt: number }>();
+      if ((countRow?.cnt ?? 0) >= 24) {
+        throw new AppError('LIMIT_EXCEEDED', '自定义 HTTP 连接器数量已达上限（最多 24 个）。', 422);
+      }
     }
 
     let mergedCreds: ServiceCredentialsInput = {};
@@ -246,6 +394,12 @@ export async function saveServiceConnection(
     } else if (input.credentials) {
       if (input.credentials.bearerToken !== undefined) {
         mergedCreds.bearerToken = input.credentials.bearerToken || undefined;
+      }
+      if (input.credentials.headerName !== undefined) {
+        mergedCreds.headerName = input.credentials.headerName || undefined;
+      }
+      if (input.credentials.headerValue !== undefined) {
+        mergedCreds.headerValue = input.credentials.headerValue || undefined;
       }
       if (input.credentials.clientCertPem !== undefined) {
         mergedCreds.clientCertPem = input.credentials.clientCertPem || undefined;
@@ -265,8 +419,13 @@ export async function saveServiceConnection(
 
     const now = new Date().toISOString();
     const browserUrl = input.browserUrl ?? input.baseUrl;
-    const id = existing?.id ?? `conn-${input.provider}`;
+    const id =
+      existing?.id ??
+      (isSingleton
+        ? `conn-${input.provider}`
+        : input.id ?? `conn-http-${crypto.randomUUID().slice(0, 8)}`);
     const version = existing ? existing.version + 1 : 1;
+    const configJson = JSON.stringify(input.config ?? {});
 
     const row: ConnectionRow = {
       owner_id: ownerId,
@@ -276,6 +435,7 @@ export async function saveServiceConnection(
       base_url: input.baseUrl,
       browser_url: browserUrl,
       auth_mode: input.authMode,
+      config_json: configJson,
       encrypted_credentials: encrypted,
       credential_flags_json: JSON.stringify(flags),
       enabled: Number(input.enabled),
@@ -292,7 +452,7 @@ export async function saveServiceConnection(
       ? statement(
           db,
           `UPDATE service_connections
-           SET name = ?, base_url = ?, browser_url = ?, auth_mode = ?,
+           SET name = ?, base_url = ?, browser_url = ?, auth_mode = ?, config_json = ?,
                encrypted_credentials = ?, credential_flags_json = ?,
                enabled = ?, poll_interval_sec = ?, updated_at = ?, version = version + 1
            WHERE owner_id = ? AND id = ?`,
@@ -300,6 +460,7 @@ export async function saveServiceConnection(
           row.base_url,
           row.browser_url,
           row.auth_mode,
+          configJson,
           row.encrypted_credentials,
           row.credential_flags_json,
           row.enabled,
@@ -311,10 +472,10 @@ export async function saveServiceConnection(
       : statement(
           db,
           `INSERT INTO service_connections (
-            owner_id, id, provider, name, base_url, browser_url, auth_mode,
+            owner_id, id, provider, name, base_url, browser_url, auth_mode, config_json,
             encrypted_credentials, credential_flags_json, enabled, poll_interval_sec,
             last_sync_at, last_status, last_error, created_at, updated_at, version
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'idle', NULL, ?, ?, 1)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'idle', NULL, ?, ?, 1)`,
           ownerId,
           id,
           row.provider,
@@ -322,6 +483,7 @@ export async function saveServiceConnection(
           row.base_url,
           row.browser_url,
           row.auth_mode,
+          configJson,
           row.encrypted_credentials,
           row.credential_flags_json,
           row.enabled,
@@ -343,23 +505,36 @@ export async function deleteServiceConnection(
   providerOrId: string,
   input: VersionInput,
 ): Promise<MutationResult<null>> {
+  if (providerOrId === 'custom_http') {
+    throw new AppError('VALIDATION_ERROR', '删除自定义 HTTP 连接器请传入具体的连接器 ID。', 422);
+  }
   return mutate(db, ownerId, input.operationId, ['connection.delete', providerOrId, input], async state => {
     const existing = await statement(
       db,
-      'SELECT * FROM service_connections WHERE owner_id = ? AND (id = ? OR provider = ?)',
+      `SELECT * FROM service_connections
+       WHERE owner_id = ? AND (id = ? OR provider = ?)
+       ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END ASC
+       LIMIT 1`,
       ownerId,
+      providerOrId,
       providerOrId,
       providerOrId,
     ).first<ConnectionRow>();
     if (!existing) throw missing();
     if (existing.version !== input.version) throw conflict();
 
-    return {
-      statements: [
-        statement(db, 'DELETE FROM service_connections WHERE owner_id = ? AND id = ?', ownerId, existing.id),
+    const stmts: D1PreparedStatement[] = [
+      statement(db, 'DELETE FROM service_connections WHERE owner_id = ? AND id = ?', ownerId, existing.id),
+    ];
+    if (existing.provider !== 'custom_http') {
+      stmts.push(
         statement(db, 'DELETE FROM resource_index WHERE owner_id = ? AND source = ?', ownerId, existing.provider),
         statement(db, 'DELETE FROM inbox_items WHERE owner_id = ? AND source = ?', ownerId, existing.provider),
-      ],
+      );
+    }
+
+    return {
+      statements: stmts,
       result: { data: null, revision: state.data_revision + 1 },
     };
   });
@@ -370,11 +545,18 @@ async function loadConnectionWithCredentials(
   ownerId: string,
   providerOrId: string,
   masterSecret: string,
-): Promise<{ row: ConnectionRow; credentials: ServiceCredentialsInput }> {
+): Promise<{ row: ConnectionRow; credentials: ServiceCredentialsInput; config: ServiceConnectionConfig }> {
+  if (providerOrId === 'custom_http') {
+    throw new AppError('VALIDATION_ERROR', '同步自定义 HTTP 连接器请指定具体的连接器 ID。', 422);
+  }
   const row = await statement(
     db,
-    'SELECT * FROM service_connections WHERE owner_id = ? AND (id = ? OR provider = ?)',
+    `SELECT * FROM service_connections
+     WHERE owner_id = ? AND (id = ? OR provider = ?)
+     ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END ASC
+     LIMIT 1`,
     ownerId,
+    providerOrId,
     providerOrId,
     providerOrId,
   ).first<ConnectionRow>();
@@ -384,7 +566,15 @@ async function loadConnectionWithCredentials(
   const credentials = row.encrypted_credentials
     ? await decryptCredentials(row.encrypted_credentials, masterSecret)
     : {};
-  return { row, credentials };
+  let config: ServiceConnectionConfig = {};
+  if (row.config_json) {
+    try {
+      config = JSON.parse(row.config_json) as ServiceConnectionConfig;
+    } catch {
+      /* ignore invalid stored config */
+    }
+  }
+  return { row, credentials, config };
 }
 
 interface SignalCandidate {
@@ -393,13 +583,13 @@ interface SignalCandidate {
   title: string;
   summary: string;
   targetUrl: string | null;
-  targetView: 'hub-ca' | 'hub-ops' | 'todos';
+  targetView: HubTargetView;
 }
 
 async function reconcileSourceInboxAndIndex(
   db: D1Database,
   ownerId: string,
-  source: 'luyca' | 'nekops',
+  source: IndexedResourceItem['source'],
   signals: SignalCandidate[],
   resources: IndexedResourceItem[],
   nowIso: string,
@@ -439,7 +629,6 @@ async function reconcileSourceInboxAndIndex(
         ),
       );
     } else {
-      // Re-open if previously resolved or escalated in severity
       const escalated =
         prev.severity === 'resolved' ||
         (prev.severity !== 'critical' && sig.severity === 'critical');
@@ -467,26 +656,38 @@ async function reconcileSourceInboxAndIndex(
     }
   }
 
-  // Transition disappeared warnings/critical alerts cleanly to 'resolved'
   for (const prev of existingRes.results) {
-    if (!activeKeys.has(prev.dedup_key) && prev.severity !== 'resolved' && prev.severity !== 'info') {
-      stmts.push(
-        statement(
-          db,
-          `UPDATE inbox_items
-           SET severity = 'resolved',
-               title = CASE WHEN instr(title, '（已恢复）') = 0 THEN title || '（已恢复）' ELSE title END,
-               last_seen_at = ?
-           WHERE owner_id = ? AND id = ?`,
-          nowIso,
-          ownerId,
-          prev.id,
-        ),
-      );
+    if (!activeKeys.has(prev.dedup_key) && prev.severity !== 'resolved') {
+      if (prev.severity === 'info') {
+        // Info items (like PR review requests) archive cleanly once handled
+        stmts.push(
+          statement(
+            db,
+            "UPDATE inbox_items SET severity = 'resolved', archived_at = COALESCE(archived_at, ?), last_seen_at = ? WHERE owner_id = ? AND id = ?",
+            nowIso,
+            nowIso,
+            ownerId,
+            prev.id,
+          ),
+        );
+      } else {
+        stmts.push(
+          statement(
+            db,
+            `UPDATE inbox_items
+             SET severity = 'resolved',
+                 title = CASE WHEN instr(title, '（已恢复）') = 0 THEN title || '（已恢复）' ELSE title END,
+                 last_seen_at = ?
+             WHERE owner_id = ? AND id = ?`,
+            nowIso,
+            ownerId,
+            prev.id,
+          ),
+        );
+      }
     }
   }
 
-  // Rebuild resource_index for this source atomically
   stmts.push(statement(db, 'DELETE FROM resource_index WHERE owner_id = ? AND source = ?', ownerId, source));
   for (const item of resources.slice(0, 500)) {
     stmts.push(
@@ -606,14 +807,74 @@ export async function reconcileTodoInboxItems(
   }
 }
 
+async function persistSnapshotAndStatus(
+  db: D1Database,
+  ownerId: string,
+  row: ConnectionRow,
+  payload: unknown,
+  status: ConnectionStatus,
+  warningError: string | null,
+  extraStmts: D1PreparedStatement[],
+  nowIso: string,
+): Promise<ServiceConnection> {
+  await db.batch([
+    statement(
+      db,
+      `INSERT INTO service_snapshots (owner_id, connection_id, provider, payload_json, fetched_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(owner_id, connection_id) DO UPDATE SET
+         provider = excluded.provider,
+         payload_json = excluded.payload_json,
+         fetched_at = excluded.fetched_at`,
+      ownerId,
+      row.id,
+      row.provider,
+      JSON.stringify(payload),
+      nowIso,
+    ),
+    statement(
+      db,
+      'UPDATE service_connections SET last_sync_at = ?, last_status = ?, last_error = ?, updated_at = ? WHERE owner_id = ? AND id = ?',
+      nowIso,
+      status,
+      warningError,
+      nowIso,
+      ownerId,
+      row.id,
+    ),
+    ...extraStmts,
+  ]);
+
+  return connectionDto({
+    ...row,
+    last_sync_at: nowIso,
+    last_status: status,
+    last_error: warningError,
+    updated_at: nowIso,
+  });
+}
+
 export async function syncServiceConnection(
   db: D1Database,
   ownerId: string,
   providerOrId: string,
   masterSecret: string,
   transport: ConnectorTransport = fetchConnectorTransport,
-): Promise<{ connection: ServiceConnection; luyca?: LuycaSnapshot; nekops?: NekopsSnapshot }> {
-  const { row, credentials } = await loadConnectionWithCredentials(db, ownerId, providerOrId, masterSecret);
+): Promise<{
+  connection: ServiceConnection;
+  luyca?: LuycaSnapshot;
+  nekops?: NekopsSnapshot;
+  metapi?: MetapiSnapshot;
+  github?: GithubSnapshot;
+  cloudflare?: CloudflareSnapshot;
+  customHttp?: CustomHttpSnapshot;
+}> {
+  const { row, credentials, config } = await loadConnectionWithCredentials(
+    db,
+    ownerId,
+    providerOrId,
+    masterSecret,
+  );
   const nowIso = new Date().toISOString();
 
   try {
@@ -632,90 +893,145 @@ export async function syncServiceConnection(
         resources,
         nowIso,
       );
-      await db.batch([
-        statement(
-          db,
-          `INSERT INTO service_snapshots (owner_id, provider, connection_id, payload_json, fetched_at)
-           VALUES (?, 'luyca', ?, ?, ?)
-           ON CONFLICT(owner_id, provider) DO UPDATE SET
-             connection_id = excluded.connection_id,
-             payload_json = excluded.payload_json,
-             fetched_at = excluded.fetched_at`,
-          ownerId,
-          row.id,
-          JSON.stringify(snapshot),
-          nowIso,
-        ),
-        statement(
-          db,
-          'UPDATE service_connections SET last_sync_at = ?, last_status = ?, last_error = ?, updated_at = ? WHERE owner_id = ? AND id = ?',
-          nowIso,
-          status,
-          warningError,
-          nowIso,
-          ownerId,
-          row.id,
-        ),
-        ...reconcileStmts,
-      ]);
-
-      return {
-        connection: connectionDto({
-          ...row,
-          last_sync_at: nowIso,
-          last_status: status,
-          last_error: warningError,
-          updated_at: nowIso,
-        }),
-        luyca: snapshot,
-      };
+      const connection = await persistSnapshotAndStatus(
+        db,
+        ownerId,
+        row,
+        snapshot,
+        status,
+        warningError,
+        reconcileStmts,
+        nowIso,
+      );
+      return { connection, luyca: snapshot };
     }
 
-    // NekOps sync
-    const { snapshot, signals, resources } = await pullNekopsSnapshot(row, credentials, transport, nowIso);
-    const reconcileStmts = await reconcileSourceInboxAndIndex(
+    if (row.provider === 'nekops') {
+      const { snapshot, signals, resources } = await pullNekopsSnapshot(
+        row,
+        credentials,
+        transport,
+        nowIso,
+      );
+      const reconcileStmts = await reconcileSourceInboxAndIndex(
+        db,
+        ownerId,
+        'nekops',
+        signals,
+        resources,
+        nowIso,
+      );
+      const connection = await persistSnapshotAndStatus(
+        db,
+        ownerId,
+        row,
+        snapshot,
+        'ok',
+        null,
+        reconcileStmts,
+        nowIso,
+      );
+      return { connection, nekops: snapshot };
+    }
+
+    if (row.provider === 'metapi') {
+      const { snapshot, signals, resources } = await pullMetapiSnapshot(
+        row,
+        credentials,
+        transport,
+        nowIso,
+      );
+      const reconcileStmts = await reconcileSourceInboxAndIndex(
+        db,
+        ownerId,
+        'metapi',
+        signals,
+        resources,
+        nowIso,
+      );
+      const connection = await persistSnapshotAndStatus(
+        db,
+        ownerId,
+        row,
+        snapshot,
+        'ok',
+        null,
+        reconcileStmts,
+        nowIso,
+      );
+      return { connection, metapi: snapshot };
+    }
+
+    if (row.provider === 'github') {
+      const { snapshot, signals, resources } = await pullGithubSnapshot(
+        row,
+        credentials,
+        config,
+        transport,
+        nowIso,
+      );
+      const reconcileStmts = await reconcileSourceInboxAndIndex(
+        db,
+        ownerId,
+        'github',
+        signals,
+        resources,
+        nowIso,
+      );
+      const connection = await persistSnapshotAndStatus(
+        db,
+        ownerId,
+        row,
+        snapshot,
+        'ok',
+        null,
+        reconcileStmts,
+        nowIso,
+      );
+      return { connection, github: snapshot };
+    }
+
+    if (row.provider === 'cloudflare') {
+      const { snapshot, status, warningError, signals, resources } = await pullCloudflareSnapshot(
+        row,
+        credentials,
+        transport,
+        nowIso,
+      );
+      const reconcileStmts = await reconcileSourceInboxAndIndex(
+        db,
+        ownerId,
+        'cloudflare',
+        signals,
+        resources,
+        nowIso,
+      );
+      const connection = await persistSnapshotAndStatus(
+        db,
+        ownerId,
+        row,
+        snapshot,
+        status,
+        warningError,
+        reconcileStmts,
+        nowIso,
+      );
+      return { connection, cloudflare: snapshot };
+    }
+
+    // custom_http
+    const snapshot = await pullCustomHttpSnapshot(row, credentials, config, transport, nowIso);
+    const connection = await persistSnapshotAndStatus(
       db,
       ownerId,
-      'nekops',
-      signals,
-      resources,
+      row,
+      snapshot,
+      'ok',
+      null,
+      [],
       nowIso,
     );
-    await db.batch([
-      statement(
-        db,
-        `INSERT INTO service_snapshots (owner_id, provider, connection_id, payload_json, fetched_at)
-         VALUES (?, 'nekops', ?, ?, ?)
-         ON CONFLICT(owner_id, provider) DO UPDATE SET
-           connection_id = excluded.connection_id,
-           payload_json = excluded.payload_json,
-           fetched_at = excluded.fetched_at`,
-        ownerId,
-        row.id,
-        JSON.stringify(snapshot),
-        nowIso,
-      ),
-      statement(
-        db,
-        "UPDATE service_connections SET last_sync_at = ?, last_status = 'ok', last_error = NULL, updated_at = ? WHERE owner_id = ? AND id = ?",
-        nowIso,
-        nowIso,
-        ownerId,
-        row.id,
-      ),
-      ...reconcileStmts,
-    ]);
-
-    return {
-      connection: connectionDto({
-        ...row,
-        last_sync_at: nowIso,
-        last_status: 'ok',
-        last_error: null,
-        updated_at: nowIso,
-      }),
-      nekops: snapshot,
-    };
+    return { connection, customHttp: snapshot };
   } catch (err) {
     const message = err instanceof Error ? err.message : '同步失败';
     await statement(
@@ -731,6 +1047,10 @@ export async function syncServiceConnection(
     throw new AppError('UPSTREAM_SYNC_FAILED', `${row.name} 同步失败：${message}`, 502);
   }
 }
+
+// ---------------------------------------------------------------------------
+// Provider Pull Implementations
+// ---------------------------------------------------------------------------
 
 async function pullLuycaSnapshot(
   row: ConnectionRow,
@@ -761,7 +1081,9 @@ async function pullLuycaSnapshot(
 
   const publicCas: LuycaCaSummary[] = [];
   for (const key of ['tlsRoot', 'tlsIntermediate', 'identityRoot', 'identityIntermediate']) {
-    const caObj = trust[key] as { id?: string; role?: string; commonName?: string; notAfter?: string } | undefined;
+    const caObj = trust[key] as
+      | { id?: string; role?: string; commonName?: string; notAfter?: string }
+      | undefined;
     if (caObj?.id && caObj.commonName && caObj.notAfter) {
       publicCas.push({
         id: caObj.id,
@@ -793,22 +1115,10 @@ async function pullLuycaSnapshot(
     if (ovRes.ok) {
       accessLevel = 'admin';
       const ov = JSON.parse(ovRes.text) as {
-        stats?: {
-          totalIdentities: number;
-          activeIdentities: number;
-          activeCertificates: number;
-          expiringSoonCount: number;
-        };
+        stats?: LuycaSnapshot['stats'];
         cas?: { id: string; role: string; commonName: string; notAfter: string }[];
       };
-      if (ov.stats) {
-        stats = {
-          totalIdentities: ov.stats.totalIdentities,
-          activeIdentities: ov.stats.activeIdentities,
-          activeCertificates: ov.stats.activeCertificates,
-          expiringSoonCount: ov.stats.expiringSoonCount,
-        };
-      }
+      if (ov.stats) stats = ov.stats;
       if (Array.isArray(ov.cas) && ov.cas.length > 0) {
         cas = ov.cas.map(c => ({
           id: c.id,
@@ -951,7 +1261,7 @@ async function pullNekopsSnapshot(
   const rawNodes = nodesRes.ok
     ? ((JSON.parse(nodesRes.text) as { items?: Record<string, unknown>[] }).items ?? [])
     : [];
-  const rawMonitors = monRes.ok
+  const monitors = monRes.ok
     ? ((JSON.parse(monRes.text) as { items?: NekopsMonitorSnapshot[] }).items ?? [])
     : [];
   const parsedAssets = assetsRes.ok
@@ -1004,7 +1314,6 @@ async function pullNekopsSnapshot(
     };
   });
 
-  const monitors = rawMonitors;
   const assets = (parsedAssets.items ?? []).sort((a, b) => a.daysRemaining - b.daysRemaining);
   const costSummary: NekopsSnapshot['costSummary'] = parsedAssets.summary ?? {
     estimatedMonthlyCny: overview.assets?.estimatedMonthlyCny ?? 0,
@@ -1124,8 +1433,613 @@ async function pullNekopsSnapshot(
   return { snapshot, signals, resources };
 }
 
+async function pullMetapiSnapshot(
+  row: ConnectionRow,
+  credentials: ServiceCredentialsInput,
+  transport: ConnectorTransport,
+  nowIso: string,
+): Promise<{
+  snapshot: MetapiSnapshot;
+  signals: SignalCandidate[];
+  resources: IndexedResourceItem[];
+}> {
+  const [opsRes, routesRes, accountsRes] = await Promise.all([
+    transport({
+      url: `${row.base_url}/api/stats/operations?windowMinutes=1440&liveWindowMinutes=5`,
+      authMode: row.auth_mode,
+      credentials,
+    }),
+    transport({
+      url: `${row.base_url}/api/routes/summary`,
+      authMode: row.auth_mode,
+      credentials,
+    }),
+    transport({
+      url: `${row.base_url}/api/accounts`,
+      authMode: row.auth_mode,
+      credentials,
+    }),
+  ]);
+
+  if (!opsRes.ok) {
+    throw new Error(`GET /api/stats/operations 返回 HTTP ${opsRes.status}`);
+  }
+
+  const ops = JSON.parse(opsRes.text) as {
+    current?: {
+      total?: number;
+      success?: number;
+      failed?: number;
+      successRate?: number | null;
+      tokens?: number;
+      cost?: number;
+    };
+    latency?: { average?: number | null };
+    firstByte?: { average?: number | null };
+    live?: { qps?: number };
+    timeline?: { from: string; requests: number; failed: number; tokens: number }[];
+    sites?: {
+      id: number;
+      name: string;
+      platform: string;
+      status: string;
+      requests?: { total?: number; successRate?: number | null; cost?: number; tokens?: number };
+      activeAccounts?: number;
+      readyChannels?: number;
+      coolingChannels?: number;
+    }[];
+    focus?: {
+      id: string;
+      severity: 'critical' | 'warning' | 'info';
+      title: string;
+      evidence: string;
+    }[];
+  };
+
+  const sites: MetapiSiteSummary[] = (ops.sites ?? []).map(s => ({
+    id: s.id,
+    name: s.name,
+    platform: s.platform,
+    status: s.status,
+    requests: s.requests?.total ?? 0,
+    successRate: s.requests?.successRate ?? null,
+    cost: Number((s.requests?.cost ?? 0).toFixed(4)),
+    tokens: s.requests?.tokens ?? 0,
+    activeAccounts: s.activeAccounts ?? 0,
+    readyChannels: s.readyChannels ?? 0,
+    coolingChannels: s.coolingChannels ?? 0,
+  }));
+
+  const coolingChannelsTotal = sites.reduce((sum, s) => sum + s.coolingChannels, 0);
+
+  let routes: MetapiRouteSummary[] = [];
+  if (routesRes.ok) {
+    const rawRoutes = JSON.parse(routesRes.text) as unknown;
+    if (Array.isArray(rawRoutes)) {
+      routes = rawRoutes.slice(0, 150).map((r: Record<string, unknown>) => ({
+        id: Number(r.id),
+        modelPattern: String(r.modelPattern ?? ''),
+        displayName: (r.displayName as string | null) ?? null,
+        routingStrategy: String(r.routingStrategy ?? 'weighted'),
+        enabled: Boolean(r.enabled),
+        channelCount: Number(r.channelCount ?? 0),
+        enabledChannelCount: Number(r.enabledChannelCount ?? 0),
+        siteNames: Array.isArray(r.siteNames) ? (r.siteNames as string[]) : [],
+      }));
+    }
+  }
+
+  let accounts: MetapiAccountSummary[] = [];
+  if (accountsRes.ok) {
+    const rawAcc = JSON.parse(accountsRes.text) as unknown;
+    const accList = Array.isArray(rawAcc)
+      ? rawAcc
+      : Array.isArray((rawAcc as { accounts?: unknown[] })?.accounts)
+        ? ((rawAcc as { accounts: unknown[] }).accounts)
+        : [];
+    accounts = accList.slice(0, 100).map((a: unknown) => {
+      const rec = a as Record<string, unknown>;
+      return {
+        id: Number(rec.id),
+        name: String(rec.username ?? rec.name ?? `Account #${rec.id}`),
+        siteName: String((rec.site as { name?: string } | undefined)?.name ?? rec.siteName ?? '上游站点'),
+        status: String(rec.status ?? 'active'),
+        balance: typeof rec.balance === 'number' ? rec.balance : null,
+      };
+    });
+  }
+
+  const snapshot: MetapiSnapshot = {
+    connectionId: row.id,
+    connectionName: row.name,
+    browserUrl: row.browser_url,
+    fetchedAt: nowIso,
+    window24h: {
+      requests: ops.current?.total ?? 0,
+      success: ops.current?.success ?? 0,
+      failed: ops.current?.failed ?? 0,
+      successRate: ops.current?.successRate ?? null,
+      tokens: ops.current?.tokens ?? 0,
+      costUsd: Number((ops.current?.cost ?? 0).toFixed(4)),
+      avgLatencyMs: ops.latency?.average ?? null,
+      avgFirstByteMs: ops.firstByte?.average ?? null,
+      liveQps: Number((ops.live?.qps ?? 0).toFixed(2)),
+    },
+    timeline: (ops.timeline ?? []).slice(-24),
+    sites,
+    routes,
+    accounts,
+    coolingChannelsTotal,
+  };
+
+  const signals: SignalCandidate[] = [];
+  for (const s of sites) {
+    if (s.coolingChannels > 0) {
+      signals.push({
+        dedupKey: `metapi:cooling:${s.id}`,
+        severity: s.readyChannels === 0 ? 'critical' : 'warning',
+        title: `Metapi 渠道冷却中：${s.name}`,
+        summary: `${s.coolingChannels} 个渠道进入故障冷却（可用渠道 ${s.readyChannels} 个）`,
+        targetUrl: row.browser_url,
+        targetView: 'hub-ai',
+      });
+    }
+  }
+  for (const f of ops.focus ?? []) {
+    if (f.severity === 'critical' || f.severity === 'warning') {
+      signals.push({
+        dedupKey: `metapi:focus:${f.id}`,
+        severity: f.severity,
+        title: `AI 网关异常：${f.title}`,
+        summary: f.evidence,
+        targetUrl: row.browser_url,
+        targetView: 'hub-ai',
+      });
+    }
+  }
+
+  const resources: IndexedResourceItem[] = routes
+    .filter(r => r.enabled)
+    .map(r => ({
+      id: `metapi:route:${r.id}`,
+      source: 'metapi' as const,
+      resourceType: 'model' as const,
+      title: r.displayName || r.modelPattern,
+      subtitle: `${r.modelPattern} · ${r.enabledChannelCount}/${r.channelCount} 渠道 · ${r.siteNames.join(', ') || '自动路由'}`,
+      targetUrl: row.browser_url,
+      targetView: 'hub-ai' as const,
+    }));
+
+  return { snapshot, signals, resources };
+}
+
+async function pullGithubSnapshot(
+  row: ConnectionRow,
+  credentials: ServiceCredentialsInput,
+  config: ServiceConnectionConfig,
+  transport: ConnectorTransport,
+  nowIso: string,
+): Promise<{
+  snapshot: GithubSnapshot;
+  signals: SignalCandidate[];
+  resources: IndexedResourceItem[];
+}> {
+  const ghHeaders = {
+    Accept: 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28',
+  };
+
+  const userRes = await transport({
+    url: `${row.base_url}/user`,
+    authMode: row.auth_mode,
+    credentials,
+    headers: ghHeaders,
+  });
+  if (!userRes.ok) {
+    throw new Error(`GitHub GET /user 返回 HTTP ${userRes.status}`);
+  }
+  const userObj = JSON.parse(userRes.text) as { login?: string; html_url?: string };
+  const login = userObj.login ?? '';
+  if (!login) throw new Error('无法识别 GitHub 登录用户名');
+
+  const [revRes, authPrRes, issueRes, reposListRes] = await Promise.all([
+    transport({
+      url: `${row.base_url}/search/issues?q=${encodeURIComponent(`is:open is:pr review-requested:${login} archived:false`)}&per_page=10`,
+      authMode: row.auth_mode,
+      credentials,
+      headers: ghHeaders,
+    }),
+    transport({
+      url: `${row.base_url}/search/issues?q=${encodeURIComponent(`is:open is:pr author:${login} archived:false`)}&per_page=10`,
+      authMode: row.auth_mode,
+      credentials,
+      headers: ghHeaders,
+    }),
+    transport({
+      url: `${row.base_url}/search/issues?q=${encodeURIComponent(`is:open is:issue assignee:${login} archived:false`)}&per_page=10`,
+      authMode: row.auth_mode,
+      credentials,
+      headers: ghHeaders,
+    }),
+    config.repos && config.repos.length > 0
+      ? Promise.resolve(null)
+      : transport({
+          url: `${row.base_url}/user/repos?sort=pushed&per_page=6`,
+          authMode: row.auth_mode,
+          credentials,
+          headers: ghHeaders,
+        }),
+  ]);
+
+  function extractRepoFromApiUrl(repoUrl: string | undefined): string {
+    if (!repoUrl) return '';
+    const idx = repoUrl.indexOf('/repos/');
+    return idx >= 0 ? repoUrl.slice(idx + '/repos/'.length) : repoUrl;
+  }
+
+  function mapPrItems(res: ConnectorResponse): GithubPrItem[] {
+    if (!res.ok) return [];
+    const parsed = JSON.parse(res.text) as { items?: Record<string, unknown>[] };
+    return (parsed.items ?? []).map(item => ({
+      id: Number(item.id),
+      number: Number(item.number),
+      title: String(item.title ?? ''),
+      repoFullName: extractRepoFromApiUrl(item.repository_url as string | undefined),
+      htmlUrl: String(item.html_url ?? row.browser_url),
+      author: String((item.user as { login?: string } | undefined)?.login ?? ''),
+      updatedAt: String(item.updated_at ?? nowIso),
+      draft: Boolean(item.draft),
+    }));
+  }
+
+  const reviewRequestedPrs = mapPrItems(revRes);
+  const authoredPrs = mapPrItems(authPrRes);
+  const assignedIssues: GithubIssueItem[] = issueRes.ok
+    ? (
+        (JSON.parse(issueRes.text) as { items?: Record<string, unknown>[] }).items ?? []
+      ).map(item => ({
+        id: Number(item.id),
+        number: Number(item.number),
+        title: String(item.title ?? ''),
+        repoFullName: extractRepoFromApiUrl(item.repository_url as string | undefined),
+        htmlUrl: String(item.html_url ?? row.browser_url),
+        updatedAt: String(item.updated_at ?? nowIso),
+      }))
+    : [];
+
+  let repoTargets: {
+    fullName: string;
+    htmlUrl: string;
+    defaultBranch: string;
+    openIssuesCount: number;
+    pushedAt: string | null;
+  }[] = [];
+
+  if (config.repos && config.repos.length > 0) {
+    repoTargets = config.repos.slice(0, 8).map(fullName => ({
+      fullName,
+      htmlUrl: `https://github.com/${fullName}`,
+      defaultBranch: 'main',
+      openIssuesCount: 0,
+      pushedAt: null,
+    }));
+  } else if (reposListRes?.ok) {
+    const rawRepos = JSON.parse(reposListRes.text) as Record<string, unknown>[];
+    repoTargets = rawRepos.slice(0, 6).map(r => ({
+      fullName: String(r.full_name),
+      htmlUrl: String(r.html_url ?? `https://github.com/${r.full_name}`),
+      defaultBranch: String(r.default_branch ?? 'main'),
+      openIssuesCount: Number(r.open_issues_count ?? 0),
+      pushedAt: (r.pushed_at as string | null) ?? null,
+    }));
+  }
+
+  const repos: GithubRepoStatus[] = await Promise.all(
+    repoTargets.map(async repo => {
+      const runsRes = await transport({
+        url: `${row.base_url}/repos/${repo.fullName}/actions/runs?per_page=1`,
+        authMode: row.auth_mode,
+        credentials,
+        headers: ghHeaders,
+      }).catch(() => null);
+
+      let ciStatus: GithubRepoStatus['ciStatus'] = 'unknown';
+      let ciWorkflowName: string | null = null;
+      let ciUrl: string | null = null;
+
+      if (runsRes?.ok) {
+        const runsObj = JSON.parse(runsRes.text) as {
+          workflow_runs?: {
+            name?: string;
+            status?: string;
+            conclusion?: string | null;
+            html_url?: string;
+          }[];
+        };
+        const latest = runsObj.workflow_runs?.[0];
+        if (latest) {
+          ciWorkflowName = latest.name ?? null;
+          ciUrl = latest.html_url ?? null;
+          if (latest.status && latest.status !== 'completed') {
+            ciStatus = 'in_progress';
+          } else if (latest.conclusion === 'success' || latest.conclusion === 'skipped') {
+            ciStatus = 'success';
+          } else if (latest.conclusion === 'failure' || latest.conclusion === 'timed_out') {
+            ciStatus = 'failure';
+          }
+        }
+      }
+
+      return {
+        ...repo,
+        ciStatus,
+        ciWorkflowName,
+        ciUrl,
+      };
+    }),
+  );
+
+  const snapshot: GithubSnapshot = {
+    connectionId: row.id,
+    connectionName: row.name,
+    browserUrl: userObj.html_url ?? 'https://github.com',
+    fetchedAt: nowIso,
+    username: login,
+    reviewRequestedPrs,
+    authoredPrs,
+    assignedIssues,
+    repos,
+  };
+
+  const signals: SignalCandidate[] = [];
+  for (const repo of repos) {
+    if (repo.ciStatus === 'failure') {
+      signals.push({
+        dedupKey: `github:ci_failed:${repo.fullName}`,
+        severity: 'warning',
+        title: `GitHub Actions 构建失败：${repo.fullName}`,
+        summary: `工作流 ${repo.ciWorkflowName ?? 'CI'} 最近一次运行未通过`,
+        targetUrl: repo.ciUrl ?? repo.htmlUrl,
+        targetView: 'hub-dev',
+      });
+    }
+  }
+  for (const pr of reviewRequestedPrs) {
+    signals.push({
+      dedupKey: `github:pr_review:${pr.id}`,
+      severity: 'info',
+      title: `待审 PR：${pr.repoFullName}#${pr.number}`,
+      summary: `${pr.title}（来自 @${pr.author}）`,
+      targetUrl: pr.htmlUrl,
+      targetView: 'hub-dev',
+    });
+  }
+
+  const resources: IndexedResourceItem[] = [
+    ...repos.map(r => ({
+      id: `github:repo:${r.fullName}`,
+      source: 'github' as const,
+      resourceType: 'repo' as const,
+      title: r.fullName,
+      subtitle: `CI: ${r.ciStatus === 'success' ? '通过' : r.ciStatus === 'failure' ? '失败' : '未知'}`,
+      targetUrl: r.htmlUrl,
+      targetView: 'hub-dev' as const,
+    })),
+    ...[...reviewRequestedPrs, ...authoredPrs].map(pr => ({
+      id: `github:pr:${pr.id}`,
+      source: 'github' as const,
+      resourceType: 'pr' as const,
+      title: `${pr.repoFullName}#${pr.number} ${pr.title}`,
+      subtitle: `PR · @${pr.author}`,
+      targetUrl: pr.htmlUrl,
+      targetView: 'hub-dev' as const,
+    })),
+  ];
+
+  return { snapshot, signals, resources };
+}
+
+async function pullCloudflareSnapshot(
+  row: ConnectionRow,
+  credentials: ServiceCredentialsInput,
+  transport: ConnectorTransport,
+  nowIso: string,
+): Promise<{
+  snapshot: CloudflareSnapshot;
+  status: ConnectionStatus;
+  warningError: string | null;
+  signals: SignalCandidate[];
+  resources: IndexedResourceItem[];
+}> {
+  const zonesRes = await transport({
+    url: `${row.base_url}/zones?per_page=25`,
+    authMode: row.auth_mode,
+    credentials,
+  });
+  if (!zonesRes.ok) {
+    throw new Error(`Cloudflare GET /zones 返回 HTTP ${zonesRes.status}`);
+  }
+  const zonesPayload = JSON.parse(zonesRes.text) as {
+    success?: boolean;
+    result?: {
+      id: string;
+      name: string;
+      status: string;
+      plan?: { name?: string };
+    }[];
+  };
+
+  const zones: CloudflareZoneSummary[] = (zonesPayload.result ?? []).map(z => ({
+    id: z.id,
+    name: z.name,
+    status: z.status,
+    planName: z.plan?.name ?? 'Free',
+  }));
+  const activeZones = zones.filter(z => z.status === 'active');
+
+  let traffic24h: CloudflareSnapshot['traffic24h'] = null;
+  let status: ConnectionStatus = 'ok';
+  let warningError: string | null = null;
+
+  if (activeZones.length > 0) {
+    const yesterday = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+    const gqlQuery = {
+      query: `query($zones: [string!], $since: Date!) {
+        viewer {
+          zones(filter: { zoneTag_in: $zones }) {
+            httpRequests1dGroups(limit: 25, filter: { date_geq: $since }) {
+              sum { requests bytes cachedBytes threats }
+            }
+          }
+        }
+      }`,
+      variables: {
+        zones: activeZones.slice(0, 15).map(z => z.id),
+        since: yesterday,
+      },
+    };
+    const gqlRes = await transport({
+      url: `${row.base_url}/graphql`,
+      method: 'POST',
+      authMode: row.auth_mode,
+      credentials,
+      body: JSON.stringify(gqlQuery),
+    }).catch(() => null);
+
+    if (gqlRes?.ok) {
+      const gqlBody = JSON.parse(gqlRes.text) as {
+        data?: {
+          viewer?: {
+            zones?: {
+              httpRequests1dGroups?: {
+                sum?: {
+                  requests?: number;
+                  bytes?: number;
+                  cachedBytes?: number;
+                  threats?: number;
+                };
+              }[];
+            }[];
+          };
+        };
+      };
+      const zoneGroups = gqlBody.data?.viewer?.zones;
+      if (Array.isArray(zoneGroups)) {
+        let requests = 0;
+        let bytes = 0;
+        let cachedBytes = 0;
+        let threats = 0;
+        for (const z of zoneGroups) {
+          for (const g of z.httpRequests1dGroups ?? []) {
+            requests += g.sum?.requests ?? 0;
+            bytes += g.sum?.bytes ?? 0;
+            cachedBytes += g.sum?.cachedBytes ?? 0;
+            threats += g.sum?.threats ?? 0;
+          }
+        }
+        traffic24h = {
+          requests,
+          bytes,
+          cachedBytes,
+          cacheHitPercent: bytes > 0 ? Math.round((cachedBytes / bytes) * 1000) / 10 : null,
+          threats,
+        };
+      }
+    } else {
+      status = 'degraded';
+      warningError = '域名列表已同步（API Token 未授予 Analytics Read 权限，已略过 24h 流量统计）';
+    }
+  }
+
+  const snapshot: CloudflareSnapshot = {
+    connectionId: row.id,
+    connectionName: row.name,
+    browserUrl: row.browser_url.includes('api.cloudflare.com')
+      ? 'https://dash.cloudflare.com'
+      : row.browser_url,
+    fetchedAt: nowIso,
+    zonesCount: zones.length,
+    activeZonesCount: activeZones.length,
+    zones,
+    traffic24h,
+  };
+
+  const signals: SignalCandidate[] = zones
+    .filter(z => z.status !== 'active')
+    .map(z => ({
+      dedupKey: `cloudflare:zone_inactive:${z.id}`,
+      severity: 'warning' as const,
+      title: `Cloudflare 域名状态非活跃：${z.name}`,
+      summary: `当前状态为 ${z.status}`,
+      targetUrl: 'https://dash.cloudflare.com',
+      targetView: 'hub-ops' as const,
+    }));
+
+  const resources: IndexedResourceItem[] = zones.map(z => ({
+    id: `cf:zone:${z.id}`,
+    source: 'cloudflare' as const,
+    resourceType: 'zone' as const,
+    title: z.name,
+    subtitle: `Cloudflare · ${z.status} · ${z.planName}`,
+    targetUrl: 'https://dash.cloudflare.com',
+    targetView: 'hub-ops' as const,
+  }));
+
+  return { snapshot, status, warningError, signals, resources };
+}
+
+async function pullCustomHttpSnapshot(
+  row: ConnectionRow,
+  credentials: ServiceCredentialsInput,
+  config: ServiceConnectionConfig,
+  transport: ConnectorTransport,
+  nowIso: string,
+): Promise<CustomHttpSnapshot> {
+  const res = await transport({
+    url: row.base_url,
+    authMode: row.auth_mode,
+    credentials,
+  });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}`);
+  }
+
+  let parsed: unknown = {};
+  try {
+    parsed = JSON.parse(res.text);
+  } catch {
+    throw new Error('自定义服务未返回有效的 JSON 数据');
+  }
+
+  const configuredFields: CustomHttpMetricField[] =
+    config.customMetrics && config.customMetrics.length > 0
+      ? config.customMetrics
+      : parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? Object.keys(parsed as Record<string, unknown>)
+            .filter(k => !UNSAFE_OBJECT_KEYS.has(k))
+            .slice(0, 4)
+            .map(k => ({ label: k, path: k }))
+        : [];
+
+  const metrics: CustomHttpEvaluatedMetric[] = configuredFields.map(field => ({
+    label: field.label,
+    path: field.path,
+    value: extractJsonPathValue(parsed, field.path),
+    ...(field.unit ? { unit: field.unit } : {}),
+  }));
+
+  return {
+    connectionId: row.id,
+    connectionName: row.name,
+    browserUrl: row.browser_url,
+    fetchedAt: nowIso,
+    httpStatus: res.status,
+    metrics,
+  };
+}
+
 // ---------------------------------------------------------------------------
-// L3 High-Frequency Proxy Actions (CSR / SSH PubKey / Node Inspect / Renewals)
+// L3 High-Frequency Proxy Actions
 // ---------------------------------------------------------------------------
 
 async function invokeUpstreamJson<T>(
@@ -1151,7 +2065,10 @@ async function invokeUpstreamJson<T>(
   if (!res.ok) {
     let detail = `HTTP ${res.status}`;
     try {
-      const parsed = JSON.parse(res.text) as { error?: string | { message?: string }; message?: string };
+      const parsed = JSON.parse(res.text) as {
+        error?: string | { message?: string };
+        message?: string;
+      };
       detail =
         parsed.message ??
         (typeof parsed.error === 'string' ? parsed.error : parsed.error?.message) ??
@@ -1315,6 +2232,68 @@ export async function nekopsRenewAssetAction(
     { expiresAt },
   );
   await syncServiceConnection(db, ownerId, 'nekops', masterSecret, transport).catch(() => undefined);
+  return result;
+}
+
+export async function metapiRefreshHealthAction(
+  db: D1Database,
+  ownerId: string,
+  masterSecret: string,
+  transport: ConnectorTransport = fetchConnectorTransport,
+): Promise<Record<string, unknown>> {
+  const result = await invokeUpstreamJson<Record<string, unknown>>(
+    db,
+    ownerId,
+    'metapi',
+    masterSecret,
+    transport,
+    '/api/accounts/health/refresh',
+    'POST',
+    { wait: true },
+  );
+  await syncServiceConnection(db, ownerId, 'metapi', masterSecret, transport).catch(() => undefined);
+  return result;
+}
+
+export async function metapiRefreshAccountBalanceAction(
+  db: D1Database,
+  ownerId: string,
+  accountId: number,
+  masterSecret: string,
+  transport: ConnectorTransport = fetchConnectorTransport,
+): Promise<Record<string, unknown>> {
+  const result = await invokeUpstreamJson<Record<string, unknown>>(
+    db,
+    ownerId,
+    'metapi',
+    masterSecret,
+    transport,
+    `/api/accounts/${accountId}/balance`,
+    'POST',
+    {},
+  );
+  await syncServiceConnection(db, ownerId, 'metapi', masterSecret, transport).catch(() => undefined);
+  return result;
+}
+
+export async function metapiClearRouteCooldownAction(
+  db: D1Database,
+  ownerId: string,
+  routeId: number,
+  masterSecret: string,
+  transport: ConnectorTransport = fetchConnectorTransport,
+): Promise<Record<string, unknown>> {
+  const result = await invokeUpstreamJson<Record<string, unknown>>(
+    db,
+    ownerId,
+    'metapi',
+    masterSecret,
+    transport,
+    `/api/routes/${routeId}/cooldown/clear`,
+    'POST',
+    {},
+  );
+  await syncServiceConnection(db, ownerId, 'metapi', masterSecret, transport).catch(() => undefined);
   return result;
 }
 

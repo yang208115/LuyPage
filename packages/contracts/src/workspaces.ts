@@ -16,7 +16,7 @@ import {
   type HomepageShortcut,
   type Id,
 } from './types';
-import { idSchema, operationIdSchema, textSchema, versionSchema } from './validation';
+import { idSchema, normalizeUrl, operationIdSchema, textSchema, versionSchema } from './validation';
 
 export const WIDGET_TYPES = [
   'core.search',
@@ -31,6 +31,11 @@ export const WIDGET_TYPES = [
   'nekops.overview',
   'nekops.node',
   'nekops.renewals',
+  'metapi.usage',
+  'github.activity',
+  'cloudflare.overview',
+  'custom.shortcut-group',
+  'custom.http-metric',
 ] as const;
 
 export type WidgetType = typeof WIDGET_TYPES[number];
@@ -43,6 +48,9 @@ export const SINGLETON_WIDGET_TYPES: readonly WidgetType[] = [
   'luyca.overview',
   'nekops.overview',
   'nekops.renewals',
+  'metapi.usage',
+  'github.activity',
+  'cloudflare.overview',
 ];
 
 export const WORKSPACE_ICONS = [
@@ -63,6 +71,14 @@ export type WorkspaceTemplate = typeof WORKSPACE_TEMPLATES[number];
 export const TODO_WIDGET_FILTERS = ['all', 'today', 'high'] as const;
 export type TodoWidgetFilter = typeof TODO_WIDGET_FILTERS[number];
 
+export interface CustomServiceLink {
+  id: string;
+  name: string;
+  lanUrl: string;
+  wanUrl?: string;
+  badge?: string;
+}
+
 export interface WorkspaceWidgetConfig {
   groupId?: string | null;
   title?: string;
@@ -70,6 +86,9 @@ export interface WorkspaceWidgetConfig {
   memoId?: string | null;
   onlyPinnedMemos?: boolean;
   nodeKey?: string;
+  connectionId?: string;
+  networkMode?: 'lan' | 'wan';
+  links?: CustomServiceLink[];
 }
 
 export interface WorkspaceWidgetItem {
@@ -171,6 +190,16 @@ export function widgetMinimumSize(type: WidgetType, device: HomepageDevice): { w
       return { w: mobile ? 4 : 4, h: 3 };
     case 'nekops.renewals':
       return { w: 4, h: 3 };
+    case 'metapi.usage':
+      return { w: 4, h: 3 };
+    case 'github.activity':
+      return { w: 4, h: 3 };
+    case 'cloudflare.overview':
+      return { w: 4, h: 3 };
+    case 'custom.shortcut-group':
+      return { w: mobile ? 2 : 3, h: 3 };
+    case 'custom.http-metric':
+      return { w: mobile ? 2 : 3, h: 3 };
   }
 }
 
@@ -201,6 +230,16 @@ export function widgetDefaultSize(type: WidgetType, device: HomepageDevice): { w
       return { w: mobile ? 4 : 4, h: 3 };
     case 'nekops.renewals':
       return { w: mobile ? 4 : 4, h: 4 };
+    case 'metapi.usage':
+      return { w: mobile ? 4 : 5, h: 4 };
+    case 'github.activity':
+      return { w: mobile ? 4 : 6, h: 4 };
+    case 'cloudflare.overview':
+      return { w: mobile ? 4 : 4, h: 4 };
+    case 'custom.shortcut-group':
+      return { w: mobile ? 4 : 4, h: 3 };
+    case 'custom.http-metric':
+      return { w: mobile ? 4 : 4, h: 3 };
   }
 }
 
@@ -212,6 +251,29 @@ export const workspaceSlugSchema = z
   .string()
   .regex(/^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/, '工作空间标识必须是 1–32 个小写字母、数字或短横线');
 
+const safeServiceLinkUrlSchema = z.string().transform((raw, ctx) => {
+  try {
+    const normalized = normalizeUrl(raw).url;
+    const parsed = new URL(normalized);
+    if (parsed.username || parsed.password) {
+      ctx.addIssue({ code: 'custom', message: '快捷入口地址不能包含内嵌账号密码' });
+      return z.NEVER;
+    }
+    return normalized;
+  } catch {
+    ctx.addIssue({ code: 'custom', message: '快捷入口必须是有效的 http/https 地址' });
+    return z.NEVER;
+  }
+});
+
+export const customServiceLinkSchema = z.strictObject({
+  id: idSchema,
+  name: textSchema(32, true, 1),
+  lanUrl: safeServiceLinkUrlSchema,
+  wanUrl: safeServiceLinkUrlSchema.optional(),
+  badge: textSchema(16, true).optional(),
+});
+
 export const workspaceWidgetConfigSchema = z.strictObject({
   groupId: idSchema.nullable().optional(),
   title: textSchema(40, true).optional(),
@@ -219,6 +281,9 @@ export const workspaceWidgetConfigSchema = z.strictObject({
   memoId: idSchema.nullable().optional(),
   onlyPinnedMemos: z.boolean().optional(),
   nodeKey: textSchema(64, true).optional(),
+  connectionId: idSchema.optional(),
+  networkMode: z.enum(['lan', 'wan']).optional(),
+  links: z.array(customServiceLinkSchema).max(24).optional(),
 });
 
 export const workspaceWidgetItemSchema = z.strictObject({

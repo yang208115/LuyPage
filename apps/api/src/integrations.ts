@@ -26,6 +26,9 @@ import {
   luycaIssueCertAction,
   luycaRevokeIdentityAction,
   luycaSignSshUserAction,
+  metapiClearRouteCooldownAction,
+  metapiRefreshAccountBalanceAction,
+  metapiRefreshHealthAction,
   nekopsInspectNodeAction,
   nekopsRenewAssetAction,
   saveServiceConnection,
@@ -192,6 +195,44 @@ export function registerIntegrationRoutes(app: Hono<AppEnv>): void {
         c.get('ownerId'),
         assetId,
         input.expiresAt,
+        resolveMasterKey(c),
+        resolveTransport(c),
+      ),
+    );
+  });
+
+  // Metapi L3 Actions
+  app.post('/api/integrations/metapi/accounts/refresh-health', async c =>
+    c.json(
+      await metapiRefreshHealthAction(
+        c.env.DB,
+        c.get('ownerId'),
+        resolveMasterKey(c),
+        resolveTransport(c),
+      ),
+    ),
+  );
+
+  app.post('/api/integrations/metapi/accounts/:id/balance', async c => {
+    const accountId = parsePositiveInt(c.req.param('id'), '账号 ID');
+    return c.json(
+      await metapiRefreshAccountBalanceAction(
+        c.env.DB,
+        c.get('ownerId'),
+        accountId,
+        resolveMasterKey(c),
+        resolveTransport(c),
+      ),
+    );
+  });
+
+  app.post('/api/integrations/metapi/routes/:id/clear-cooldown', async c => {
+    const routeId = parsePositiveInt(c.req.param('id'), '路由 ID');
+    return c.json(
+      await metapiClearRouteCooldownAction(
+        c.env.DB,
+        c.get('ownerId'),
+        routeId,
         resolveMasterKey(c),
         resolveTransport(c),
       ),

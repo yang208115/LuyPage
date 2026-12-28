@@ -23,7 +23,7 @@ import {
   validateLuycaDnsFence,
 } from './lib/webcrypto-pki';
 import { useSession } from './session';
-import { ErrorNotice } from './ui';
+import { ErrorNotice, safeWebsite } from './ui';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
@@ -315,15 +315,20 @@ export function LuycaHubPage({
             <RefreshCw className={syncCmd.pending ? 'size-3.5 spin' : 'size-3.5'} />
             同步
           </Button>
-          <a
-            href={snapshot.browserUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex h-8 items-center gap-1 rounded-lg border border-border bg-popover/80 px-3 text-xs font-medium text-foreground transition-colors hover:bg-popover"
-          >
-            LuyCA 原生控制台
-            <ArrowUpRight className="size-3.5" />
-          </a>
+          {(() => {
+            const safeBrowserUrl = safeWebsite(snapshot.browserUrl);
+            return safeBrowserUrl ? (
+              <a
+                href={safeBrowserUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex h-8 items-center gap-1 rounded-lg border border-border bg-popover/80 px-3 text-xs font-medium text-foreground transition-colors hover:bg-popover"
+              >
+                LuyCA 原生控制台
+                <ArrowUpRight className="size-3.5" />
+              </a>
+            ) : null;
+          })()}
         </div>
       </header>
 
@@ -786,26 +791,31 @@ export function LuycaHubPage({
                 </div>
               ))}
             </div>
-            <div className="flex flex-wrap gap-2 pt-2">
-              <a
-                href={`${snapshot.browserUrl}/api/v1/public/tls-root.crt`}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-popover px-3 text-xs font-medium hover:bg-accent"
-              >
-                <Download className="size-3.5" />
-                下载 Luy TLS Root CA (.crt)
-              </a>
-              <a
-                href={`${snapshot.browserUrl}/api/v1/public/tls-chain.pem`}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-popover px-3 text-xs font-medium hover:bg-accent"
-              >
-                <Download className="size-3.5" />
-                下载完整 TLS 证书链
-              </a>
-            </div>
+            {(() => {
+              const safeBase = safeWebsite(snapshot.browserUrl)?.replace(/\/+$/, '');
+              return safeBase ? (
+                <div className="flex flex-wrap gap-2 pt-2">
+                  <a
+                    href={`${safeBase}/api/v1/public/tls-root.crt`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-popover px-3 text-xs font-medium hover:bg-accent"
+                  >
+                    <Download className="size-3.5" />
+                    下载 Luy TLS Root CA (.crt)
+                  </a>
+                  <a
+                    href={`${safeBase}/api/v1/public/tls-chain.pem`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-popover px-3 text-xs font-medium hover:bg-accent"
+                  >
+                    <Download className="size-3.5" />
+                    下载完整 TLS 证书链
+                  </a>
+                </div>
+              ) : null;
+            })()}
           </Card>
 
           <Card className="glass-surface flex flex-col gap-3 p-5">

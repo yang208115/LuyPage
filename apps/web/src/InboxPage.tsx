@@ -11,12 +11,12 @@ import {
   Info,
   RefreshCw,
 } from 'lucide-react';
-import type { InboxItem, InboxQuery, InboxSource } from '@luypage/contracts';
+import type { HubTargetView, InboxItem, InboxQuery, InboxSource } from '@luypage/contracts';
 import { useQueryClient } from '@tanstack/react-query';
 import { useCommand } from './api';
 import { useInbox, useIntegrationsOverview } from './data';
 import { useSession } from './session';
-import { EmptyState, ErrorNotice } from './ui';
+import { EmptyState, ErrorNotice, safeWebsite } from './ui';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
@@ -34,6 +34,9 @@ const SOURCE_OPTIONS: { value: InboxSource | ''; label: string }[] = [
   { value: '', label: '全部来源' },
   { value: 'nekops', label: 'NekOps 运维' },
   { value: 'luyca', label: 'LuyCA 证书' },
+  { value: 'metapi', label: 'Metapi AI' },
+  { value: 'github', label: 'GitHub 研发' },
+  { value: 'cloudflare', label: 'Cloudflare' },
   { value: 'todos', label: '待办提醒' },
 ];
 
@@ -55,7 +58,7 @@ export function InboxPage({
   onOpenCommandPalette,
   onNotify,
 }: {
-  onNavigateView: (view: 'hub-ca' | 'hub-ops' | 'todos') => void;
+  onNavigateView: (view: HubTargetView) => void;
   onOpenCommandPalette: () => void;
   onNotify: (msg: string) => void;
 }) {
@@ -101,7 +104,7 @@ export function InboxPage({
     const enabledConns = (integrations.data?.connections ?? []).filter(c => c.enabled);
     for (const conn of enabledConns) {
       await syncCmd
-        .execute(`/api/integrations/connections/${conn.provider}/sync`, 'POST', {})
+        .execute(`/api/integrations/connections/${encodeURIComponent(conn.id)}/sync`, 'POST', {})
         .catch(() => undefined);
     }
     await inboxQuery.refetch();
@@ -275,17 +278,20 @@ export function InboxPage({
                     前往处理
                   </Button>
                 )}
-                {item.targetUrl && (
-                  <a
-                    href={item.targetUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex h-8 items-center gap-1 rounded-lg border border-border bg-popover/70 px-2.5 text-xs text-muted-foreground transition-colors hover:text-foreground"
-                  >
-                    原平台
-                    <ArrowUpRight className="size-3" />
-                  </a>
-                )}
+                {(() => {
+                  const safeUrl = item.targetUrl ? safeWebsite(item.targetUrl) : undefined;
+                  return safeUrl ? (
+                    <a
+                      href={safeUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex h-8 items-center gap-1 rounded-lg border border-border bg-popover/70 px-2.5 text-xs text-muted-foreground transition-colors hover:text-foreground"
+                    >
+                      原平台
+                      <ArrowUpRight className="size-3" />
+                    </a>
+                  ) : null;
+                })()}
                 {!item.archived ? (
                   <>
                     <Button

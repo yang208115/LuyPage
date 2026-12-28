@@ -54,6 +54,13 @@ import {
   NekopsOverviewCard,
   NekopsRenewalsCard,
 } from './InfraWidgets';
+import {
+  CloudflareOverviewCard,
+  CustomHttpMetricCard,
+  CustomShortcutGroupCard,
+  GithubActivityCard,
+  MetapiUsageCard,
+} from './Phase3Widgets';
 import type { LuycaHubTab } from './LuycaHubPage';
 import { WidgetCenterModal } from './WidgetCenterModal';
 import { WorkspaceBar, WorkspaceManagerModal } from './WorkspaceManagerModal';
@@ -76,6 +83,8 @@ type HomeProps = {
   onInbox: () => void;
   onHubCa: (tab?: LuycaHubTab) => void;
   onHubOps: () => void;
+  onHubAi: () => void;
+  onHubDev: () => void;
   onTrash: () => void;
   onAdd: (groupId?: string | null, pinned?: boolean) => void;
   onAccount: () => void;
@@ -419,6 +428,8 @@ export function HomePage({
   onInbox,
   onHubCa,
   onHubOps,
+  onHubAi,
+  onHubDev,
   onTrash,
   onAdd,
   onAccount,
@@ -681,6 +692,22 @@ export function HomePage({
         run: onHubOps,
       },
       {
+        id: 'act:hub-ai',
+        group: '快速操作',
+        label: '打开 Metapi AI 网关与路由台',
+        icon: COMMAND_ICONS.ai,
+        keywords: 'metapi ai llm token 消费 模型 渠道 路由 余额',
+        run: onHubAi,
+      },
+      {
+        id: 'act:hub-dev',
+        group: '快速操作',
+        label: '打开 GitHub 研发动态与 CI 台',
+        icon: COMMAND_ICONS.dev,
+        keywords: 'github pr issue actions ci 研发 代码 仓库',
+        run: onHubDev,
+      },
+      {
         id: 'act:inbox',
         group: '快速操作',
         label: '打开统一消息中心',
@@ -807,6 +834,14 @@ export function HomePage({
     onHubOps: () => {
       setMobileMenu(false);
       onHubOps();
+    },
+    onHubAi: () => {
+      setMobileMenu(false);
+      onHubAi();
+    },
+    onHubDev: () => {
+      setMobileMenu(false);
+      onHubDev();
     },
     workspaces: (data?.workspaces ?? []).map(ws => ({
       id: ws.id,
@@ -1036,6 +1071,85 @@ export function HomePage({
             />
           ),
         };
+
+      case 'metapi.usage':
+        return {
+          label: 'Metapi AI 网关',
+          node: (
+            <MetapiUsageCard
+              snapshot={integrationsQuery.data?.metapi ?? null}
+              editing={layout.editing}
+              onOpenHub={onHubAi}
+              onConfigure={onAccount}
+            />
+          ),
+        };
+
+      case 'github.activity':
+        return {
+          label: 'GitHub 研发动态',
+          node: (
+            <GithubActivityCard
+              snapshot={integrationsQuery.data?.github ?? null}
+              editing={layout.editing}
+              onOpenHub={onHubDev}
+              onConfigure={onAccount}
+            />
+          ),
+        };
+
+      case 'cloudflare.overview':
+        return {
+          label: 'Cloudflare 云服务',
+          node: (
+            <CloudflareOverviewCard
+              snapshot={integrationsQuery.data?.cloudflare ?? null}
+              editing={layout.editing}
+              onConfigure={onAccount}
+            />
+          ),
+        };
+
+      case 'custom.shortcut-group':
+        return {
+          label: item.config?.title || '自建服务快捷组',
+          node: (
+            <CustomShortcutGroupCard
+              widgetId={item.id}
+              config={item.config}
+              editing={layout.editing}
+              onSaveConfig={patch => {
+                void layout.updateWidgetConfig(item.id, patch).then(() => {
+                  setNotice('自建服务入口已更新');
+                });
+              }}
+            />
+          ),
+        };
+
+      case 'custom.http-metric': {
+        const customConns = (integrationsQuery.data?.connections ?? []).filter(
+          c => c.provider === 'custom_http',
+        );
+        const targetConn = item.config?.connectionId
+          ? customConns.find(c => c.id === item.config?.connectionId)
+          : customConns[0];
+        const customSnap = targetConn
+          ? integrationsQuery.data?.customHttp?.[targetConn.id]
+          : undefined;
+        return {
+          label: item.config?.title || targetConn?.name || '通用 JSON 状态卡',
+          node: (
+            <CustomHttpMetricCard
+              snapshot={customSnap}
+              connection={targetConn}
+              customTitle={item.config?.title}
+              editing={layout.editing}
+              onConfigure={onAccount}
+            />
+          ),
+        };
+      }
 
       case 'bookmarks.folder': {
         const groupId = item.config?.groupId ?? null;
@@ -1390,6 +1504,9 @@ export function HomePage({
           profile={layout.profile}
           folders={folders}
           nodes={integrationsQuery.data?.nekops?.nodes ?? []}
+          customHttpConnections={(integrationsQuery.data?.connections ?? []).filter(
+            c => c.provider === 'custom_http',
+          )}
           onAdd={(type, config) => {
             layout.addWidget(type, config);
             setNotice('组件已添加到当前工作空间');
@@ -1458,7 +1575,15 @@ export function HomePage({
         entries={commandEntries}
         onOpenMemos={q => onMemos(q)}
         onOpenTodos={q => onTodos(q)}
-        onOpenHub={view => (view === 'hub-ca' ? onHubCa('certs') : onHubOps())}
+        onOpenHub={view =>
+          view === 'hub-ca'
+            ? onHubCa('certs')
+            : view === 'hub-ops'
+              ? onHubOps()
+              : view === 'hub-ai'
+                ? onHubAi()
+                : onHubDev()
+        }
         onQuickCreateTodo={handleQuickCreateTodo}
       />
 

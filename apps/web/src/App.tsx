@@ -19,10 +19,12 @@ import { AiOrganizerModal } from './AiOrganizerModal';
 import { BatchEditor } from './BatchEditor';
 import { CollectionManager } from './CollectionManager';
 import { Settings } from './Settings';
+import { DevHubPage } from './DevHubPage';
 import { HomePage } from './HomePage';
 import { InboxPage } from './InboxPage';
 import { LuycaHubPage, type LuycaHubTab } from './LuycaHubPage';
 import { MemosPage } from './MemosPage';
+import { MetapiHubPage } from './MetapiHubPage';
 import { NekopsHubPage } from './NekopsHubPage';
 import { TodosPage } from './TodosPage';
 import type { BookmarkMenuAction } from './bookmark-context-menu';
@@ -86,7 +88,10 @@ export function App() {
   const isInbox = nav.view === 'inbox';
   const isHubCa = nav.view === 'hub-ca';
   const isHubOps = nav.view === 'hub-ops';
-  const isCustomPage = isMemos || isTodos || isInbox || isHubCa || isHubOps;
+  const isHubAi = nav.view === 'hub-ai';
+  const isHubDev = nav.view === 'hub-dev';
+  const isCustomPage =
+    isMemos || isTodos || isInbox || isHubCa || isHubOps || isHubAi || isHubDev;
 
   useEffect(() => {
     document.title = `LuyPage · ${
@@ -102,9 +107,13 @@ export function App() {
                 ? 'LuyCA 证书与身份台'
                 : nav.view === 'hub-ops'
                   ? 'NekOps 运维与资产台'
-                  : nav.view === 'trash'
-                    ? '回收站'
-                    : '收藏管理'
+                  : nav.view === 'hub-ai'
+                    ? 'Metapi AI 网关台'
+                    : nav.view === 'hub-dev'
+                      ? 'GitHub 研发与 CI 台'
+                      : nav.view === 'trash'
+                        ? '回收站'
+                        : '收藏管理'
     }`;
   }, [nav.view]);
 
@@ -532,6 +541,8 @@ export function App() {
             navigateTo({ ...emptyNavigation, view: 'hub-ca' });
           }}
           onHubOps={() => navigateTo({ ...emptyNavigation, view: 'hub-ops' })}
+          onHubAi={() => navigateTo({ ...emptyNavigation, view: 'hub-ai' })}
+          onHubDev={() => navigateTo({ ...emptyNavigation, view: 'hub-dev' })}
           onTrash={() => navigateTo({ ...emptyNavigation, view: 'trash' })}
           onAdd={add}
           onAccount={() => setSettings(true)}
@@ -585,23 +596,40 @@ export function App() {
     onInbox: () => navigateTo({ ...emptyNavigation, view: 'inbox' }),
     onHubCa: () => navigateTo({ ...emptyNavigation, view: 'hub-ca' }),
     onHubOps: () => navigateTo({ ...emptyNavigation, view: 'hub-ops' }),
-    activeNav: (isHubOps
-      ? 'hub-ops'
-      : isHubCa
-        ? 'hub-ca'
-        : isInbox
-          ? 'inbox'
-          : isTodos
-            ? 'todos'
-            : isMemos
-              ? 'memos'
-              : trash
-                ? 'trash'
-                : nav.pinned === true && !nav.q && !nav.groupId && !nav.tagIds.length
-                  ? 'pinned'
-                  : !trash && !filtered
-                    ? 'all'
-                    : 'filtered') as 'all' | 'pinned' | 'trash' | 'memos' | 'todos' | 'inbox' | 'hub-ca' | 'hub-ops' | 'filtered',
+    onHubAi: () => navigateTo({ ...emptyNavigation, view: 'hub-ai' }),
+    onHubDev: () => navigateTo({ ...emptyNavigation, view: 'hub-dev' }),
+    activeNav: (isHubDev
+      ? 'hub-dev'
+      : isHubAi
+        ? 'hub-ai'
+        : isHubOps
+          ? 'hub-ops'
+          : isHubCa
+            ? 'hub-ca'
+            : isInbox
+              ? 'inbox'
+              : isTodos
+                ? 'todos'
+                : isMemos
+                  ? 'memos'
+                  : trash
+                    ? 'trash'
+                    : nav.pinned === true && !nav.q && !nav.groupId && !nav.tagIds.length
+                      ? 'pinned'
+                      : !trash && !filtered
+                        ? 'all'
+                        : 'filtered') as
+      | 'all'
+      | 'pinned'
+      | 'trash'
+      | 'memos'
+      | 'todos'
+      | 'inbox'
+      | 'hub-ca'
+      | 'hub-ops'
+      | 'hub-ai'
+      | 'hub-dev'
+      | 'filtered',
     counts: data?.counts,
     groups: sidebarGroups,
     tags: tags.map(tag => ({
@@ -673,11 +701,27 @@ export function App() {
     },
     {
       id: 'nav:hub-ops',
-      group: '基础设施',
+      group: '基础设施与研发',
       label: 'NekOps 运维与资产续费台',
       icon: COMMAND_ICONS.ops,
       keywords: 'nekops ops vps server 运维 监控 续费',
       run: () => navigateTo({ ...emptyNavigation, view: 'hub-ops' }),
+    },
+    {
+      id: 'nav:hub-ai',
+      group: '基础设施与研发',
+      label: 'Metapi AI 网关与路由台',
+      icon: COMMAND_ICONS.ai,
+      keywords: 'metapi ai llm token 消费 模型 渠道 路由 余额',
+      run: () => navigateTo({ ...emptyNavigation, view: 'hub-ai' }),
+    },
+    {
+      id: 'nav:hub-dev',
+      group: '基础设施与研发',
+      label: 'GitHub 研发动态与 CI 台',
+      icon: COMMAND_ICONS.dev,
+      keywords: 'github pr issue actions ci 研发 仓库',
+      run: () => navigateTo({ ...emptyNavigation, view: 'hub-dev' }),
     },
     {
       id: 'nav:todos',
@@ -813,6 +857,18 @@ export function App() {
             />
           ) : isHubOps ? (
             <NekopsHubPage
+              onOpenSettings={() => setSettings(true)}
+              onOpenCommandPalette={() => setPaletteOpen(true)}
+              onNotify={notify}
+            />
+          ) : isHubAi ? (
+            <MetapiHubPage
+              onOpenSettings={() => setSettings(true)}
+              onOpenCommandPalette={() => setPaletteOpen(true)}
+              onNotify={notify}
+            />
+          ) : isHubDev ? (
+            <DevHubPage
               onOpenSettings={() => setSettings(true)}
               onOpenCommandPalette={() => setPaletteOpen(true)}
               onNotify={notify}

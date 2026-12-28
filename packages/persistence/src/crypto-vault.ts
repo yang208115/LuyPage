@@ -36,6 +36,7 @@ async function deriveAesKey(masterSecret: string): Promise<CryptoKey> {
 export function summarizeCredentials(creds: ServiceCredentialsInput | null | undefined): ServiceCredentialSummary {
   return {
     bearerToken: Boolean(creds?.bearerToken?.trim()),
+    customHeader: Boolean(creds?.headerName?.trim() && creds?.headerValue?.trim()),
     clientCert: Boolean(creds?.clientCertPem?.trim() && creds?.clientKeyPem?.trim()),
     caCert: Boolean(creds?.caCertPem?.trim()),
   };
@@ -45,6 +46,7 @@ export function hasAnyCredential(creds: ServiceCredentialsInput | null | undefin
   if (!creds) return false;
   return Boolean(
     creds.bearerToken?.trim() ||
+      (creds.headerName?.trim() && creds.headerValue?.trim()) ||
       creds.clientCertPem?.trim() ||
       creds.clientKeyPem?.trim() ||
       creds.caCertPem?.trim(),

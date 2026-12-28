@@ -254,15 +254,16 @@ export function templateWorkspaceProfile(
     const items: WorkspaceWidgetItem[] = device === 'desktop'
       ? [
           { id: 'search', type: 'core.search', x: 3, y: 0, w: 6, h: 1 },
-          { id: 'widget:todos-dev', type: 'efficiency.todos', x: 0, y: 2, w: 5, h: 5, config: { title: '开发任务清单', todoFilter: 'all' } },
-          { id: 'widget:memo-dev', type: 'efficiency.memo', x: 5, y: 2, w: 7, h: 5, config: { title: '技术备忘与草稿' } },
-          { id: 'favorites', type: 'bookmarks.favorites', x: 0, y: 7, w: 12, h: 4 },
+          { id: 'widget:github-activity', type: 'github.activity', x: 0, y: 2, w: 7, h: 4 },
+          { id: 'widget:todos-dev', type: 'efficiency.todos', x: 7, y: 2, w: 5, h: 4, config: { title: '开发任务清单', todoFilter: 'all' } },
+          { id: 'widget:memo-dev', type: 'efficiency.memo', x: 0, y: 6, w: 5, h: 4, config: { title: '技术备忘与草稿' } },
+          { id: 'favorites', type: 'bookmarks.favorites', x: 5, y: 6, w: 7, h: 4 },
         ]
       : [
           { id: 'search', type: 'core.search', x: 0, y: 0, w: 4, h: 1 },
-          { id: 'widget:todos-dev', type: 'efficiency.todos', x: 0, y: 2, w: 4, h: 4, config: { title: '开发任务清单', todoFilter: 'all' } },
-          { id: 'widget:memo-dev', type: 'efficiency.memo', x: 0, y: 6, w: 4, h: 4, config: { title: '技术备忘与草稿' } },
-          { id: 'favorites', type: 'bookmarks.favorites', x: 0, y: 10, w: 4, h: 4 },
+          { id: 'widget:github-activity', type: 'github.activity', x: 0, y: 2, w: 4, h: 4 },
+          { id: 'widget:todos-dev', type: 'efficiency.todos', x: 0, y: 6, w: 4, h: 4, config: { title: '开发任务清单', todoFilter: 'all' } },
+          { id: 'widget:memo-dev', type: 'efficiency.memo', x: 0, y: 10, w: 4, h: 4, config: { title: '技术备忘与草稿' } },
         ];
     return { items: items.map(i => clampWidgetItem(i, device)), ...basePins };
   }
@@ -271,13 +272,15 @@ export function templateWorkspaceProfile(
     const items: WorkspaceWidgetItem[] = device === 'desktop'
       ? [
           { id: 'search', type: 'core.search', x: 3, y: 0, w: 6, h: 1 },
-          { id: 'favorites', type: 'bookmarks.favorites', x: 0, y: 2, w: 7, h: 5 },
-          { id: 'widget:memo-ai', type: 'efficiency.memo', x: 7, y: 2, w: 5, h: 5, config: { title: 'Prompt 与模型笔记' } },
+          { id: 'widget:metapi-usage', type: 'metapi.usage', x: 0, y: 2, w: 6, h: 4 },
+          { id: 'widget:memo-ai', type: 'efficiency.memo', x: 6, y: 2, w: 6, h: 4, config: { title: 'Prompt 与模型笔记' } },
+          { id: 'favorites', type: 'bookmarks.favorites', x: 0, y: 6, w: 12, h: 4 },
         ]
       : [
           { id: 'search', type: 'core.search', x: 0, y: 0, w: 4, h: 1 },
-          { id: 'favorites', type: 'bookmarks.favorites', x: 0, y: 2, w: 4, h: 4 },
+          { id: 'widget:metapi-usage', type: 'metapi.usage', x: 0, y: 2, w: 4, h: 4 },
           { id: 'widget:memo-ai', type: 'efficiency.memo', x: 0, y: 6, w: 4, h: 4, config: { title: 'Prompt 与模型笔记' } },
+          { id: 'favorites', type: 'bookmarks.favorites', x: 0, y: 10, w: 4, h: 4 },
         ];
     return { items: items.map(i => clampWidgetItem(i, device)), ...basePins };
   }

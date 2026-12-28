@@ -1,9 +1,11 @@
 import { useState, type ReactNode } from 'react';
 import {
   Bell,
+  Bot,
   CheckSquare,
   ChevronLeft,
   ChevronRight,
+  GitPullRequest,
   Home,
   Layers,
   LayoutGrid,
@@ -89,6 +91,8 @@ interface WorkspaceSidebarBaseProps {
   onInbox?: () => void;
   onHubCa?: () => void;
   onHubOps?: () => void;
+  onHubAi?: () => void;
+  onHubDev?: () => void;
   groups: SidebarGroupItem[];
 }
 
@@ -111,7 +115,18 @@ export interface HomepageSidebarProps extends WorkspaceSidebarBaseProps {
 
 export interface LibrarySidebarProps extends WorkspaceSidebarBaseProps {
   variant: 'workspace';
-  activeNav: 'all' | 'pinned' | 'trash' | 'memos' | 'todos' | 'inbox' | 'hub-ca' | 'hub-ops' | 'filtered';
+  activeNav:
+    | 'all'
+    | 'pinned'
+    | 'trash'
+    | 'memos'
+    | 'todos'
+    | 'inbox'
+    | 'hub-ca'
+    | 'hub-ops'
+    | 'hub-ai'
+    | 'hub-dev'
+    | 'filtered';
   counts?: { active: number; pinned: number; trash: number };
   tags: SidebarTagItem[];
   onHome: () => void;
@@ -453,12 +468,12 @@ export function WorkspaceSidebarContent(props: WorkspaceSidebarProps) {
         )}
       </nav>
 
-      {/* Infrastructure Operations Hubs */}
-      {(props.onHubCa || props.onHubOps) && (
+      {/* Infrastructure & R&D Operations Hubs */}
+      {(props.onHubCa || props.onHubOps || props.onHubAi || props.onHubDev) && (
         <section className="mt-1 flex flex-col gap-0.5">
           {!collapsed && (
             <div className="px-3 pt-1 pb-0.5">
-              <span className="text-xs font-medium text-muted-foreground">基础设施</span>
+              <span className="text-xs font-medium text-muted-foreground">基础设施与研发</span>
             </div>
           )}
           {props.onHubCa && (
@@ -479,6 +494,26 @@ export function WorkspaceSidebarContent(props: WorkspaceSidebarProps) {
               active={props.variant === 'workspace' && props.activeNav === 'hub-ops'}
               collapsed={collapsed}
               onClick={props.onHubOps}
+            />
+          )}
+          {props.onHubAi && (
+            <SidebarNavButton
+              icon={<Bot className="size-4" />}
+              label="AI 网关台"
+              ariaLabel="AI 网关台"
+              active={props.variant === 'workspace' && props.activeNav === 'hub-ai'}
+              collapsed={collapsed}
+              onClick={props.onHubAi}
+            />
+          )}
+          {props.onHubDev && (
+            <SidebarNavButton
+              icon={<GitPullRequest className="size-4" />}
+              label="研发与 CI 台"
+              ariaLabel="研发与 CI 台"
+              active={props.variant === 'workspace' && props.activeNav === 'hub-dev'}
+              collapsed={collapsed}
+              onClick={props.onHubDev}
             />
           )}
         </section>

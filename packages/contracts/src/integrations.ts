@@ -1,11 +1,32 @@
 import { z } from 'zod';
 import type { Id } from './types';
-import { normalizeUrl, operationIdSchema, textSchema, versionSchema } from './validation';
+import {
+  idSchema,
+  normalizeUrl,
+  operationIdSchema,
+  textSchema,
+  versionSchema,
+} from './validation';
 
-export const SERVICE_PROVIDERS = ['luyca', 'nekops'] as const;
+export const SERVICE_PROVIDERS = [
+  'luyca',
+  'nekops',
+  'metapi',
+  'github',
+  'cloudflare',
+  'custom_http',
+] as const;
 export type ServiceProvider = typeof SERVICE_PROVIDERS[number];
 
-export const CONNECTION_AUTH_MODES = ['none', 'bearer', 'mtls_cert'] as const;
+export const SINGLETON_PROVIDERS: readonly ServiceProvider[] = [
+  'luyca',
+  'nekops',
+  'metapi',
+  'github',
+  'cloudflare',
+];
+
+export const CONNECTION_AUTH_MODES = ['none', 'bearer', 'header', 'mtls_cert'] as const;
 export type ConnectionAuthMode = typeof CONNECTION_AUTH_MODES[number];
 
 export const CONNECTION_STATUSES = ['idle', 'ok', 'degraded', 'error'] as const;
@@ -13,6 +34,8 @@ export type ConnectionStatus = typeof CONNECTION_STATUSES[number];
 
 export interface ServiceCredentialsInput {
   bearerToken?: string;
+  headerName?: string;
+  headerValue?: string;
   clientCertPem?: string;
   clientKeyPem?: string;
   caCertPem?: string;
@@ -20,8 +43,20 @@ export interface ServiceCredentialsInput {
 
 export interface ServiceCredentialSummary {
   bearerToken: boolean;
+  customHeader: boolean;
   clientCert: boolean;
   caCert: boolean;
+}
+
+export interface CustomHttpMetricField {
+  label: string;
+  path: string;
+  unit?: string;
+}
+
+export interface ServiceConnectionConfig {
+  repos?: string[];
+  customMetrics?: CustomHttpMetricField[];
 }
 
 export interface ServiceConnection {
@@ -31,6 +66,7 @@ export interface ServiceConnection {
   baseUrl: string;
   browserUrl: string;
   authMode: ConnectionAuthMode;
+  config: ServiceConnectionConfig;
   enabled: boolean;
   pollIntervalSec: number;
   hasCredentials: ServiceCredentialSummary;
@@ -43,7 +79,7 @@ export interface ServiceConnection {
 }
 
 // ---------------------------------------------------------------------------
-// Normalized LuyCA & NekOps Snapshots
+// Phase 2 Snapshots: LuyCA & NekOps
 // ---------------------------------------------------------------------------
 
 export interface LuycaCaSummary {
@@ -207,10 +243,162 @@ export interface NekopsSnapshot {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Phase 3 Snapshots: Metapi, GitHub, Cloudflare & Custom HTTP
+// ---------------------------------------------------------------------------
+
+export interface MetapiSiteSummary {
+  id: number;
+  name: string;
+  platform: string;
+  status: string;
+  requests: number;
+  successRate: number | null;
+  cost: number;
+  tokens: number;
+  activeAccounts: number;
+  readyChannels: number;
+  coolingChannels: number;
+}
+
+export interface MetapiRouteSummary {
+  id: number;
+  modelPattern: string;
+  displayName: string | null;
+  routingStrategy: string;
+  enabled: boolean;
+  channelCount: number;
+  enabledChannelCount: number;
+  siteNames: string[];
+}
+
+export interface MetapiAccountSummary {
+  id: number;
+  name: string;
+  siteName: string;
+  status: string;
+  balance: number | null;
+}
+
+export interface MetapiSnapshot {
+  connectionId: Id;
+  connectionName: string;
+  browserUrl: string;
+  fetchedAt: string;
+  window24h: {
+    requests: number;
+    success: number;
+    failed: number;
+    successRate: number | null;
+    tokens: number;
+    costUsd: number;
+    avgLatencyMs: number | null;
+    avgFirstByteMs: number | null;
+    liveQps: number;
+  };
+  timeline: {
+    from: string;
+    requests: number;
+    failed: number;
+    tokens: number;
+  }[];
+  sites: MetapiSiteSummary[];
+  routes: MetapiRouteSummary[];
+  accounts: MetapiAccountSummary[];
+  coolingChannelsTotal: number;
+}
+
+export interface GithubPrItem {
+  id: number;
+  number: number;
+  title: string;
+  repoFullName: string;
+  htmlUrl: string;
+  author: string;
+  updatedAt: string;
+  draft: boolean;
+}
+
+export interface GithubIssueItem {
+  id: number;
+  number: number;
+  title: string;
+  repoFullName: string;
+  htmlUrl: string;
+  updatedAt: string;
+}
+
+export interface GithubRepoStatus {
+  fullName: string;
+  htmlUrl: string;
+  defaultBranch: string;
+  openIssuesCount: number;
+  pushedAt: string | null;
+  ciStatus: 'success' | 'failure' | 'in_progress' | 'unknown';
+  ciWorkflowName: string | null;
+  ciUrl: string | null;
+}
+
+export interface GithubSnapshot {
+  connectionId: Id;
+  connectionName: string;
+  browserUrl: string;
+  fetchedAt: string;
+  username: string;
+  reviewRequestedPrs: GithubPrItem[];
+  authoredPrs: GithubPrItem[];
+  assignedIssues: GithubIssueItem[];
+  repos: GithubRepoStatus[];
+}
+
+export interface CloudflareZoneSummary {
+  id: string;
+  name: string;
+  status: string;
+  planName: string;
+}
+
+export interface CloudflareSnapshot {
+  connectionId: Id;
+  connectionName: string;
+  browserUrl: string;
+  fetchedAt: string;
+  zonesCount: number;
+  activeZonesCount: number;
+  zones: CloudflareZoneSummary[];
+  traffic24h: {
+    requests: number;
+    bytes: number;
+    cachedBytes: number;
+    cacheHitPercent: number | null;
+    threats: number;
+  } | null;
+}
+
+export interface CustomHttpEvaluatedMetric {
+  label: string;
+  path: string;
+  value: string;
+  unit?: string;
+}
+
+export interface CustomHttpSnapshot {
+  connectionId: Id;
+  connectionName: string;
+  browserUrl: string;
+  fetchedAt: string;
+  httpStatus: number;
+  metrics: CustomHttpEvaluatedMetric[];
+}
+
 export interface IntegrationsOverview {
   connections: ServiceConnection[];
   luyca: LuycaSnapshot | null;
   nekops: NekopsSnapshot | null;
+  metapi: MetapiSnapshot | null;
+  github: GithubSnapshot | null;
+  cloudflare: CloudflareSnapshot | null;
+  customHttp: Record<Id, CustomHttpSnapshot>;
   unreadInboxCount: number;
 }
 
@@ -218,11 +406,21 @@ export interface IntegrationsOverview {
 // Unified Inbox & Indexed Resources
 // ---------------------------------------------------------------------------
 
-export const INBOX_SOURCES = ['luyca', 'nekops', 'todos', 'system'] as const;
+export const INBOX_SOURCES = [
+  'luyca',
+  'nekops',
+  'metapi',
+  'github',
+  'cloudflare',
+  'todos',
+  'system',
+] as const;
 export type InboxSource = typeof INBOX_SOURCES[number];
 
 export const INBOX_SEVERITIES = ['critical', 'warning', 'info', 'resolved'] as const;
 export type InboxSeverity = typeof INBOX_SEVERITIES[number];
+
+export type HubTargetView = 'hub-ca' | 'hub-ops' | 'hub-ai' | 'hub-dev' | 'todos';
 
 export interface InboxItem {
   id: Id;
@@ -232,7 +430,7 @@ export interface InboxItem {
   title: string;
   summary: string;
   targetUrl: string | null;
-  targetView: 'hub-ca' | 'hub-ops' | 'todos' | null;
+  targetView: HubTargetView | null;
   read: boolean;
   readAt: string | null;
   archived: boolean;
@@ -262,32 +460,91 @@ export interface InboxQuery {
 
 export interface IndexedResourceItem {
   id: string;
-  source: 'luyca' | 'nekops';
-  resourceType: 'node' | 'cert' | 'identity' | 'asset' | 'monitor';
+  source: 'luyca' | 'nekops' | 'metapi' | 'github' | 'cloudflare';
+  resourceType: 'node' | 'cert' | 'identity' | 'asset' | 'monitor' | 'model' | 'repo' | 'pr' | 'zone';
   title: string;
   subtitle: string;
   targetUrl: string | null;
-  targetView: 'hub-ca' | 'hub-ops';
+  targetView: 'hub-ca' | 'hub-ops' | 'hub-ai' | 'hub-dev';
 }
 
 // ---------------------------------------------------------------------------
-// Validation Schemas
+// Validation Schemas & SSRF Guard
 // ---------------------------------------------------------------------------
+
+const BLOCKED_SSRF_HOSTS = new Set([
+  '0.0.0.0',
+  '[::]',
+  '[::ffff:0:0]',
+  '169.254.169.254',
+  '100.100.100.200',
+  '[::ffff:6464:64c8]',
+  'metadata.google.internal',
+  'metadata.goog',
+  'instance-data',
+  '[fd00:ec2::254]',
+]);
+
+export function assertSafeConnectorUrl(rawUrl: string): string {
+  const normalized = normalizeUrl(rawUrl).url.replace(/\/+$/, '');
+  const parsed = new URL(normalized);
+  if (parsed.username || parsed.password) {
+    throw new Error('安全策略拦截：禁止在连接器地址中内嵌明文账号或密码，请使用加密凭据区域');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    BLOCKED_SSRF_HOSTS.has(host) ||
+    host.startsWith('169.254.') ||
+    host.startsWith('[fe80:') ||
+    host.startsWith('[::ffff:a9fe:')
+  ) {
+    throw new Error('安全策略拦截：禁止将连接器指向云厂商链路本地元数据或未指定监听地址');
+  }
+  return normalized;
+}
 
 const httpUrlField = z.string().transform((val, ctx) => {
   try {
-    return normalizeUrl(val).url.replace(/\/+$/, '');
+    return assertSafeConnectorUrl(val);
   } catch (err) {
     ctx.addIssue({
       code: 'custom',
-      message: err instanceof Error ? err.message : '请输入有效的 HTTP/HTTPS 地址',
+      message: err instanceof Error ? err.message : '请输入安全有效的 HTTP/HTTPS 地址',
     });
     return z.NEVER;
   }
 });
 
+export const customHttpMetricFieldSchema = z.strictObject({
+  label: textSchema(32, true, 1),
+  path: z
+    .string()
+    .trim()
+    .regex(/^[A-Za-z0-9_.-]{1,120}$/, 'JSON 字段路径仅允许字母、数字、点号、下划线或短横线'),
+  unit: textSchema(16, true).optional(),
+});
+
+export const serviceConnectionConfigSchema = z.strictObject({
+  repos: z
+    .array(
+      z
+        .string()
+        .trim()
+        .regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/, '仓库格式应为 owner/repo'),
+    )
+    .max(30)
+    .optional(),
+  customMetrics: z.array(customHttpMetricFieldSchema).max(6).optional(),
+});
+
 export const serviceCredentialsInputSchema = z.strictObject({
   bearerToken: textSchema(4_096, true).optional(),
+  headerName: z
+    .string()
+    .trim()
+    .regex(/^[A-Za-z0-9-]{1,64}$/, '自定义请求头名称不合法')
+    .optional(),
+  headerValue: textSchema(4_096, true).optional(),
   clientCertPem: textSchema(65_536, true).optional(),
   clientKeyPem: textSchema(65_536, true).optional(),
   caCertPem: textSchema(65_536, true).optional(),
@@ -295,11 +552,13 @@ export const serviceCredentialsInputSchema = z.strictObject({
 
 export const saveServiceConnectionSchema = z.strictObject({
   operationId: operationIdSchema,
+  id: idSchema.optional(),
   provider: z.enum(SERVICE_PROVIDERS),
   name: textSchema(40, true, 1),
   baseUrl: httpUrlField,
   browserUrl: httpUrlField.optional(),
   authMode: z.enum(CONNECTION_AUTH_MODES).default('none'),
+  config: serviceConnectionConfigSchema.default(() => ({})),
   enabled: z.boolean().default(true),
   pollIntervalSec: z.number().int().min(30).max(86_400).default(120),
   credentials: serviceCredentialsInputSchema.optional(),
@@ -365,7 +624,14 @@ export const nekopsRenewAssetSchema = z.strictObject({
 
 export const inboxActionSchema = z.strictObject({
   operationId: operationIdSchema,
-  action: z.enum(['mark_read', 'mark_unread', 'archive', 'unarchive', 'mark_all_read', 'archive_resolved']),
+  action: z.enum([
+    'mark_read',
+    'mark_unread',
+    'archive',
+    'unarchive',
+    'mark_all_read',
+    'archive_resolved',
+  ]),
   ids: z.array(z.string().min(1).max(64)).max(200).optional(),
 });
 export type InboxActionInput = z.infer<typeof inboxActionSchema>;

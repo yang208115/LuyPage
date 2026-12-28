@@ -3,13 +3,16 @@ import {
   Calendar,
   CheckSquare,
   Clock,
+  Cloud,
   CloudSun,
   Code2,
   CreditCard,
   Folder,
+  GitPullRequest,
   HardDrive,
   Home,
   Layers,
+  Network,
   Search,
   Server,
   Shield,
@@ -18,6 +21,7 @@ import {
   Star,
   StickyNote,
   Terminal,
+  Webhook,
   type LucideIcon,
 } from 'lucide-react';
 import {
@@ -27,9 +31,16 @@ import {
   type WorkspaceTemplate,
 } from '@luypage/contracts';
 
+export type WidgetCategory =
+  | '基础组件'
+  | '个人效率'
+  | '基础设施'
+  | '研发与 AI'
+  | '自定义扩展';
+
 export interface WidgetCatalogEntry {
   type: WidgetType;
-  category: '基础组件' | '个人效率' | '基础设施';
+  category: WidgetCategory;
   title: string;
   description: string;
   icon: LucideIcon;
@@ -133,6 +144,46 @@ export const WIDGET_CATALOG: readonly WidgetCatalogEntry[] = [
     icon: CreditCard,
     singleton: true,
   },
+  {
+    type: 'cloudflare.overview',
+    category: '基础设施',
+    title: 'Cloudflare 域名与流量',
+    description: '汇总托管域名活跃度、24h 请求量、带宽吞吐、缓存命中率与安全拦截数',
+    icon: Cloud,
+    singleton: true,
+  },
+  {
+    type: 'metapi.usage',
+    category: '研发与 AI',
+    title: 'Metapi AI 网关用量',
+    description: '实时展示 24h 模型账单、请求与 Token 趋势、首字 TTFT 及冷却渠道告警',
+    icon: Bot,
+    singleton: true,
+  },
+  {
+    type: 'github.activity',
+    category: '研发与 AI',
+    title: 'GitHub 研发动态',
+    description: '聚合待我审查的 PR、名下活跃 Issue 与重点仓库 GitHub Actions 构建状态',
+    icon: GitPullRequest,
+    singleton: true,
+  },
+  {
+    type: 'custom.shortcut-group',
+    category: '自定义扩展',
+    title: '内外网智能快捷入口组',
+    description: '为 PVE、iStoreOS、NAS、l2y 等自建服务登记双地址，桌面一键切换内网 IP / 公网域名（可多实例）',
+    icon: Network,
+    singleton: false,
+  },
+  {
+    type: 'custom.http-metric',
+    category: '自定义扩展',
+    title: '通用 HTTP/JSON 状态卡',
+    description: '绑定任意自定义 JSON 状态连接器，零代码提取并展示最多 6 项核心指标（可多实例）',
+    icon: Webhook,
+    singleton: false,
+  },
 ] as const;
 
 export function isSingletonWidget(type: WidgetType): boolean {
@@ -166,19 +217,19 @@ export const WORKSPACE_TEMPLATE_OPTIONS: readonly {
     value: 'ops',
     name: '运维',
     icon: 'server',
-    description: '时钟、高优运维待办巡检、置顶排障笔记与运维常用入口',
+    description: '服务器集群、LuyCA 证书、资产续费提醒、高优运维巡检与排障笔记',
   },
   {
     value: 'dev',
     name: '开发',
     icon: 'code',
-    description: '开发任务清单、技术草稿备忘与常用研发站点',
+    description: 'GitHub 研发动态与 CI、开发任务清单、技术草稿备忘与常用研发站点',
   },
   {
     value: 'ai',
     name: 'AI',
     icon: 'bot',
-    description: 'AI 平台常用入口与 Prompt / 模型配置笔记',
+    description: 'Metapi AI 网关消费统计、AI 平台常用入口与 Prompt / 模型配置笔记',
   },
   {
     value: 'blank',

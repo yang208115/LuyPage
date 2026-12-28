@@ -54,6 +54,8 @@ const MIME_TYPES: Record<string, string> = {
   '.txt': 'text/plain; charset=utf-8',
 };
 
+const MAX_POLL_RESPONSE_BYTES = 2 * 1024 * 1024;
+
 function fetchTextWithCa(urlStr: string, caPem?: string | Buffer): Promise<string> {
   return new Promise((resolve, reject) => {
     const parsed = new URL(urlStr);
@@ -71,7 +73,15 @@ function fetchTextWithCa(urlStr: string, caPem?: string | Buffer): Promise<strin
           return;
         }
         const chunks: Buffer[] = [];
-        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        let totalBytes = 0;
+        res.on('data', (chunk: Buffer) => {
+          totalBytes += chunk.length;
+          if (totalBytes > MAX_POLL_RESPONSE_BYTES) {
+            req.destroy(new Error('Revocation poll response exceeded 2 MiB safety cap'));
+            return;
+          }
+          chunks.push(chunk);
+        });
         res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
       },
     );
@@ -142,7 +152,7 @@ export async function startLuyPageNodeServer(
   // Static SPA asset hosting for production self-hosted VPS deployment
   const staticRoot = path.resolve(config.staticDir);
   if (existsSync(staticRoot)) {
-    app.get('*', c => {
+    app.on(['GET', 'HEAD'], '*', c => {
       if (c.req.path.startsWith('/api/')) {
         return c.notFound();
       }
@@ -155,7 +165,7 @@ export async function startLuyPageNodeServer(
       let fileToServe = candidate;
       let isImmutableAsset = c.req.path.startsWith('/assets/');
       if (!existsSync(fileToServe) || !statSync(fileToServe).isFile()) {
-        // SPA fallback for client-side routes (/w/ops, /todos, etc.)
+        // SPA fallback for client-side routes
         if (path.extname(relative) !== '') {
           return c.text('Not Found', 404);
         }
@@ -168,13 +178,15 @@ export async function startLuyPageNodeServer(
 
       const ext = path.extname(fileToServe).toLowerCase();
       const contentType = MIME_TYPES[ext] ?? 'application/octet-stream';
-      const body = readFileSync(fileToServe);
+      const body = c.req.method === 'HEAD' ? null : readFileSync(fileToServe);
       return new Response(body, {
         status: 200,
         headers: {
           'Content-Type': contentType,
           'Cache-Control': isImmutableAsset ? 'public, max-age=31536000, immutable' : 'no-cache',
           'X-Content-Type-Options': 'nosniff',
+          'X-Frame-Options': 'DENY',
+          'Referrer-Policy': 'no-referrer',
         },
       });
     });

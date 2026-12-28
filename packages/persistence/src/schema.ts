@@ -1,6 +1,6 @@
 import { desc, sql } from 'drizzle-orm';
 import { check, foreignKey, index, integer, primaryKey, sqliteTable, text, unique } from 'drizzle-orm/sqlite-core';
-import { DEFAULT_PREFERENCES, DEFAULT_HOMEPAGE_PREFERENCES, DEFAULT_HOMEPAGE_LAYOUT, DEFAULT_WORKSPACE_LAYOUT, type ConnectionAuthMode, type ConnectionStatus, type HomepageLayout, type InboxSeverity, type InboxSource, type LayoutPreferences, type HomepagePreferences, type ServiceCredentialSummary, type ServiceProvider, type TodoPriority, type WorkspaceIconKey, type WorkspaceLayout, type WorkspaceTemplate } from '@luypage/contracts';
+import { DEFAULT_PREFERENCES, DEFAULT_HOMEPAGE_PREFERENCES, DEFAULT_HOMEPAGE_LAYOUT, DEFAULT_WORKSPACE_LAYOUT, type ConnectionAuthMode, type ConnectionStatus, type HomepageLayout, type HubTargetView, type InboxSeverity, type InboxSource, type IndexedResourceItem, type LayoutPreferences, type HomepagePreferences, type ServiceConnectionConfig, type ServiceCredentialSummary, type ServiceProvider, type TodoPriority, type WorkspaceIconKey, type WorkspaceLayout, type WorkspaceTemplate } from '@luypage/contracts';
 
 export const users = sqliteTable('users', {
   id: text('id').primaryKey(), createdAt: text('created_at').notNull(),
@@ -145,6 +145,7 @@ export const serviceConnections = sqliteTable('service_connections', {
   baseUrl: text('base_url').notNull(),
   browserUrl: text('browser_url').notNull(),
   authMode: text('auth_mode').$type<ConnectionAuthMode>().notNull().default('none'),
+  configJson: text('config_json', { mode: 'json' }).$type<ServiceConnectionConfig>().notNull().default({}),
   encryptedCredentials: text('encrypted_credentials'),
   credentialFlagsJson: text('credential_flags_json', { mode: 'json' }).$type<ServiceCredentialSummary>().notNull(),
   enabled: integer('enabled', { mode: 'boolean' }).notNull().default(true),
@@ -157,17 +158,17 @@ export const serviceConnections = sqliteTable('service_connections', {
   version: integer('version').notNull().default(1),
 }, t => [
   primaryKey({ columns: [t.ownerId, t.id] }),
-  unique().on(t.ownerId, t.provider),
+  index('service_connections_provider').on(t.ownerId, t.provider, t.id),
 ]);
 
 export const serviceSnapshots = sqliteTable('service_snapshots', {
   ownerId: text('owner_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
-  provider: text('provider').$type<ServiceProvider>().notNull(),
   connectionId: text('connection_id').notNull(),
+  provider: text('provider').$type<ServiceProvider>().notNull(),
   payloadJson: text('payload_json').notNull(),
   fetchedAt: text('fetched_at').notNull(),
 }, t => [
-  primaryKey({ columns: [t.ownerId, t.provider] }),
+  primaryKey({ columns: [t.ownerId, t.connectionId] }),
   foreignKey({ columns: [t.ownerId, t.connectionId], foreignColumns: [serviceConnections.ownerId, serviceConnections.id] }).onDelete('cascade'),
 ]);
 
@@ -180,7 +181,7 @@ export const inboxItems = sqliteTable('inbox_items', {
   title: text('title').notNull(),
   summary: text('summary').notNull(),
   targetUrl: text('target_url'),
-  targetView: text('target_view').$type<'hub-ca' | 'hub-ops' | 'todos'>(),
+  targetView: text('target_view').$type<HubTargetView>(),
   readAt: text('read_at'),
   archivedAt: text('archived_at'),
   firstSeenAt: text('first_seen_at').notNull(),
@@ -194,13 +195,13 @@ export const inboxItems = sqliteTable('inbox_items', {
 export const resourceIndex = sqliteTable('resource_index', {
   ownerId: text('owner_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
   id: text('id').notNull(),
-  source: text('source').$type<'luyca' | 'nekops'>().notNull(),
-  resourceType: text('resource_type').$type<'node' | 'cert' | 'identity' | 'asset' | 'monitor'>().notNull(),
+  source: text('source').$type<IndexedResourceItem['source']>().notNull(),
+  resourceType: text('resource_type').$type<IndexedResourceItem['resourceType']>().notNull(),
   title: text('title').notNull(),
   subtitle: text('subtitle').notNull(),
   searchKey: text('search_key').notNull(),
   targetUrl: text('target_url'),
-  targetView: text('target_view').$type<'hub-ca' | 'hub-ops'>().notNull(),
+  targetView: text('target_view').$type<IndexedResourceItem['targetView']>().notNull(),
   updatedAt: text('updated_at').notNull(),
 }, t => [
   primaryKey({ columns: [t.ownerId, t.id] }),
