@@ -11,12 +11,14 @@ services:
       - ./certs/server.key:/certs/server.key:ro
       - ./certs/luy-identity-ca.pem:/certs/luy-identity-ca.pem:ro
       - ./certs/luy-tls-root-ca.crt:/certs/luy-tls-root-ca.crt:ro
+      - ./certs/extra-ca-bundle.pem:/certs/extra-ca-bundle.pem:ro
       - ./certs/workload.crt:/certs/workload.crt:ro
       - ./certs/workload.key:/certs/workload.key:ro
     extra_hosts:
       - "ca.int.lyuy.top:192.168.123.2"
     environment:
       NODE_ENV: production
+      NODE_EXTRA_CA_CERTS: /certs/extra-ca-bundle.pem
       LUYPAGE_AUTH_MODE: mtls
       LUYPAGE_HOST: 0.0.0.0
       LUYPAGE_PORT: "5890"
@@ -34,7 +36,7 @@ services:
       LUYPAGE_WORKLOAD_IDENTITY_ID: ${LUYPAGE_WORKLOAD_IDENTITY_ID:?LUYPAGE_WORKLOAD_IDENTITY_ID is required}
       LUYPAGE_WORKLOAD_CERT_PATH: /certs/workload.crt
       LUYPAGE_WORKLOAD_KEY_PATH: /certs/workload.key
-      LUYPAGE_WORKLOAD_CA_PATH: /certs/luy-tls-root-ca.crt
+      LUYPAGE_WORKLOAD_CA_PATH: /certs/extra-ca-bundle.pem
       LUYCA_TRUST_DOMAIN: ${LUYCA_TRUST_DOMAIN:-luyca.internal}
       LUYCA_REVOCATION_PUBKEY: ${LUYCA_REVOCATION_PUBKEY:?LUYCA_REVOCATION_PUBKEY is required}
       LUYCA_WEBHOOK_TOKEN: ${LUYCA_WEBHOOK_TOKEN:?LUYCA_WEBHOOK_TOKEN is required}
