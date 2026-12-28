@@ -351,6 +351,68 @@ export async function decryptSecretText(
   }
 }
 
+export interface VaultPreflightCheckResult {
+  checkedConnections: number;
+  checkedAiSettings: number;
+}
+
+/**
+ * Strictly READ-ONLY startup preflight check (P0-#20):
+ * Verifies every existing ciphertext in `service_connections` and `ai_settings` can be decrypted
+ * using `(masterSecret, previousMasterSecret)` BEFORE any rotation or policy scrubber runs.
+ * Never modifies or deletes any row on failure, preventing accidental master-key misconfiguration
+ * from destroying valid stored credentials, snapshots, or search indexes.
+ */
+export async function verifyVaultDecryptableReadOnly(
+  db: D1Database,
+  masterSecret: string,
+  previousMasterSecret?: string,
+  allowLocalDevKey = false,
+): Promise<VaultPreflightCheckResult> {
+  const validMaster = assertStrongMasterKey(masterSecret, allowLocalDevKey);
+  const failedTargets: string[] = [];
+
+  const connRows = await db
+    .prepare(
+      'SELECT owner_id, id, encrypted_credentials FROM service_connections WHERE encrypted_credentials IS NOT NULL',
+    )
+    .all<{ owner_id: string; id: string; encrypted_credentials: string }>();
+
+  for (const row of connRows.results) {
+    try {
+      await decryptCredentials(row.encrypted_credentials, validMaster, previousMasterSecret);
+    } catch {
+      failedTargets.push(`service_connections:${row.id}`);
+    }
+  }
+
+  const aiRows = await db
+    .prepare("SELECT owner_id, api_key FROM ai_settings WHERE api_key != ''")
+    .all<{ owner_id: string; api_key: string }>();
+
+  for (const row of aiRows.results) {
+    if (!isEncryptedSecretText(row.api_key)) continue;
+    try {
+      await decryptSecretText(row.api_key, validMaster, previousMasterSecret);
+    } catch {
+      failedTargets.push(`ai_settings:${row.owner_id}`);
+    }
+  }
+
+  if (failedTargets.length > 0) {
+    throw new AppError(
+      'VAULT_MASTER_KEY_MISMATCH',
+      `启动只读密钥预检失败：当前 LUYPAGE_MASTER_KEY（及 LUYPAGE_PREVIOUS_MASTER_KEY）无法解密既有凭据 [${failedTargets.join(', ')}]。已拒绝启动并完整保留原密文、快照与搜索索引；请恢复原主密钥，或在密钥轮换时同时配置 LUYPAGE_PREVIOUS_MASTER_KEY。`,
+      503,
+    );
+  }
+
+  return {
+    checkedConnections: connRows.results.length,
+    checkedAiSettings: aiRows.results.length,
+  };
+}
+
 export interface VaultRotationReport {
   rotatedConnections: number;
   rotatedAiSettings: number;

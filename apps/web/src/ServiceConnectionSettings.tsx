@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Bot,
   CheckCircle2,
@@ -101,34 +101,54 @@ const SINGLETON_PROVIDER_META: Record<
 
 /**
  * Client-side zero-leakage preflight check executed in the browser BEFORE any HTTP request
- * is dispatched to `/api/integrations/connections`. If a user accidentally selects an `admin`,
- * `personal`, `device`, CA, expired, wrong-workload, or mismatched private key, this throws locally
- * so the private key is cleared in browser memory and NEVER transmitted to the VPS.
+ * is dispatched to `/api/integrations/connections` (P0-#01).
+ *
+ * Fail-closed rules:
+ * - If overview policy is still loading, failed (e.g. 503), or lacks BOTH `expectedTrustDomain` and
+ *   `expectedIdentityId`, manual client certificate/private-key upload is UNCONDITIONALLY BLOCKED
+ *   so an unpinned workload or high-privilege private key can NEVER be sent over the network.
  */
 export async function preflightConnectorCredentialsBeforeUpload(
   authMode: ConnectionAuthMode,
   credentials: ServiceCredentialsInput,
   workloadPolicy?: WorkloadPolicySummary,
   hasExistingSavedClientCert = false,
+  overviewReady = true,
 ): Promise<void> {
   const hasCert = Boolean(credentials.clientCertPem?.trim());
   const hasKey = Boolean(credentials.clientKeyPem?.trim());
 
   if (authMode !== 'mtls_cert') {
     if (hasCert || hasKey) {
-      throw new Error('当前认证模式无需上传客户端证书或私钥，已自动拦截私钥发送。');
+      throw new Error('当前认证模式无需上传客户端证书或私钥，已自动清空私钥并拦截发送。');
     }
-    if (authMode === 'mtls_workload' && workloadPolicy && !workloadPolicy.hasServerMountedCert) {
-      throw new Error(
-        '服务端尚未挂载专用只读 workload 证书（LUYPAGE_WORKLOAD_CERT_PATH），请先在 VPS 挂载证书或改用其他模式。',
-      );
+    if (authMode === 'mtls_workload') {
+      if (!overviewReady || !workloadPolicy) {
+        throw new Error('尚未从服务端加载到受控 workload 挂载状态，请刷新概览后再保存。');
+      }
+      if (!workloadPolicy.hasServerMountedCert) {
+        throw new Error(
+          '服务端尚未挂载专用只读 workload 证书（LUYPAGE_WORKLOAD_CERT_PATH），请先在 VPS 挂载证书或改用其他模式。',
+        );
+      }
     }
     return;
   }
 
+  // Always validate any pasted cert first (immediately catches admin/personal/CA/expired/missing-KeyUsage)
+  // and THEN enforce trusted server policy presence + exact trustDomain & identityId binding!
+  const pinnedDomain = workloadPolicy?.expectedTrustDomain?.trim() || '';
+  const pinnedId = workloadPolicy?.expectedIdentityId?.trim() || '';
+  const hasTrustedPinnedPolicy = overviewReady && Boolean(pinnedDomain && pinnedId);
+
   if (!hasCert && !hasKey) {
     if (!hasExistingSavedClientCert) {
-      throw new Error('请同时粘贴专用只读 workload 客户端证书与配套私钥 PEM（或改用服务端受控挂载模式）。');
+      throw new Error('请同时粘贴专用只读 workload 客户端证书与配套私钥 PEM（优先推荐使用服务端受控挂载模式）。');
+    }
+    if (!hasTrustedPinnedPolicy) {
+      throw new Error(
+        '当前无法获取服务端可信 workload 身份绑定策略（概览加载失败或未配置唯一身份 ID），已禁止提交 mTLS 变更。',
+      );
     }
     return;
   }
@@ -137,15 +157,26 @@ export async function preflightConnectorCredentialsBeforeUpload(
     throw new Error('客户端证书与客户端私钥必须成对完整填写，禁止单独发送单边材料。');
   }
 
+  if (!hasTrustedPinnedPolicy) {
+    // Still run basic role check to provide accurate reason if admin/personal was pasted, then always throw!
+    await verifyWorkloadClientCredentials({
+      clientCertPem: credentials.clientCertPem,
+      clientKeyPem: credentials.clientKeyPem,
+    });
+    throw new Error(
+      '尚未加载到服务端可信专用 workload 身份策略（信任域与 LUYPAGE_WORKLOAD_IDENTITY_ID 必须齐全），无法确认该证书归属当前实例，已清空私钥并停止提交。',
+    );
+  }
+
   await verifyWorkloadClientCredentials(
     {
       clientCertPem: credentials.clientCertPem,
       clientKeyPem: credentials.clientKeyPem,
     },
     {
-      expectedTrustDomain: workloadPolicy?.expectedTrustDomain ?? undefined,
-      expectedIdentityId: workloadPolicy?.expectedIdentityId ?? undefined,
-      requirePinnedIdentity: workloadPolicy?.requirePinnedIdentity ?? false,
+      expectedTrustDomain: pinnedDomain,
+      expectedIdentityId: pinnedId,
+      requirePinnedIdentity: true,
     },
   );
 }
@@ -154,11 +185,13 @@ function ProviderConnectorForm({
   provider,
   existing,
   workloadPolicy,
+  overviewReady,
   onSaved,
 }: {
   provider: SingletonProvider;
   existing: ServiceConnection | undefined;
   workloadPolicy?: WorkloadPolicySummary;
+  overviewReady: boolean;
   onSaved: (msg: string) => void;
 }) {
   const meta = SINGLETON_PROVIDER_META[provider];
@@ -186,6 +219,13 @@ function ProviderConnectorForm({
   const [caCertPem, setCaCertPem] = useState('');
   const [showCredFields, setShowCredFields] = useState(!existing);
   const [localPreflightError, setLocalPreflightError] = useState<Error | null>(null);
+
+  // If overview fails while a private key was pasted into memory, purge the private key immediately
+  useEffect(() => {
+    if (!overviewReady && clientKeyPem) {
+      setClientKeyPem('');
+    }
+  }, [overviewReady, clientKeyPem]);
 
   function invalidateAll() {
     void client.invalidateQueries({ queryKey: ['private', session.user.id, 'integrations'] });
@@ -227,6 +267,7 @@ function ProviderConnectorForm({
         },
         workloadPolicy,
         Boolean(existing?.authMode === 'mtls_cert' && existing.hasCredentials.clientCert),
+        overviewReady,
       );
     } catch (err) {
       setClientKeyPem('');
@@ -927,6 +968,7 @@ export function ServiceConnectionSettings({
             provider={provider}
             existing={existing}
             workloadPolicy={overview.data?.workloadPolicy}
+            overviewReady={!overview.isPending && !overview.isError && Boolean(overview.data)}
             onSaved={onNotify}
           />
         );

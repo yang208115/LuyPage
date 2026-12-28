@@ -67,15 +67,23 @@ function resolveTransport(c: Context<AppEnv>) {
   const custom = c.get('connectorTransport');
   if (custom) return custom;
   const envRecord = c.env as unknown as Record<string, unknown>;
-  const rawAllowlist =
+  const rawPrivateAllowlist =
     typeof envRecord.LUYPAGE_ALLOWED_PRIVATE_HOSTS === 'string'
       ? envRecord.LUYPAGE_ALLOWED_PRIVATE_HOSTS
       : undefined;
-  const allowedPrivateHosts = c.get('isLocal')
-    ? ['127.0.0.1', 'localhost', '::1', ...parseHostAllowlist(rawAllowlist)]
-    : parseHostAllowlist(rawAllowlist);
+  const rawConnectorAllowlist =
+    typeof envRecord.LUYPAGE_ALLOWED_CONNECTOR_HOSTS === 'string'
+      ? envRecord.LUYPAGE_ALLOWED_CONNECTOR_HOSTS
+      : undefined;
+  const configuredHosts = [
+    ...parseHostAllowlist(rawConnectorAllowlist),
+    ...parseHostAllowlist(rawPrivateAllowlist),
+  ];
+  const allowedHosts = c.get('isLocal')
+    ? ['127.0.0.1', 'localhost', '::1', ...configuredHosts]
+    : configuredHosts;
   return createFetchConnectorTransport({
-    allowedPrivateHosts,
+    allowedHosts,
     allowPrivateHttp: c.get('isLocal'),
   });
 }

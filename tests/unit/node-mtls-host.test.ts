@@ -21,7 +21,10 @@ import {
   RevocationGuard,
   type RevocationSnapshot,
 } from '../../apps/api/src/node/luyca-guard';
-import { nodeHttpsConnectorTransport } from '../../apps/api/src/node/mtls-transport';
+import {
+  createNodeHttpsConnectorTransport,
+  nodeHttpsConnectorTransport,
+} from '../../apps/api/src/node/mtls-transport';
 import { startLuyPageNodeServer, type RunningLuyPageNodeServer } from '../../apps/api/src/node/server';
 import { SqliteD1Database } from '../../apps/api/src/node/sqlite-d1';
 
@@ -544,15 +547,18 @@ describe('VPS Node.js native LuyCA SPIFFE mTLS + local SQLite WAL host', () => {
     await new Promise<void>(r => brokenServer.listen(0, '127.0.0.1', () => r()));
     const brokenPort = (brokenServer.address() as { port: number }).port;
 
+    const loopbackAllowedTransport = createNodeHttpsConnectorTransport({
+      allowedPrivateHosts: ['127.0.0.1'],
+    });
     const startedAt = Date.now();
     await expect(
-      nodeHttpsConnectorTransport({
+      loopbackAllowedTransport({
         url: `http://127.0.0.1:${brokenPort}/stats`,
         provider: 'custom_http',
         authMode: 'none',
         timeoutMs: 300,
       }),
-    ).rejects.toThrow();
+    ).rejects.toThrow(/意外断开|中断|不完整/);
     expect(Date.now() - startedAt).toBeLessThan(400);
     await new Promise<void>(r => brokenServer.close(() => r()));
 

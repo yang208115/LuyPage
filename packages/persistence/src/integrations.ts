@@ -1,6 +1,7 @@
 import {
   AppError,
   assertSafeConnectorUrl,
+  FIXED_PROVIDER_HOSTS,
   isPrivateOrLoopbackHost,
   isValidIsoDate,
   matchesAllowedPrivateTarget,
@@ -131,9 +132,11 @@ async function readBoundedResponseText(res: Response, maxBytes: number): Promise
 
 export interface FetchConnectorTransportOptions {
   /**
-   * Explicit private/internal host or CIDR allowlist for runtimes without connect-time DNS IP pinning.
-   * When omitted on Fetch/Workers runtime, only public HTTPS endpoints are reachable.
+   * Explicit outbound host/IP/CIDR allowlist for runtimes without connect-time DNS IP pinning (P1-07).
+   * Fixed official endpoints (`api.github.com`, `api.cloudflare.com`) are permitted over HTTPS;
+   * all other custom or private destinations MUST match `allowedHosts` (or `allowedPrivateHosts`).
    */
+  allowedHosts?: readonly string[];
   allowedPrivateHosts?: readonly string[];
   allowPrivateHttp?: boolean;
 }
@@ -157,32 +160,37 @@ export function createFetchConnectorTransport(
     }
 
     const parsed = new URL(safeUrl);
-    const isPrivateHost = isPrivateOrLoopbackHost(parsed.hostname);
-    if (isPrivateHost) {
+    const fixedOfficialHost = req.provider ? FIXED_PROVIDER_HOSTS[req.provider] : undefined;
+    const isFixedOfficialTarget =
+      Boolean(fixedOfficialHost) &&
+      parsed.protocol === 'https:' &&
+      parsed.hostname.toLowerCase() === fixedOfficialHost;
+
+    if (!isFixedOfficialTarget) {
+      const combinedAllowlist = [
+        ...(options.allowedHosts ?? []),
+        ...(options.allowedPrivateHosts ?? []),
+      ];
+      const isPrivateHost = isPrivateOrLoopbackHost(parsed.hostname);
       if (
-        !options.allowedPrivateHosts ||
-        options.allowedPrivateHosts.length === 0 ||
-        !matchesAllowedPrivateTarget(parsed.hostname, null, options.allowedPrivateHosts)
+        combinedAllowlist.length === 0 ||
+        !matchesAllowedPrivateTarget(parsed.hostname, null, combinedAllowlist)
       ) {
         throw new AppError(
           'CONNECTOR_TARGET_FORBIDDEN',
-          `Fetch 运行时不支持解析级地址锁定，已默认拦截内网或回环目标 (${parsed.hostname})；请迁移至自有 VPS Node 宿主或显式配置受控出口白名单。`,
+          isPrivateHost
+            ? `Fetch 运行时不支持解析级地址锁定，已默认拦截内网或回环目标 (${parsed.hostname})；请迁移至自有 VPS Node 宿主或显式配置受控出口白名单。`
+            : `Fetch 运行时无法锁定 DNS 解析地址，仅允许连接固定官方端点或 LUYPAGE_ALLOWED_CONNECTOR_HOSTS 白名单内的受控域名 (${parsed.hostname})。`,
           403,
         );
       }
-      if (parsed.protocol !== 'https:' && !options.allowPrivateHttp) {
+      if (parsed.protocol !== 'https:' && !(isPrivateHost && options.allowPrivateHttp)) {
         throw new AppError(
           'CONNECTOR_HTTPS_REQUIRED',
-          'Fetch 运行时连接受控目标必须使用 HTTPS 协议。',
+          '连接外部服务必须使用 HTTPS 加密传输。',
           403,
         );
       }
-    } else if (parsed.protocol !== 'https:') {
-      throw new AppError(
-        'CONNECTOR_HTTPS_REQUIRED',
-        '公网外部服务连接器必须使用 HTTPS 加密传输。',
-        403,
-      );
     }
 
     const headers: Record<string, string> = {
@@ -529,72 +537,58 @@ export async function scrubNonCompliantConnections(
     let disableReason: string | null = null;
     let retainedCaOnly: ServiceCredentialsInput = {};
 
+    // CRITICAL (P0-#20): Always decrypt OUTSIDE policy try/catch! If decryption fails (e.g. wrong
+    // master key), let it throw immediately without EVER wiping encrypted_credentials, snapshots, or indexes!
+    const decryptedCreds = row.encrypted_credentials
+      ? await decryptCredentials(row.encrypted_credentials, masterSecret, previousMasterSecret)
+      : null;
+
     if (row.auth_mode === 'mtls_workload' && !workloadPolicy?.hasServerMountedCert) {
       disableReason =
         '安全巡检已停用：当前实例未挂载专用 workload 证书 (LUYPAGE_WORKLOAD_CERT_PATH)，请先挂载证书后再启用';
-      if (row.encrypted_credentials) {
-        try {
-          const dec = await decryptCredentials(
-            row.encrypted_credentials,
-            masterSecret,
-            previousMasterSecret,
-          );
-          if (dec.caCertPem) retainedCaOnly = { caCertPem: dec.caCertPem };
-        } catch {
-          retainedCaOnly = {};
-        }
+      if (decryptedCreds?.caCertPem) {
+        retainedCaOnly = { caCertPem: decryptedCreds.caCertPem };
       }
     } else if (row.auth_mode === 'mtls_cert') {
-      if (!row.encrypted_credentials) {
+      if (!decryptedCreds) {
         disableReason = '安全巡检已停用：mTLS 连接器缺少客户端证书或私钥凭据';
       } else {
+        if (decryptedCreds.caCertPem) {
+          retainedCaOnly = { caCertPem: decryptedCreds.caCertPem };
+        }
         try {
-          const creds = await decryptCredentials(
-            row.encrypted_credentials,
-            masterSecret,
-            previousMasterSecret,
-          );
-          if (creds.caCertPem) retainedCaOnly = { caCertPem: creds.caCertPem };
-          await verifyWorkloadClientCredentials(creds, workloadPolicy);
+          await verifyWorkloadClientCredentials(decryptedCreds, workloadPolicy);
         } catch (err) {
           disableReason = `安全巡检已停用并清除非合规客户端私钥：${err instanceof Error ? err.message : '证书校验未通过'}`;
         }
       }
-    } else if (row.encrypted_credentials) {
+    } else if (decryptedCreds && (decryptedCreds.clientCertPem || decryptedCreds.clientKeyPem)) {
       // Ensure non-mTLS modes never harbor stray clientCertPem / clientKeyPem
-      try {
-        const creds = await decryptCredentials(
-          row.encrypted_credentials,
-          masterSecret,
-          previousMasterSecret,
-        );
-        if (creds.clientCertPem || creds.clientKeyPem) {
-          const cleaned: ServiceCredentialsInput = {
-            ...(creds.bearerToken ? { bearerToken: creds.bearerToken } : {}),
-            ...(creds.headerName ? { headerName: creds.headerName } : {}),
-            ...(creds.headerValue ? { headerValue: creds.headerValue } : {}),
-            ...(creds.caCertPem ? { caCertPem: creds.caCertPem } : {}),
-          };
-          const newFlags = summarizeCredentials(cleaned);
-          const newEnc = hasAnyCredential(cleaned)
-            ? await encryptCredentials(cleaned, masterSecret)
-            : null;
-          await statement(
-            db,
-            `UPDATE service_connections
-             SET encrypted_credentials = ?, credential_flags_json = ?, updated_at = ?, sync_seq = sync_seq + 1
-             WHERE owner_id = ? AND id = ? AND version = ?`,
-            newEnc,
-            JSON.stringify(newFlags),
-            nowIso,
-            row.owner_id,
-            row.id,
-            row.version,
-          ).run();
-          scrubbedIds.push(row.id);
-        }
-      } catch {
-        disableReason = '安全巡检已停用：存储的服务凭据无法解密，已清除损坏密文';
+      const cleaned: ServiceCredentialsInput = {
+        ...(decryptedCreds.bearerToken ? { bearerToken: decryptedCreds.bearerToken } : {}),
+        ...(decryptedCreds.headerName ? { headerName: decryptedCreds.headerName } : {}),
+        ...(decryptedCreds.headerValue ? { headerValue: decryptedCreds.headerValue } : {}),
+        ...(decryptedCreds.caCertPem ? { caCertPem: decryptedCreds.caCertPem } : {}),
+      };
+      const newFlags = summarizeCredentials(cleaned);
+      const newEnc = hasAnyCredential(cleaned)
+        ? await encryptCredentials(cleaned, masterSecret)
+        : null;
+      const upd = await statement(
+        db,
+        `UPDATE service_connections
+         SET encrypted_credentials = ?, credential_flags_json = ?, updated_at = ?, sync_seq = sync_seq + 1, version = version + 1
+         WHERE owner_id = ? AND id = ? AND instance_uid = ? AND version = ?`,
+        newEnc,
+        JSON.stringify(newFlags),
+        nowIso,
+        row.owner_id,
+        row.id,
+        row.instance_uid,
+        row.version,
+      ).run();
+      if ((upd.meta?.changes ?? 0) > 0) {
+        scrubbedIds.push(row.id);
       }
     }
 
@@ -603,7 +597,24 @@ export async function scrubNonCompliantConnections(
       const cleanEnc = hasAnyCredential(retainedCaOnly)
         ? await encryptCredentials(retainedCaOnly, masterSecret)
         : null;
+      const guardId = crypto.randomUUID();
       const stmts: D1PreparedStatement[] = [
+        statement(
+          db,
+          `INSERT INTO mutation_guards (id, passed)
+           VALUES (
+             ?,
+             CASE WHEN EXISTS (
+               SELECT 1 FROM service_connections
+               WHERE owner_id = ? AND id = ? AND instance_uid = ? AND version = ?
+             ) THEN 1 ELSE 0 END
+           )`,
+          guardId,
+          row.owner_id,
+          row.id,
+          row.instance_uid,
+          row.version,
+        ),
         statement(
           db,
           `UPDATE service_connections
@@ -616,7 +627,7 @@ export async function scrubNonCompliantConnections(
                last_error = ?,
                updated_at = ?,
                version = version + 1
-           WHERE owner_id = ? AND id = ?`,
+           WHERE owner_id = ? AND id = ? AND instance_uid = ? AND version = ?`,
           crypto.randomUUID(),
           cleanEnc,
           JSON.stringify(cleanFlags),
@@ -624,6 +635,8 @@ export async function scrubNonCompliantConnections(
           nowIso,
           row.owner_id,
           row.id,
+          row.instance_uid,
+          row.version,
         ),
         statement(
           db,
@@ -642,8 +655,13 @@ export async function scrubNonCompliantConnections(
           ),
         );
       }
-      await db.batch(stmts);
-      scrubbedIds.push(row.id);
+      stmts.push(statement(db, 'DELETE FROM mutation_guards WHERE id = ?', guardId));
+      try {
+        await db.batch(stmts);
+        scrubbedIds.push(row.id);
+      } catch (err) {
+        if (!isFenceAbortError(err)) throw err;
+      }
     }
   }
 
@@ -872,16 +890,15 @@ export async function saveServiceConnection(
     const version = existing ? existing.version + 1 : 1;
     const configJson = JSON.stringify(input.config ?? {});
     const browserUrlChanged = Boolean(existing && existing.browser_url !== browserUrl);
-    const targetEndpointChanged = Boolean(
-      existing &&
-        (originChanged ||
-          existing.base_url !== input.baseUrl ||
-          authModeChanged ||
-          !input.enabled),
+    const sourceEndpointChanged = Boolean(
+      existing && (originChanged || existing.base_url !== input.baseUrl),
     );
+    const pausedPolling = Boolean(existing && Boolean(existing.enabled) && !input.enabled);
     const invalidateSnapshot = Boolean(
       existing &&
-        (targetEndpointChanged ||
+        (sourceEndpointChanged ||
+          authModeChanged ||
+          pausedPolling ||
           browserUrlChanged ||
           existing.config_json !== configJson),
     );
@@ -963,11 +980,13 @@ export async function saveServiceConnection(
               existing.provider,
             ),
           );
-          if (targetEndpointChanged) {
+          // P1-#06: Pausing (`enabled=false`) NEVER deletes inbox items; changing source URL only removes
+          // unread & unarchived stale alerts while preserving all read and archived history!
+          if (sourceEndpointChanged) {
             stmts.push(
               statement(
                 db,
-                'DELETE FROM inbox_items WHERE owner_id = ? AND source = ?',
+                'DELETE FROM inbox_items WHERE owner_id = ? AND source = ? AND read_at IS NULL AND archived_at IS NULL',
                 ownerId,
                 existing.provider,
               ),
@@ -1518,13 +1537,12 @@ async function persistSnapshotAndStatusAtomically(
     await db.batch(fencedBatch);
   } catch (err) {
     if (isFenceAbortError(err)) {
-      const latest = await statement(
-        db,
-        'SELECT * FROM service_connections WHERE owner_id = ? AND id = ?',
-        ownerId,
-        row.id,
-      ).first<ConnectionRow>();
-      return latest ? connectionDto(latest) : connectionDto(row);
+      // P2-#11: Explicitly reject superseded syncs with 409 instead of returning an uncommitted stale snapshot!
+      throw new AppError(
+        'SYNC_SUPERSEDED',
+        '当前同步结果已被更新的连接配置或更新一轮同步取代，未写入过期快照。',
+        409,
+      );
     }
     throw err;
   }
@@ -1602,7 +1620,14 @@ export async function syncServiceConnection(
   if (!ticket) {
     const latest = await findConnectionStrictly(db, ownerId, providerOrId);
     if (!latest) throw missing();
-    return { connection: connectionDto(latest) };
+    if (!latest.enabled) {
+      throw new AppError('CONNECTION_DISABLED', `${latest.name} 连接器已停用。`, 409);
+    }
+    throw new AppError(
+      'SYNC_SUPERSEDED',
+      '连接配置在同步启动时已变更，请重试以拉取最新配置数据。',
+      409,
+    );
   }
 
   const nowIso = new Date().toISOString();
@@ -1767,6 +1792,9 @@ export async function syncServiceConnection(
     );
     return { connection, customHttp: snapshot };
   } catch (err) {
+    if (err instanceof AppError && err.code === 'SYNC_SUPERSEDED') {
+      throw err;
+    }
     const rawMsg = err instanceof Error ? err.message : '同步失败';
     const cleanMessage = sanitizeUpstreamError(rawMsg);
     await persistSyncErrorAtomically(db, ownerId, ticket, cleanMessage, nowIso);
@@ -2128,6 +2156,7 @@ async function pullNekopsSnapshot(
 
   const failedSubsets: string[] = [];
   const authoritativeSignalPrefixes: string[] = [];
+  const authoritativeExactSignalKeys: string[] = [];
   const authoritativeResourceTypes: IndexedResourceItem['resourceType'][] = [];
   const subsetStates: Record<string, SubsetSyncState> = {
     overview: 'complete',
@@ -2140,74 +2169,143 @@ async function pullNekopsSnapshot(
     overview: nowIso,
   };
 
+  const VALID_NODE_STATUSES = new Set<NekopsNodeSnapshot['status']>([
+    'online',
+    'offline',
+    'warning',
+    'critical',
+  ]);
+  const VALID_MONITOR_STATUSES = new Set<NekopsMonitorSnapshot['status']>([
+    'unknown',
+    'up',
+    'down',
+    'degraded',
+  ]);
+
   let nodes: NekopsNodeSnapshot[] = prev?.nodes ?? [];
   let nodesAuthoritative = false;
   if (nodesRes.ok) {
     const parsedNodes = parseJsonObjectSafe(nodesRes.text);
-    if (
+    const itemsValidShape =
       parsedNodes &&
       Array.isArray(parsedNodes.items) &&
       parsedNodes.items.every(
-        item => isPlainObject(item) && typeof item.nodeKey === 'string' && item.nodeKey.length > 0,
-      )
-    ) {
-      const rawNodes = parsedNodes.items as Record<string, unknown>[];
-      nodes = rawNodes.map(n => {
-        const m = (isPlainObject(n.latestMetrics) ? n.latestMetrics : null) as {
-          cpuPercent?: number;
-          memUsedBytes?: number;
-          memTotalBytes?: number;
-          diskUsedBytes?: number;
-          diskTotalBytes?: number;
-          netInBytesPerSec?: number;
-          netOutBytesPerSec?: number;
-          uptimeSec?: number;
-        } | null;
-        const caps = (isPlainObject(n.capabilities) ? n.capabilities : null) as {
-          inspect?: boolean;
-          shell?: boolean;
-        } | null;
-        const memPercent =
-          m?.memUsedBytes !== undefined && m?.memTotalBytes
-            ? Math.round((m.memUsedBytes / m.memTotalBytes) * 1000) / 10
-            : null;
-        const diskPercent =
-          m?.diskUsedBytes !== undefined && m?.diskTotalBytes
-            ? Math.round((m.diskUsedBytes / m.diskTotalBytes) * 1000) / 10
-            : null;
-        return {
-          id: Number(n.id),
-          nodeKey: String(n.nodeKey),
-          name: String(n.name ?? n.nodeKey),
-          status: (n.status as NekopsNodeSnapshot['status']) ?? 'offline',
-          region: (n.region as string | null) ?? null,
-          wsConnected: Boolean(n.wsConnected),
-          canInspect: Boolean(caps?.inspect && n.wsConnected),
-          canShell: Boolean(caps?.shell && n.wsConnected),
-          lastSeenAt: (n.lastSeenAt as number | null) ?? null,
-          cpuPercent: m?.cpuPercent !== undefined ? Math.round(m.cpuPercent * 10) / 10 : null,
-          memUsedBytes: m?.memUsedBytes ?? null,
-          memTotalBytes: m?.memTotalBytes ?? null,
-          memPercent,
-          diskUsedBytes: m?.diskUsedBytes ?? null,
-          diskTotalBytes: m?.diskTotalBytes ?? null,
-          diskPercent,
-          netInBytesPerSec: m?.netInBytesPerSec ?? null,
-          netOutBytesPerSec: m?.netOutBytesPerSec ?? null,
-          uptimeSec: m?.uptimeSec ?? null,
-        };
-      });
+        item =>
+          isPlainObject(item) &&
+          typeof item.id === 'number' &&
+          Number.isFinite(item.id) &&
+          typeof item.nodeKey === 'string' &&
+          item.nodeKey.trim().length > 0,
+      );
 
-      const truncatedNodes = overview.nodes.total > 0 && nodes.length < overview.nodes.total;
-      subsetFetchedAt.nodes = nowIso;
-      if (truncatedNodes) {
-        subsetStates.nodes = 'partial';
-        failedSubsets.push(`nodes 数量 (${nodes.length}) 少于概览总数 (${overview.nodes.total})`);
+    if (itemsValidShape) {
+      const rawNodes = parsedNodes!.items as Record<string, unknown>[];
+      const seenNodeKeys = new Set<string>();
+      const seenNodeIds = new Set<number>();
+      let hasDuplicateNodes = false;
+      for (const n of rawNodes) {
+        const key = String(n.nodeKey).trim();
+        const id = Number(n.id);
+        if (seenNodeKeys.has(key) || seenNodeIds.has(id)) {
+          hasDuplicateNodes = true;
+          break;
+        }
+        seenNodeKeys.add(key);
+        seenNodeIds.add(id);
+      }
+
+      if (hasDuplicateNodes) {
+        failedSubsets.push('nodes 响应存在重复的节点 ID 或 nodeKey');
       } else {
-        subsetStates.nodes = 'complete';
-        nodesAuthoritative = true;
-        authoritativeSignalPrefixes.push('nekops:node_offline:', 'nekops:node_load:');
-        authoritativeResourceTypes.push('node');
+        const unrecognizedNodeKeys = new Set<string>();
+        nodes = rawNodes.map(n => {
+          const nodeKey = String(n.nodeKey).trim();
+          const prevNode = prev?.nodes.find(p => p.nodeKey === nodeKey);
+          const rawStatus = typeof n.status === 'string' ? n.status : '';
+          const statusRecognized = VALID_NODE_STATUSES.has(
+            rawStatus as NekopsNodeSnapshot['status'],
+          );
+          if (!statusRecognized) {
+            unrecognizedNodeKeys.add(nodeKey);
+          }
+
+          const m = (isPlainObject(n.latestMetrics) ? n.latestMetrics : null) as {
+            cpuPercent?: number;
+            memUsedBytes?: number;
+            memTotalBytes?: number;
+            diskUsedBytes?: number;
+            diskTotalBytes?: number;
+            netInBytesPerSec?: number;
+            netOutBytesPerSec?: number;
+            uptimeSec?: number;
+          } | null;
+          const caps = (isPlainObject(n.capabilities) ? n.capabilities : null) as {
+            inspect?: boolean;
+            shell?: boolean;
+          } | null;
+          const memPercent =
+            m?.memUsedBytes !== undefined && m?.memTotalBytes
+              ? Math.round((m.memUsedBytes / m.memTotalBytes) * 1000) / 10
+              : null;
+          const diskPercent =
+            m?.diskUsedBytes !== undefined && m?.diskTotalBytes
+              ? Math.round((m.diskUsedBytes / m.diskTotalBytes) * 1000) / 10
+              : null;
+          return {
+            id: Number(n.id),
+            nodeKey,
+            name: String(n.name ?? nodeKey),
+            status: statusRecognized
+              ? (rawStatus as NekopsNodeSnapshot['status'])
+              : (prevNode?.status ?? 'warning'),
+            region: (n.region as string | null) ?? null,
+            wsConnected: Boolean(n.wsConnected),
+            canInspect: Boolean(caps?.inspect && n.wsConnected),
+            canShell: Boolean(caps?.shell && n.wsConnected),
+            lastSeenAt: (n.lastSeenAt as number | null) ?? null,
+            cpuPercent: m?.cpuPercent !== undefined ? Math.round(m.cpuPercent * 10) / 10 : null,
+            memUsedBytes: m?.memUsedBytes ?? null,
+            memTotalBytes: m?.memTotalBytes ?? null,
+            memPercent,
+            diskUsedBytes: m?.diskUsedBytes ?? null,
+            diskTotalBytes: m?.diskTotalBytes ?? null,
+            diskPercent,
+            netInBytesPerSec: m?.netInBytesPerSec ?? null,
+            netOutBytesPerSec: m?.netOutBytesPerSec ?? null,
+            uptimeSec: m?.uptimeSec ?? null,
+          };
+        });
+
+        const countMismatch =
+          overview.nodes.total > 0 && seenNodeKeys.size < overview.nodes.total;
+        subsetFetchedAt.nodes = nowIso;
+
+        if (countMismatch) {
+          subsetStates.nodes = 'partial';
+          failedSubsets.push(
+            `nodes 唯一节点数 (${seenNodeKeys.size}) 少于概览总数 (${overview.nodes.total})`,
+          );
+        } else if (unrecognizedNodeKeys.size > 0) {
+          subsetStates.nodes = 'partial';
+          failedSubsets.push(
+            `节点 [${[...unrecognizedNodeKeys].join(', ')}] 状态未识别，已保留其既有告警`,
+          );
+          // Reconcile only nodes with verified valid status; never resolve unrecognized nodes!
+          for (const n of nodes) {
+            if (!unrecognizedNodeKeys.has(n.nodeKey)) {
+              authoritativeExactSignalKeys.push(
+                `nekops:node_offline:${n.nodeKey}`,
+                `nekops:node_load:${n.nodeKey}`,
+              );
+            }
+          }
+          authoritativeResourceTypes.push('node');
+        } else {
+          subsetStates.nodes = 'complete';
+          nodesAuthoritative = true;
+          authoritativeSignalPrefixes.push('nekops:node_offline:', 'nekops:node_load:');
+          authoritativeResourceTypes.push('node');
+        }
       }
     } else {
       failedSubsets.push('nodes 响应缺少有效 items 数组');
@@ -2218,23 +2316,59 @@ async function pullNekopsSnapshot(
 
   let monitors: NekopsMonitorSnapshot[] = prev?.monitors ?? [];
   let monitorsAuthoritative = false;
+  const unknownMonitorIds = new Set<number>();
   if (monRes.ok) {
     const parsedMon = parseJsonObjectSafe(monRes.text);
-    if (parsedMon && Array.isArray(parsedMon.items)) {
-      monitors = parsedMon.items as NekopsMonitorSnapshot[];
-      const truncatedMon = overview.monitors.total > 0 && monitors.length < overview.monitors.total;
-      subsetFetchedAt.monitors = nowIso;
-      if (truncatedMon) {
-        subsetStates.monitors = 'partial';
-        failedSubsets.push('monitors 列表未完整返回');
+    const monShapeOk =
+      parsedMon &&
+      Array.isArray(parsedMon.items) &&
+      parsedMon.items.every(
+        m => isPlainObject(m) && typeof m.id === 'number' && Number.isFinite(m.id),
+      );
+    if (monShapeOk) {
+      const rawMons = parsedMon!.items as NekopsMonitorSnapshot[];
+      const seenMonIds = new Set<number>();
+      let dupMon = false;
+      for (const m of rawMons) {
+        if (seenMonIds.has(m.id)) {
+          dupMon = true;
+          break;
+        }
+        seenMonIds.add(m.id);
+        if (!VALID_MONITOR_STATUSES.has(m.status) || m.status === 'unknown') {
+          unknownMonitorIds.add(m.id);
+        }
+      }
+      if (dupMon) {
+        failedSubsets.push('monitors 响应存在重复监控 ID');
       } else {
-        subsetStates.monitors = 'complete';
-        monitorsAuthoritative = true;
-        authoritativeSignalPrefixes.push('nekops:monitor_down:', 'nekops:monitor_tls:');
-        authoritativeResourceTypes.push('monitor');
+        monitors = rawMons;
+        const truncatedMon =
+          overview.monitors.total > 0 && seenMonIds.size < overview.monitors.total;
+        subsetFetchedAt.monitors = nowIso;
+        if (truncatedMon) {
+          subsetStates.monitors = 'partial';
+          failedSubsets.push('monitors 列表未完整返回');
+        } else if (unknownMonitorIds.size > 0) {
+          subsetStates.monitors = 'partial';
+          for (const m of monitors) {
+            if (!unknownMonitorIds.has(m.id)) {
+              authoritativeExactSignalKeys.push(`nekops:monitor_down:${m.id}`);
+            }
+            if (m.tlsDaysRemaining !== null && Number.isFinite(m.tlsDaysRemaining)) {
+              authoritativeExactSignalKeys.push(`nekops:monitor_tls:${m.id}`);
+            }
+          }
+          authoritativeResourceTypes.push('monitor');
+        } else {
+          subsetStates.monitors = 'complete';
+          monitorsAuthoritative = true;
+          authoritativeSignalPrefixes.push('nekops:monitor_down:', 'nekops:monitor_tls:');
+          authoritativeResourceTypes.push('monitor');
+        }
       }
     } else {
-      failedSubsets.push('monitors 响应缺少 items 数组');
+      failedSubsets.push('monitors 响应缺少有效 items 数组');
     }
   } else {
     failedSubsets.push(`monitors HTTP ${monRes.status}`);
@@ -2249,26 +2383,50 @@ async function pullNekopsSnapshot(
   };
   if (assetsRes.ok) {
     const parsedAssets = parseJsonObjectSafe(assetsRes.text);
-    if (parsedAssets && Array.isArray(parsedAssets.items)) {
-      assets = [...(parsedAssets.items as NekopsAssetSnapshot[])].sort(
-        (a, b) => a.daysRemaining - b.daysRemaining,
+    const assetsShapeOk =
+      parsedAssets &&
+      Array.isArray(parsedAssets.items) &&
+      parsedAssets.items.every(
+        a =>
+          isPlainObject(a) &&
+          typeof a.id === 'number' &&
+          Number.isFinite(a.id) &&
+          typeof a.daysRemaining === 'number' &&
+          Number.isFinite(a.daysRemaining),
       );
-      if (isPlainObject(parsedAssets.summary)) {
-        costSummary = parsedAssets.summary as NekopsSnapshot['costSummary'];
+    if (assetsShapeOk) {
+      const rawAssets = parsedAssets!.items as NekopsAssetSnapshot[];
+      const seenAssetIds = new Set<number>();
+      let dupAsset = false;
+      for (const a of rawAssets) {
+        if (seenAssetIds.has(a.id)) {
+          dupAsset = true;
+          break;
+        }
+        seenAssetIds.add(a.id);
       }
-      const truncatedAssets = overview.assets.total > 0 && assets.length < overview.assets.total;
-      subsetFetchedAt.assets = nowIso;
-      if (truncatedAssets) {
-        subsetStates.assets = 'partial';
-        failedSubsets.push('assets 列表未完整返回');
+      if (dupAsset) {
+        failedSubsets.push('assets 响应存在重复资产 ID');
       } else {
-        subsetStates.assets = 'complete';
-        assetsAuthoritative = true;
-        authoritativeSignalPrefixes.push('nekops:asset_expiring:');
-        authoritativeResourceTypes.push('asset');
+        assets = [...rawAssets].sort((a, b) => a.daysRemaining - b.daysRemaining);
+        if (isPlainObject(parsedAssets!.summary)) {
+          costSummary = parsedAssets!.summary as NekopsSnapshot['costSummary'];
+        }
+        const truncatedAssets =
+          overview.assets.total > 0 && seenAssetIds.size < overview.assets.total;
+        subsetFetchedAt.assets = nowIso;
+        if (truncatedAssets) {
+          subsetStates.assets = 'partial';
+          failedSubsets.push('assets 列表未完整返回');
+        } else {
+          subsetStates.assets = 'complete';
+          assetsAuthoritative = true;
+          authoritativeSignalPrefixes.push('nekops:asset_expiring:');
+          authoritativeResourceTypes.push('asset');
+        }
       }
     } else {
-      failedSubsets.push('assets 响应缺少 items 数组');
+      failedSubsets.push('assets 响应缺少有效 items 数组');
     }
   } else {
     failedSubsets.push(`assets HTTP ${assetsRes.status}`);
@@ -2403,7 +2561,11 @@ async function pullNekopsSnapshot(
     warningError,
     signals,
     resources,
-    scope: { authoritativeSignalPrefixes, authoritativeResourceTypes },
+    scope: {
+      authoritativeSignalPrefixes,
+      authoritativeExactSignalKeys,
+      authoritativeResourceTypes,
+    },
   };
 }
 
@@ -2905,7 +3067,7 @@ async function pullGithubSnapshot(
         const prevRepo = prev?.repos.find(r => r.fullName === repo.fullName);
         // CRITICAL (P1-10): Query ONLY the default branch; NEVER fall back to unfiltered ?per_page=1!
         const runsRes = await transport({
-          url: `${row.base_url}/repos/${repo.fullName}/actions/runs?branch=${encodeURIComponent(repo.defaultBranch)}&per_page=10`,
+          url: `${row.base_url}/repos/${repo.fullName}/actions/runs?branch=${encodeURIComponent(repo.defaultBranch)}&per_page=30`,
           authMode: row.auth_mode,
           credentials,
           headers: ghHeaders,
@@ -2939,6 +3101,7 @@ async function pullGithubSnapshot(
         }
 
         const workflowRuns = runsObj.workflow_runs as {
+          workflow_id?: number;
           name?: string;
           head_branch?: string;
           status?: string;
@@ -2948,39 +3111,100 @@ async function pullGithubSnapshot(
 
         // Strictly accept ONLY runs whose `head_branch` explicitly matches `repo.defaultBranch`
         const branchRuns = workflowRuns.filter(run => run.head_branch === repo.defaultBranch);
-        const latestAny = branchRuns[0];
-        const latestCompleted = branchRuns.find(run => run.status === 'completed');
+
+        // Group runs per workflow so a passing "Docs" workflow or a "skipped"/"neutral" run NEVER clears a failing "CI" workflow!
+        const FAILING_CONCLUSIONS = new Set([
+          'failure',
+          'timed_out',
+          'startup_failure',
+          'action_required',
+        ]);
+
+        interface WorkflowState {
+          name: string;
+          latestAnyUrl: string | null;
+          hasInProgress: boolean;
+          decisiveConclusion: 'success' | 'failure' | null;
+          decisiveUrl: string | null;
+        }
+
+        const byWorkflow = new Map<string, WorkflowState>();
+        for (const run of branchRuns) {
+          const wfKey =
+            typeof run.workflow_id === 'number'
+              ? `id:${run.workflow_id}`
+              : `name:${run.name ?? 'CI'}`;
+          let wf = byWorkflow.get(wfKey);
+          if (!wf) {
+            wf = {
+              name: run.name ?? 'CI',
+              latestAnyUrl: run.html_url ?? null,
+              hasInProgress: false,
+              decisiveConclusion: null,
+              decisiveUrl: null,
+            };
+            byWorkflow.set(wfKey, wf);
+          }
+          if (run.status && run.status !== 'completed') {
+            wf.hasInProgress = true;
+          } else if (run.status === 'completed' && wf.decisiveConclusion === null) {
+            if (run.conclusion === 'success') {
+              wf.decisiveConclusion = 'success';
+              wf.decisiveUrl = run.html_url ?? wf.latestAnyUrl;
+            } else if (run.conclusion && FAILING_CONCLUSIONS.has(run.conclusion)) {
+              wf.decisiveConclusion = 'failure';
+              wf.decisiveUrl = run.html_url ?? wf.latestAnyUrl;
+            }
+            // Note: `skipped`, `neutral`, `cancelled` intentionally leave `decisiveConclusion === null`!
+          }
+        }
+
+        const wfList = [...byWorkflow.values()];
+        const failingWf = wfList.find(w => w.decisiveConclusion === 'failure');
+        const passingWfs = wfList.filter(w => w.decisiveConclusion === 'success');
+        const anyInProgress = wfList.some(w => w.hasInProgress);
 
         let ciStatus: GithubRepoStatus['ciStatus'] = 'unknown';
-        let ciWorkflowName: string | null = latestAny?.name ?? null;
-        let ciUrl: string | null = latestAny?.html_url ?? null;
+        let ciWorkflowName: string | null = branchRuns[0]?.name ?? prevRepo?.ciWorkflowName ?? null;
+        let ciUrl: string | null = branchRuns[0]?.html_url ?? prevRepo?.ciUrl ?? null;
 
-        if (latestCompleted) {
-          ciWorkflowName = latestCompleted.name ?? ciWorkflowName;
-          ciUrl = latestCompleted.html_url ?? ciUrl;
-          if (
-            latestCompleted.conclusion === 'success' ||
-            latestCompleted.conclusion === 'skipped' ||
-            latestCompleted.conclusion === 'neutral'
-          ) {
-            ciStatus =
-              latestAny && latestAny.status && latestAny.status !== 'completed'
-                ? 'in_progress'
-                : 'success';
-            // Exact key (no prefix collision between `owner/app` and `owner/app-web`!)
-            // Only an explicit completed passing run on `repo.defaultBranch` resolves a prior CI failure!
+        if (failingWf) {
+          ciStatus = 'failure';
+          ciWorkflowName = failingWf.name;
+          ciUrl = failingWf.decisiveUrl ?? ciUrl;
+          authoritativeExactSignalKeys.push(`github:ci_failed:${repo.fullName}`);
+        } else if (passingWfs.length > 0) {
+          // If a specific workflow was previously recorded as failing, require THAT workflow to also have explicitly succeeded!
+          const prevFailedWfName =
+            prevRepo?.ciStatus === 'failure' ? prevRepo.ciWorkflowName : null;
+          const prevFailedWfExplicitlyRecovered =
+            !prevFailedWfName || passingWfs.some(w => w.name === prevFailedWfName);
+          const anyNonDecisiveCompletedWf = wfList.some(
+            w => w.decisiveConclusion === null && !w.hasInProgress,
+          );
+
+          if (prevFailedWfExplicitlyRecovered && (!anyNonDecisiveCompletedWf || !prevFailedWfName)) {
+            const primaryPass =
+              (prevFailedWfName
+                ? passingWfs.find(w => w.name === prevFailedWfName)
+                : undefined) ?? passingWfs[0]!;
+            ciWorkflowName = primaryPass.name;
+            ciUrl = primaryPass.decisiveUrl ?? ciUrl;
+            ciStatus = anyInProgress ? 'in_progress' : 'success';
             authoritativeExactSignalKeys.push(`github:ci_failed:${repo.fullName}`);
-          } else if (
-            latestCompleted.conclusion === 'failure' ||
-            latestCompleted.conclusion === 'timed_out' ||
-            latestCompleted.conclusion === 'startup_failure' ||
-            latestCompleted.conclusion === 'action_required'
-          ) {
-            ciStatus = 'failure';
-            authoritativeExactSignalKeys.push(`github:ci_failed:${repo.fullName}`);
+          } else {
+            // Another workflow succeeded while the previously failing workflow was skipped/neutral/absent -> retain prior failure!
+            ciStatus = prevRepo?.ciStatus === 'failure' ? 'failure' : 'unknown';
+            ciWorkflowName = prevRepo?.ciWorkflowName ?? ciWorkflowName;
+            ciUrl = prevRepo?.ciUrl ?? ciUrl;
           }
-        } else if (latestAny && latestAny.status && latestAny.status !== 'completed') {
+        } else if (anyInProgress) {
           ciStatus = 'in_progress';
+        } else if (prevRepo?.ciStatus === 'failure') {
+          // Only skipped/neutral/cancelled or empty runs after a failure -> keep failure until an explicit green run!
+          ciStatus = 'failure';
+          ciWorkflowName = prevRepo.ciWorkflowName;
+          ciUrl = prevRepo.ciUrl;
         }
 
         return {

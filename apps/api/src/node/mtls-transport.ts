@@ -37,6 +37,11 @@ export interface NodeConnectorTransportOptions {
   workloadPolicy?: WorkloadIdentityPolicy;
   mountedWorkload?: MountedWorkloadMaterial;
   allowedPrivateHosts?: readonly string[];
+  /**
+   * Default `true`: private/loopback resolved IPs and private hostnames are rejected unless
+   * explicitly matched in `allowedPrivateHosts` (P1-07 OWASP SSRF destination allowlist).
+   */
+  enforcePrivateAllowlist?: boolean;
   lookupFn?: DnsLookupAllFn;
 }
 
@@ -47,17 +52,18 @@ async function resolveAndValidateTargetAddress(
 ): Promise<{ address: string; family: 4 | 6 }> {
   const rawHost =
     hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname;
+  const enforcePrivateAllowlist = options.enforcePrivateAllowlist ?? true;
 
   if (
     isPrivateOrLoopbackHost(rawHost) &&
-    options.allowedPrivateHosts &&
-    options.allowedPrivateHosts.length > 0 &&
-    !matchesAllowedPrivateTarget(rawHost, null, options.allowedPrivateHosts)
+    enforcePrivateAllowlist &&
+    (!options.allowedPrivateHosts ||
+      options.allowedPrivateHosts.length === 0 ||
+      !matchesAllowedPrivateTarget(rawHost, null, options.allowedPrivateHosts))
   ) {
-    // Allow literal IP/CIDR check after resolution if hostname is a domain, otherwise block disallowed literal/local host
     if (isIP(rawHost) !== 0 || rawHost === 'localhost' || rawHost.endsWith('.localhost')) {
       throw new Error(
-        `安全策略拦截：内网目标 ${rawHost} 未列入服务端 LUYPAGE_ALLOWED_PRIVATE_HOSTS 白名单`,
+        `安全策略拦截：内网或回环目标 ${rawHost} 未列入服务端 LUYPAGE_ALLOWED_PRIVATE_HOSTS 授权白名单`,
       );
     }
   }
@@ -67,6 +73,7 @@ async function resolveAndValidateTargetAddress(
     assertSafeResolvedIp(rawHost, provider, {
       hostname: rawHost,
       allowedPrivateHosts: options.allowedPrivateHosts,
+      enforcePrivateAllowlist,
     });
     return { address: rawHost, family: ipVer };
   }
@@ -82,6 +89,7 @@ async function resolveAndValidateTargetAddress(
     assertSafeResolvedIp(entry.address, provider, {
       hostname: rawHost,
       allowedPrivateHosts: options.allowedPrivateHosts,
+      enforcePrivateAllowlist,
     });
   }
   const primary = resolved[0]!;

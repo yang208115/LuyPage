@@ -181,7 +181,10 @@ describe('Round 2 D1 Integration Regressions: Atomic Sync Fences, Partial/Malfor
 
     releaseV1Network();
     const finishedV1 = await inFlightV1;
-    expect(finishedV1.status).toBe(200);
+    // P2-#11: Rejected stale sync MUST return HTTP 409 SYNC_SUPERSEDED (never returning uncommitted stale snapshot as 200 OK!)
+    expect(finishedV1.status).toBe(409);
+    const rejectedV1Body = (await finishedV1.json()) as ApiErrorBody;
+    expect(rejectedV1Body.error.code).toBe('SYNC_SUPERSEDED');
 
     // Verify ZERO stale snapshot, ZERO stale critical alert, and ZERO stale resource_index leaked onto v2!
     const ovAfterV1 = (await (await call('/integrations/overview')).json()) as IntegrationsOverview;
@@ -247,9 +250,12 @@ describe('Round 2 D1 Integration Regressions: Atomic Sync Fences, Partial/Malfor
     const isolateBRes = await syncServiceConnection(env.DB, user, 'nekops', MASTER_KEY_A, transport);
     expect(isolateBRes.nekops?.nodes[0]?.status).toBe('online');
 
-    // Now Isolate A finishes late and tries to overwrite snapshot + inbox with stale 'offline' -> MUST roll back via DB sync_seq fence!
+    // Now Isolate A finishes late and tries to overwrite snapshot + inbox with stale 'offline' -> MUST roll back via DB sync_seq fence AND reject with 409 SYNC_SUPERSEDED!
     releaseIsolateA();
-    await isolateAPromise;
+    await expect(isolateAPromise).rejects.toMatchObject({
+      code: 'SYNC_SUPERSEDED',
+      status: 409,
+    });
 
     const ovFinal = (await (await call('/integrations/overview')).json()) as IntegrationsOverview;
     expect(ovFinal.nekops?.nodes[0]?.status).toBe('online');
@@ -771,5 +777,273 @@ describe('Round 2 D1 Integration Regressions: Atomic Sync Fences, Partial/Malfor
     ).json()) as AiSettings;
     expect(aiAfterDropOldKey.hasApiKey).toBe(true);
     expect(aiAfterDropOldKey.apiKeyHint).toBe('sk-••••7788');
+  });
+
+  it('Round-3 P1-#10 & P1-#06: prevents false alert resolution on duplicate nodes, unknown node statuses, and skipped/neutral/multi-workflow GitHub CI, and preserves inbox history when connection is paused or repointed', async () => {
+    const user = await createOwner();
+
+    let nekopsMode: 'normal' | 'duplicate_a' | 'unknown_b' | 'recovered' = 'normal';
+    let ghMode: 'ci_failed' | 'ci_skipped_docs_green' | 'ci_neutral' | 'ci_green' = 'ci_failed';
+
+    const transport: ConnectorTransport = async req => {
+      if (req.url.startsWith('https://ops.int.lyuy.top') || req.url.startsWith('https://ops-next.int.lyuy.top')) {
+        if (req.url.endsWith('/overview')) {
+          return {
+            status: 200,
+            ok: true,
+            text: JSON.stringify({
+              nodes: { total: 2, online: 1, offline: 1, warning: 0, critical: 0 },
+              monitors: { total: 0, up: 0, down: 0, degraded: 0, expiringCerts: 0 },
+              assets: { total: 0, activeCount: 0, expiringSoon: 0, estimatedMonthlyCny: 0 },
+            }),
+          };
+        }
+        if (req.url.endsWith('/nodes')) {
+          if (nekopsMode === 'duplicate_a') {
+            // Duplicate `node-a` keeping array length === 2!
+            return {
+              status: 200,
+              ok: true,
+              text: JSON.stringify({
+                items: [
+                  { id: 1, nodeKey: 'node-a', name: 'Node A', status: 'online' },
+                  { id: 1, nodeKey: 'node-a', name: 'Node A Dup', status: 'online' },
+                ],
+              }),
+            };
+          }
+          if (nekopsMode === 'unknown_b') {
+            // `node-b` reports unrecognized status `'unknown'`!
+            return {
+              status: 200,
+              ok: true,
+              text: JSON.stringify({
+                items: [
+                  { id: 1, nodeKey: 'node-a', name: 'Node A', status: 'online' },
+                  { id: 2, nodeKey: 'node-b', name: 'Node B', status: 'unknown' },
+                ],
+              }),
+            };
+          }
+          return {
+            status: 200,
+            ok: true,
+            text: JSON.stringify({
+              items: [
+                { id: 1, nodeKey: 'node-a', name: 'Node A', status: 'online' },
+                {
+                  id: 2,
+                  nodeKey: 'node-b',
+                  name: 'Node B',
+                  status: nekopsMode === 'recovered' ? 'online' : 'offline',
+                },
+              ],
+            }),
+          };
+        }
+        return { status: 200, ok: true, text: '{"items":[]}' };
+      }
+
+      if (req.url.startsWith('https://api.github.com')) {
+        if (req.url === 'https://api.github.com/user') {
+          return { status: 200, ok: true, text: '{"login":"yunyang"}' };
+        }
+        if (req.url.includes('/search/issues')) {
+          return { status: 200, ok: true, text: '{"total_count":0,"items":[]}' };
+        }
+        if (req.url === 'https://api.github.com/repos/yunyang/core') {
+          return { status: 200, ok: true, text: '{"full_name":"yunyang/core","default_branch":"main"}' };
+        }
+        if (req.url.startsWith('https://api.github.com/repos/yunyang/core/actions/runs')) {
+          const runs =
+            ghMode === 'ci_failed'
+              ? [
+                  {
+                    workflow_id: 101,
+                    name: 'CI',
+                    head_branch: 'main',
+                    status: 'completed',
+                    conclusion: 'failure',
+                  },
+                ]
+              : ghMode === 'ci_skipped_docs_green'
+                ? [
+                    {
+                      workflow_id: 102,
+                      name: 'Docs',
+                      head_branch: 'main',
+                      status: 'completed',
+                      conclusion: 'success',
+                    },
+                    {
+                      workflow_id: 101,
+                      name: 'CI',
+                      head_branch: 'main',
+                      status: 'completed',
+                      conclusion: 'skipped',
+                    },
+                  ]
+                : ghMode === 'ci_neutral'
+                  ? [
+                      {
+                        workflow_id: 101,
+                        name: 'CI',
+                        head_branch: 'main',
+                        status: 'completed',
+                        conclusion: 'neutral',
+                      },
+                    ]
+                  : [
+                      {
+                        workflow_id: 101,
+                        name: 'CI',
+                        head_branch: 'main',
+                        status: 'completed',
+                        conclusion: 'success',
+                      },
+                      {
+                        workflow_id: 102,
+                        name: 'Docs',
+                        head_branch: 'main',
+                        status: 'completed',
+                        conclusion: 'success',
+                      },
+                    ];
+          return { status: 200, ok: true, text: JSON.stringify({ workflow_runs: runs }) };
+        }
+      }
+
+      return { status: 404, ok: false, text: '{}' };
+    };
+
+    const app = buildApp(transport);
+    const callJson = async <T>(path: string, method = 'GET', body?: unknown): Promise<T> => {
+      const r = await app.fetch(
+        new Request(`http://localhost/api${path}`, {
+          method,
+          headers: {
+            'X-Test-Owner': user,
+            Origin: env.APP_ORIGIN,
+            'Content-Type': 'application/json',
+          },
+          ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        }),
+        env,
+      );
+      expect(r.ok, await r.clone().text()).toBe(true);
+      return r.json() as Promise<T>;
+    };
+
+    const savedNekops = await callJson<MutationResult<ServiceConnection>>(
+      '/integrations/connections',
+      'PUT',
+      {
+        operationId: crypto.randomUUID(),
+        provider: 'nekops',
+        name: 'NekOps',
+        baseUrl: 'https://ops.int.lyuy.top',
+        authMode: 'none',
+      },
+    );
+    await callJson('/integrations/connections', 'PUT', {
+      operationId: crypto.randomUUID(),
+      provider: 'github',
+      name: 'GitHub',
+      baseUrl: 'https://api.github.com',
+      authMode: 'bearer',
+      config: { repos: ['yunyang/core'] },
+      credentials: { bearerToken: 'ghp_tok' },
+    });
+
+    // Initial sync: `node-b` offline (`critical`), `yunyang/core` CI failed (`warning`)
+    await callJson('/integrations/connections/nekops/sync', 'POST', {});
+    await callJson('/integrations/connections/github/sync', 'POST', {});
+
+    // 1) Duplicate `node-a` x 2 -> degraded, `node-b` offline alert MUST stay `critical`!
+    nekopsMode = 'duplicate_a';
+    const dupSync = await callJson<{ connection: ServiceConnection }>(
+      '/integrations/connections/nekops/sync',
+      'POST',
+      {},
+    );
+    expect(dupSync.connection.lastStatus).toBe('degraded');
+    let inbox = await callJson<InboxPage>('/inbox?filter=active');
+    expect(
+      inbox.items.find(i => i.dedupKey === 'nekops:node_offline:node-b')?.severity,
+    ).toBe('critical');
+
+    // 2) `node-b` reports unrecognized status `'unknown'` -> degraded, `node-b` offline alert MUST stay `critical`!
+    nekopsMode = 'unknown_b';
+    const unkSync = await callJson<{ connection: ServiceConnection }>(
+      '/integrations/connections/nekops/sync',
+      'POST',
+      {},
+    );
+    expect(unkSync.connection.lastStatus).toBe('degraded');
+    inbox = await callJson<InboxPage>('/inbox?filter=active');
+    expect(
+      inbox.items.find(i => i.dedupKey === 'nekops:node_offline:node-b')?.severity,
+    ).toBe('critical');
+
+    // 3) GitHub: `Docs` workflow green + `CI` workflow `skipped`, then `CI` workflow `neutral` -> MUST NOT resolve `CI` failure!
+    ghMode = 'ci_skipped_docs_green';
+    await callJson('/integrations/connections/github/sync', 'POST', {});
+    inbox = await callJson<InboxPage>('/inbox?filter=active');
+    expect(
+      inbox.items.find(i => i.dedupKey === 'github:ci_failed:yunyang/core')?.severity,
+    ).toBe('warning');
+
+    ghMode = 'ci_neutral';
+    await callJson('/integrations/connections/github/sync', 'POST', {});
+    inbox = await callJson<InboxPage>('/inbox?filter=active');
+    expect(
+      inbox.items.find(i => i.dedupKey === 'github:ci_failed:yunyang/core')?.severity,
+    ).toBe('warning');
+
+    // 4) Explicit green run on `CI` workflow -> now resolves cleanly!
+    ghMode = 'ci_green';
+    await callJson('/integrations/connections/github/sync', 'POST', {});
+    inbox = await callJson<InboxPage>('/inbox?filter=active');
+    expect(
+      inbox.items.find(i => i.dedupKey === 'github:ci_failed:yunyang/core')?.severity,
+    ).toBe('resolved');
+
+    // 5) P1-#06: Pausing (`enabled: false`) NekOps MUST NOT delete existing inbox messages!
+    const pausedNekops = await callJson<MutationResult<ServiceConnection>>(
+      '/integrations/connections',
+      'PUT',
+      {
+        operationId: crypto.randomUUID(),
+        provider: 'nekops',
+        name: 'NekOps',
+        baseUrl: 'https://ops.int.lyuy.top',
+        authMode: 'none',
+        enabled: false,
+        version: savedNekops.data.version,
+      },
+    );
+    inbox = await callJson<InboxPage>('/inbox?filter=active');
+    const retainedOfflineItem = inbox.items.find(i => i.dedupKey === 'nekops:node_offline:node-b');
+    expect(retainedOfflineItem?.severity).toBe('critical');
+
+    // Mark that alert as read, then switch `baseUrl` to `https://ops-next.int.lyuy.top` -> read history MUST still be preserved!
+    await callJson('/inbox/actions', 'POST', {
+      operationId: crypto.randomUUID(),
+      action: 'mark_read',
+      ids: [retainedOfflineItem!.id],
+    });
+    await callJson('/integrations/connections', 'PUT', {
+      operationId: crypto.randomUUID(),
+      provider: 'nekops',
+      name: 'NekOps Next',
+      baseUrl: 'https://ops-next.int.lyuy.top',
+      authMode: 'none',
+      enabled: true,
+      version: pausedNekops.data.version,
+    });
+    const inboxAfterRepoint = await callJson<InboxPage>('/inbox?filter=all');
+    expect(
+      inboxAfterRepoint.items.some(i => i.id === retainedOfflineItem!.id && i.read === true),
+    ).toBe(true);
   });
 });

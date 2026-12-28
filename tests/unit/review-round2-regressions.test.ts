@@ -8,6 +8,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { createServer as createHttpServer } from 'node:http';
 import { createServer as createHttpsServer, request as httpsRequest, type Server as HttpsServer } from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
@@ -27,7 +28,10 @@ import {
   RevocationGuard,
   type RevocationSnapshot,
 } from '../../apps/api/src/node/luyca-guard';
-import { createNodeHttpsConnectorTransport } from '../../apps/api/src/node/mtls-transport';
+import {
+  createNodeHttpsConnectorTransport,
+  nodeHttpsConnectorTransport,
+} from '../../apps/api/src/node/mtls-transport';
 import { startLuyPageNodeServer } from '../../apps/api/src/node/server';
 import { SqliteD1Database } from '../../apps/api/src/node/sqlite-d1';
 import {
@@ -181,6 +185,11 @@ function buildRound2Pki(dir: string) {
       'extendedKeyUsage = serverAuth',
       'subjectAltName = URI:spiffe://luyca.internal/workload/id_01arz3ndektsv4rrffq69g5fdy',
     ]),
+    noKeyUsageSpiffe: issue('no-keyusage-spiffe', [
+      'basicConstraints = critical, CA:FALSE',
+      'extendedKeyUsage = clientAuth',
+      'subjectAltName = URI:spiffe://luyca.internal/workload/id_01arz3ndektsv4rrffq69g5fdy',
+    ]),
     rogueSignedPinnedWorkload: issue(
       'rogue-workload',
       [
@@ -318,6 +327,14 @@ describe('Round 2 Review Regressions: Workload Pinning, TLS 1.3 4-Role Matrix, D
       ),
     ).rejects.toThrow(/clientAuth/);
 
+    // Certificate omitting KeyUsage extension altogether MUST also be rejected!
+    await expect(
+      verifyWorkloadClientCredentials(
+        { clientCertPem: pki.noKeyUsageSpiffe.certPem, clientKeyPem: pki.noKeyUsageSpiffe.keyPem },
+        policy,
+      ),
+    ).rejects.toThrow(/KeyUsage/);
+
     await expect(
       verifyWorkloadClientCredentials(
         {
@@ -359,7 +376,8 @@ describe('Round 2 Review Regressions: Workload Pinning, TLS 1.3 4-Role Matrix, D
       }),
     ).toThrow(/尚未生效/);
 
-    // 3. Browser client-side preflight blocks admin/personal/unpinned/mismatched private keys BEFORE any fetch is called!
+    // 3. Browser client-side preflight blocks admin/personal/unpinned/mismatched private keys BEFORE any fetch is called,
+    //    AND ALSO blocks `otherWorkload` when overview fails (503 / overviewReady=false) or lacks pinned identity policy!
     const networkSendSpy = vi.fn();
     await expect(
       preflightConnectorCredentialsBeforeUpload(
@@ -376,6 +394,39 @@ describe('Round 2 Review Regressions: Workload Pinning, TLS 1.3 4-Role Matrix, D
         },
       ),
     ).rejects.toThrow(/拒绝接收 admin/);
+
+    // Overview returned 503 (`workloadPolicy = undefined`, `overviewReady = false`) + other workload cert -> MUST reject locally!
+    await expect(
+      preflightConnectorCredentialsBeforeUpload(
+        'mtls_cert',
+        {
+          clientCertPem: pki.otherWorkload.certPem,
+          clientKeyPem: pki.otherWorkload.keyPem,
+        },
+        undefined,
+        false,
+        false,
+      ),
+    ).rejects.toThrow(/尚未加载到服务端可信专用 workload 身份策略/);
+
+    // Overview returned partial policy without expectedIdentityId -> MUST reject locally!
+    await expect(
+      preflightConnectorCredentialsBeforeUpload(
+        'mtls_cert',
+        {
+          clientCertPem: pki.otherWorkload.certPem,
+          clientKeyPem: pki.otherWorkload.keyPem,
+        },
+        {
+          expectedTrustDomain: 'luyca.internal',
+          expectedIdentityId: null,
+          hasServerMountedCert: false,
+          requirePinnedIdentity: true,
+        },
+        false,
+        true,
+      ),
+    ).rejects.toThrow(/尚未加载到服务端可信专用 workload 身份策略/);
     expect(networkSendSpy).not.toHaveBeenCalled();
   });
 
@@ -923,7 +974,15 @@ describe('Round 2 Review Regressions: Workload Pinning, TLS 1.3 4-Role Matrix, D
       }),
     ).rejects.toThrow(/LUYPAGE_ALLOWED_PRIVATE_HOSTS/);
 
-    // 3. P1-07: Fetch transport pins GitHub/Cloudflare official hosts and blocks arbitrary private hosts
+    // 3. P1-07: Default empty-allowlist Node transport blocks unlisted private IPs, and Fetch transport pins GitHub/Cloudflare & blocks unlisted custom HTTPS domains
+    await expect(
+      nodeHttpsConnectorTransport({
+        url: 'http://127.0.0.1:4000/stats',
+        provider: 'metapi',
+        authMode: 'none',
+      }),
+    ).rejects.toThrow(/LUYPAGE_ALLOWED_PRIVATE_HOSTS/);
+
     await expect(
       fetchConnectorTransport({
         url: 'https://ghe.evil.example.com/user',
@@ -939,6 +998,14 @@ describe('Round 2 Review Regressions: Workload Pinning, TLS 1.3 4-Role Matrix, D
         authMode: 'bearer',
       }),
     ).rejects.toThrow(/api\.cloudflare\.com/);
+
+    await expect(
+      fetchConnectorTransport({
+        url: 'https://unlisted-custom.example.com/metrics.json',
+        provider: 'custom_http',
+        authMode: 'none',
+      }),
+    ).rejects.toThrow(/LUYPAGE_ALLOWED_CONNECTOR_HOSTS/);
 
     await expect(
       fetchConnectorTransport({
@@ -991,6 +1058,53 @@ describe('Round 2 Review Regressions: Workload Pinning, TLS 1.3 4-Role Matrix, D
       expect(() => reopen2.applyMigrations(allMigrationsDir)).toThrow(/foreign key violation/);
     } finally {
       reopen2.close();
+    }
+
+    // Negative Case 3 (Round 3 P1-#13): Historyless DB where `mutation_guards` has columns & PK intact,
+    // but is MISSING `CHECK(passed = 1)` -> MUST be rejected via behavioral savepoint probe!
+    const noCheckGuardPath = path.join(tmpDir, 'bad-guard-nocheck.db');
+    const seedNoCheck = new SqliteD1Database(noCheckGuardPath);
+    seedNoCheck.applyMigrations(allMigrationsDir);
+    seedNoCheck.sqlite.exec(`
+      DROP TABLE _luypage_migrations;
+      DROP TABLE mutation_guards;
+      CREATE TABLE mutation_guards (id TEXT PRIMARY KEY NOT NULL, passed INTEGER NOT NULL);
+    `);
+    seedNoCheck.close();
+
+    const reopenNoCheck = new SqliteD1Database(noCheckGuardPath);
+    try {
+      expect(() => reopenNoCheck.applyMigrations(allMigrationsDir)).toThrow(/mutation_guards.*CHECK/i);
+    } finally {
+      reopenNoCheck.close();
+    }
+
+    // Negative Case 4 (Round 3 P1-#13): DB where `service_snapshots` has columns & PK intact,
+    // but is MISSING `FOREIGN KEY (owner_id, connection_id) REFERENCES service_connections` -> MUST be rejected!
+    const noFkDefPath = path.join(tmpDir, 'bad-snapshots-nofk.db');
+    const seedNoFk = new SqliteD1Database(noFkDefPath);
+    seedNoFk.applyMigrations(allMigrationsDir);
+    seedNoFk.sqlite.exec(`
+      DROP TABLE _luypage_migrations;
+      DROP TABLE service_snapshots;
+      CREATE TABLE service_snapshots (
+        owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        connection_id TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        payload_json TEXT NOT NULL CHECK(json_valid(payload_json)),
+        fetched_at TEXT NOT NULL,
+        PRIMARY KEY (owner_id, connection_id)
+      );
+    `);
+    seedNoFk.close();
+
+    const reopenNoFk = new SqliteD1Database(noFkDefPath);
+    try {
+      expect(() => reopenNoFk.applyMigrations(allMigrationsDir)).toThrow(
+        /service_snapshots.*FOREIGN KEY \(owner_id, connection_id\)/,
+      );
+    } finally {
+      reopenNoFk.close();
     }
 
     // Positive Control: Complete historyless 0008 DB with user + connection + snapshot upgrades cleanly to 0009 & 0010!
@@ -1058,5 +1172,232 @@ describe('Round 2 Review Regressions: Workload Pinning, TLS 1.3 4-Role Matrix, D
     expect(assertStrongMasterKey(hex32, false)).toBe(hex32);
     const b64_32 = `base64:${randomBytes(32).toString('base64')}`;
     expect(assertStrongMasterKey(b64_32, false)).toBe(b64_32);
+  });
+
+  it('P0-#20 & P0-#01 Round-3: preserves 100% of ciphertexts, snapshots & indexes when booted with wrong master key (restoring seamlessly on original key), and requires explicit LUYPAGE_WORKLOAD_IDENTITY_ID when mounting workload cert', async () => {
+    const keyA = randomBytes(32).toString('hex');
+    const keyB = randomBytes(32).toString('hex');
+    const staticDir = path.join(tmpDir, 'static-key-mismatch');
+    mkdirSync(staticDir, { recursive: true });
+    writeFileSync(path.join(staticDir, 'index.html'), '<!doctype html>');
+
+    // 1. P0-#01: Server-mounted workload certificate WITHOUT explicit `expectedIdentityId` MUST refuse startup!
+    const edKp = generateKeyPairSync('ed25519');
+    const edSpki = edKp.publicKey.export({ format: 'der', type: 'spki' });
+    const edPubB64 = edSpki.subarray(edSpki.length - 32).toString('base64');
+    await expect(
+      startLuyPageNodeServer({
+        host: '127.0.0.1',
+        port: 0,
+        authMode: 'mtls',
+        appOrigin: 'https://page.int.lyuy.top',
+        ownerDisplayName: '运阳',
+        masterKey: keyA,
+        dbPath: path.join(tmpDir, 'missing-pinned-id.db'),
+        migrationsDir: path.resolve('packages/persistence/migrations'),
+        staticDir,
+        tls: {
+          certPem: pki.serverTls.certPem,
+          keyPem: pki.serverTls.keyPem,
+          identityCaPem: pki.caPem,
+        },
+        workload: {
+          // Intentionally omitting expectedIdentityId!
+          certPem: pki.pinnedWorkload.certPem,
+          keyPem: pki.pinnedWorkload.keyPem,
+        },
+        luyca: {
+          revocationPubkeyBase64: edPubB64,
+          revocationCachePath: path.join(tmpDir, 'missing-id-rev.json'),
+          webhookToken: 'whsec_123',
+        },
+      }),
+    ).rejects.toThrow(/LUYPAGE_WORKLOAD_IDENTITY_ID/);
+
+    // 2. P0-#20: Mock NekOps HTTP upstream on loopback for 4-step master-key misconfiguration recovery test
+    const mockNekops = createHttpServer((req, res) => {
+      if (req.headers.authorization !== 'Bearer synthetic_nekops_bearer_tok') {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end('{"error":"unauthorized"}');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (req.url === '/api/v1/overview') {
+        res.end(
+          JSON.stringify({
+            nodes: { total: 1, online: 1, offline: 0, warning: 0, critical: 0 },
+            monitors: { total: 0, up: 0, down: 0, degraded: 0, expiringCerts: 0 },
+            assets: { total: 0, activeCount: 0, expiringSoon: 0, estimatedMonthlyCny: 0 },
+          }),
+        );
+      } else if (req.url === '/api/v1/nodes') {
+        res.end(
+          JSON.stringify({
+            items: [{ id: 1, nodeKey: 'gz-vps', name: '广州节点', status: 'online' }],
+          }),
+        );
+      } else {
+        res.end('{"items":[]}');
+      }
+    });
+    await new Promise<void>(r => mockNekops.listen(0, '127.0.0.1', () => r()));
+    const nekopsPort = (mockNekops.address() as { port: number }).port;
+
+    const mismatchDbPath = path.join(tmpDir, 'master-key-recovery.db');
+    const inspectDbCounts = () => {
+      const inspectDb = new SqliteD1Database(mismatchDbPath);
+      try {
+        const conn = inspectDb.sqlite
+          .prepare("SELECT enabled, encrypted_credentials FROM service_connections WHERE id = 'conn-nekops'")
+          .get() as { enabled: number; encrypted_credentials: string | null } | undefined;
+        const snaps = (
+          inspectDb.sqlite.prepare('SELECT count(*) AS cnt FROM service_snapshots').get() as {
+            cnt: number;
+          }
+        ).cnt;
+        const idx = (
+          inspectDb.sqlite.prepare('SELECT count(*) AS cnt FROM resource_index').get() as {
+            cnt: number;
+          }
+        ).cnt;
+        return {
+          enabled: conn?.enabled ?? 0,
+          hasCiphertext: Boolean(conn?.encrypted_credentials),
+          snapshots: snaps,
+          indexes: idx,
+        };
+      } finally {
+        inspectDb.close();
+      }
+    };
+
+    try {
+      // Step 1: Boot with Key A -> save Bearer NekOps & sync 1 node
+      const srvA1 = await startLuyPageNodeServer({
+        host: '127.0.0.1',
+        port: 0,
+        authMode: 'local',
+        appOrigin: '',
+        ownerDisplayName: '运阳',
+        masterKey: keyA,
+        dbPath: mismatchDbPath,
+        migrationsDir: path.resolve('packages/persistence/migrations'),
+        staticDir,
+      });
+      const baseA1 = `http://127.0.0.1:${srvA1.port}`;
+      const saveRes = await fetch(`${baseA1}/api/integrations/connections`, {
+        method: 'PUT',
+        headers: { Origin: baseA1, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          operationId: crypto.randomUUID(),
+          provider: 'nekops',
+          name: 'NekOps Key Test',
+          baseUrl: `http://127.0.0.1:${nekopsPort}`,
+          authMode: 'bearer',
+          credentials: { bearerToken: 'synthetic_nekops_bearer_tok' },
+        }),
+      });
+      expect(saveRes.status).toBe(200);
+      const syncRes = await fetch(`${baseA1}/api/integrations/connections/nekops/sync`, {
+        method: 'POST',
+        headers: { Origin: baseA1, 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      expect(syncRes.status).toBe(200);
+      await srvA1.close();
+
+      expect(inspectDbCounts()).toEqual({
+        enabled: 1,
+        hasCiphertext: true,
+        snapshots: 1,
+        indexes: 1,
+      });
+
+      // Step 2: Misconfigured restart with ONLY Key B (forgetting previousMasterKey A)
+      // MUST fail read-only preflight and preserve enabled=1, ciphertext=true, snapshots=1, indexes=1!
+      await expect(
+        startLuyPageNodeServer({
+          host: '127.0.0.1',
+          port: 0,
+          authMode: 'local',
+          appOrigin: '',
+          ownerDisplayName: '运阳',
+          masterKey: keyB,
+          dbPath: mismatchDbPath,
+          migrationsDir: path.resolve('packages/persistence/migrations'),
+          staticDir,
+        }),
+      ).rejects.toThrow(/启动只读密钥预检失败/);
+
+      expect(inspectDbCounts()).toEqual({
+        enabled: 1,
+        hasCiphertext: true,
+        snapshots: 1,
+        indexes: 1,
+      });
+
+      // Step 3: Operator restores original Key A -> boots cleanly with 100% of credentials, snapshots & indexes intact!
+      const srvA2 = await startLuyPageNodeServer({
+        host: '127.0.0.1',
+        port: 0,
+        authMode: 'local',
+        appOrigin: '',
+        ownerDisplayName: '运阳',
+        masterKey: keyA,
+        dbPath: mismatchDbPath,
+        migrationsDir: path.resolve('packages/persistence/migrations'),
+        staticDir,
+      });
+      const baseA2 = `http://127.0.0.1:${srvA2.port}`;
+      const syncRestored = await fetch(`${baseA2}/api/integrations/connections/nekops/sync`, {
+        method: 'POST',
+        headers: { Origin: baseA2, 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      expect(syncRestored.status).toBe(200);
+      await srvA2.close();
+      expect(inspectDbCounts()).toEqual({
+        enabled: 1,
+        hasCiphertext: true,
+        snapshots: 1,
+        indexes: 1,
+      });
+
+      // Step 4: Proper rotation (Key B + previousMasterKey: Key A), followed by Key B ONLY -> succeeds cleanly!
+      const srvRotate = await startLuyPageNodeServer({
+        host: '127.0.0.1',
+        port: 0,
+        authMode: 'local',
+        appOrigin: '',
+        ownerDisplayName: '运阳',
+        masterKey: keyB,
+        previousMasterKey: keyA,
+        dbPath: mismatchDbPath,
+        migrationsDir: path.resolve('packages/persistence/migrations'),
+        staticDir,
+      });
+      await srvRotate.close();
+
+      const srvBOnly = await startLuyPageNodeServer({
+        host: '127.0.0.1',
+        port: 0,
+        authMode: 'local',
+        appOrigin: '',
+        ownerDisplayName: '运阳',
+        masterKey: keyB,
+        dbPath: mismatchDbPath,
+        migrationsDir: path.resolve('packages/persistence/migrations'),
+        staticDir,
+      });
+      await srvBOnly.close();
+      expect(inspectDbCounts()).toEqual({
+        enabled: 1,
+        hasCiphertext: true,
+        snapshots: 1,
+        indexes: 1,
+      });
+    } finally {
+      await new Promise<void>(r => mockNekops.close(() => r()));
+    }
   });
 });

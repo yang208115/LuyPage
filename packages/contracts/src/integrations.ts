@@ -760,7 +760,11 @@ export function matchesAllowedPrivateTarget(
 export function assertSafeResolvedIp(
   ip: string,
   provider?: ServiceProvider,
-  options?: { hostname?: string; allowedPrivateHosts?: readonly string[] },
+  options?: {
+    hostname?: string;
+    allowedPrivateHosts?: readonly string[];
+    enforcePrivateAllowlist?: boolean;
+  },
 ): void {
   const cls = classifyIpLiteral(ip);
   if (cls === 'blocked' || cls === 'domain') {
@@ -770,13 +774,17 @@ export function assertSafeResolvedIp(
     if (provider && PUBLIC_ONLY_PROVIDERS.has(provider)) {
       throw new Error(`安全策略拦截：${provider} 连接器仅允许访问受信任的公网 HTTPS 端点`);
     }
+    const mustCheckAllowlist =
+      options?.enforcePrivateAllowlist === true ||
+      Boolean(options?.allowedPrivateHosts && options.allowedPrivateHosts.length > 0);
     if (
-      options?.allowedPrivateHosts &&
-      options.allowedPrivateHosts.length > 0 &&
-      !matchesAllowedPrivateTarget(options.hostname ?? ip, ip, options.allowedPrivateHosts)
+      mustCheckAllowlist &&
+      (!options?.allowedPrivateHosts ||
+        options.allowedPrivateHosts.length === 0 ||
+        !matchesAllowedPrivateTarget(options.hostname ?? ip, ip, options.allowedPrivateHosts))
     ) {
       throw new Error(
-        `安全策略拦截：内网目标 ${options.hostname ?? ip} (${ip}) 未列入服务端 LUYPAGE_ALLOWED_PRIVATE_HOSTS 白名单`,
+        `安全策略拦截：内网或回环目标 ${options?.hostname ?? ip} (${ip}) 未列入服务端 LUYPAGE_ALLOWED_PRIVATE_HOSTS 授权白名单`,
       );
     }
   }
@@ -1256,8 +1264,8 @@ export function assertReadonlyWorkloadClientCertPem(
     );
   }
 
-  if (leaf.hasKeyUsage && !leaf.hasDigitalSignature) {
-    throw new Error('客户端证书缺少 digitalSignature 数字签名密钥用途');
+  if (!leaf.hasKeyUsage || !leaf.hasDigitalSignature) {
+    throw new Error('安全策略拦截：客户端证书必须包含 KeyUsage 扩展且具备 digitalSignature 数字签名密钥用途');
   }
   if (!leaf.hasExtKeyUsage || !leaf.hasClientAuthEku) {
     throw new Error('安全策略拦截：客户端证书缺少 TLS clientAuth 客户端认证扩展用途（禁止上传服务端 TLS 证书）');

@@ -15,6 +15,7 @@ import {
   rotateVaultSecrets,
   scrubNonCompliantConnections,
   syncServiceConnection,
+  verifyVaultDecryptableReadOnly,
 } from '@luypage/persistence';
 import { createApp } from '../app';
 import { RevocationGuard } from './luyca-guard';
@@ -279,11 +280,16 @@ export async function startLuyPageNodeServer(
   const identityCaPem = config.tls?.identityCaPem
     ? String(config.tls.identityCaPem)
     : undefined;
-  let pinnedIdentityId = config.workload?.expectedIdentityId?.trim() || undefined;
+  const pinnedIdentityId = config.workload?.expectedIdentityId?.trim() || undefined;
   const hasServerMountedCert = Boolean(config.workload?.certPem && config.workload?.keyPem);
 
   if (hasServerMountedCert) {
-    const verifiedMounted = await verifyWorkloadClientCredentials(
+    if (!pinnedIdentityId) {
+      throw new Error(
+        'Refusing to start with server-mounted workload certificate without explicit LUYPAGE_WORKLOAD_IDENTITY_ID (workload.expectedIdentityId) independent identity pinning.',
+      );
+    }
+    await verifyWorkloadClientCredentials(
       {
         clientCertPem: String(config.workload!.certPem),
         clientKeyPem: String(config.workload!.keyPem),
@@ -291,10 +297,10 @@ export async function startLuyPageNodeServer(
       {
         expectedTrustDomain,
         expectedIdentityId: pinnedIdentityId,
+        requirePinnedIdentity: true,
         identityCaPem,
       },
     );
-    pinnedIdentityId = verifiedMounted.identityId;
   }
 
   const workloadPolicy: WorkloadIdentityPolicy = {
@@ -305,6 +311,12 @@ export async function startLuyPageNodeServer(
     hasServerMountedCert,
   };
 
+  // P1-07: Default-deny unlisted private targets in production mtls mode; in local dev mode default to loopback unless allowlist is explicitly provided
+  const effectiveAllowedPrivateHosts =
+    config.authMode === 'local' && allowedPrivateHosts.length === 0
+      ? ['127.0.0.1', 'localhost', '::1']
+      : allowedPrivateHosts;
+
   const serverConnectorTransport = createNodeHttpsConnectorTransport({
     workloadPolicy,
     mountedWorkload: hasServerMountedCert
@@ -314,50 +326,70 @@ export async function startLuyPageNodeServer(
           caCertPem: config.workload?.caCertPem ?? config.luyca?.pollRootCaPem,
         }
       : undefined,
-    allowedPrivateHosts,
+    allowedPrivateHosts: effectiveAllowedPrivateHosts,
+    enforcePrivateAllowlist: true,
   });
 
   const sqliteDb = new SqliteD1Database(config.dbPath);
-  sqliteDb.applyMigrations(config.migrationsDir);
+  try {
+    sqliteDb.applyMigrations(config.migrationsDir);
 
-  const effectiveMasterKey =
-    config.masterKey?.trim() ||
-    (config.authMode === 'local' ? 'luypage-local-dev-master-key-32b' : '');
+    const effectiveMasterKey =
+      config.masterKey?.trim() ||
+      (config.authMode === 'local' ? 'luypage-local-dev-master-key-32b' : '');
 
-  if (effectiveMasterKey) {
-    // 1. P1-20: Automatically complete vault key rotation & single-key verification on startup
-    if (config.previousMasterKey?.trim()) {
-      const rot = await rotateVaultSecrets(
+    if (effectiveMasterKey) {
+      // 0. P0-#20: Strictly READ-ONLY decryptability preflight BEFORE any rotation or scrubber!
+      // If LUYPAGE_MASTER_KEY is misconfigured (or LUYPAGE_PREVIOUS_MASTER_KEY was omitted during rotation),
+      // abort startup immediately while leaving all stored ciphertexts, snapshots, and indexes 100% intact.
+      await verifyVaultDecryptableReadOnly(
         sqliteDb.asD1(),
         effectiveMasterKey,
         config.previousMasterKey,
         config.authMode === 'local',
       );
-      if (rot.rotatedConnections > 0 || rot.rotatedAiSettings > 0) {
-        console.info(
+
+      // 1. P1-#20: Automatically complete vault key rotation & single-key verification on startup
+      if (config.previousMasterKey?.trim()) {
+        const rot = await rotateVaultSecrets(
+          sqliteDb.asD1(),
+          effectiveMasterKey,
+          config.previousMasterKey,
+          config.authMode === 'local',
+        );
+        if (rot.rotatedConnections > 0 || rot.rotatedAiSettings > 0) {
+          console.info(
+            JSON.stringify({
+              event: 'vault_secrets_rotated',
+              ...rot,
+            }),
+          );
+        }
+      }
+      // 2. P0-#01: Scan decrypted connections and disable + scrub ONLY verified policy-violating mTLS credentials
+      const scrubbed = await scrubNonCompliantConnections(
+        sqliteDb.asD1(),
+        effectiveMasterKey,
+        config.previousMasterKey,
+        workloadPolicy,
+      );
+      if (scrubbed.scrubbedIds.length > 0) {
+        console.warn(
           JSON.stringify({
-            event: 'vault_secrets_rotated',
-            ...rot,
+            event: 'scrubbed_non_compliant_connections',
+            ids: scrubbed.scrubbedIds,
           }),
         );
       }
     }
-    // 2. P0-01: Scan existing connections and disable + scrub any non-compliant stored mTLS credentials
-    const scrubbed = await scrubNonCompliantConnections(
-      sqliteDb.asD1(),
-      effectiveMasterKey,
-      config.previousMasterKey,
-      workloadPolicy,
-    );
-    if (scrubbed.scrubbedIds.length > 0) {
-      console.warn(
-        JSON.stringify({
-          event: 'scrubbed_non_compliant_connections',
-          ids: scrubbed.scrubbedIds,
-        }),
-      );
-    }
+  } catch (startupErr) {
+    sqliteDb.close();
+    throw startupErr;
   }
+
+  const effectiveMasterKey =
+    config.masterKey?.trim() ||
+    (config.authMode === 'local' ? 'luypage-local-dev-master-key-32b' : '');
 
   let luycaGuard: RevocationGuard | undefined;
   if (config.luyca) {
@@ -612,10 +644,16 @@ export function loadConfigFromEnv(env: NodeJS.ProcessEnv = process.env): LuyPage
       'LUYPAGE_WORKLOAD_CERT_PATH and LUYPAGE_WORKLOAD_KEY_PATH must be provided together.',
     );
   }
+  const explicitWorkloadId = env.LUYPAGE_WORKLOAD_IDENTITY_ID?.trim();
+  if (workloadCertPath && workloadKeyPath && !explicitWorkloadId) {
+    throw new Error(
+      'LUYPAGE_WORKLOAD_IDENTITY_ID is required when LUYPAGE_WORKLOAD_CERT_PATH is configured (independent workload identity pinning).',
+    );
+  }
   const workload =
-    env.LUYPAGE_WORKLOAD_IDENTITY_ID?.trim() || (workloadCertPath && workloadKeyPath)
+    explicitWorkloadId || (workloadCertPath && workloadKeyPath)
       ? {
-          expectedIdentityId: env.LUYPAGE_WORKLOAD_IDENTITY_ID?.trim() || undefined,
+          expectedIdentityId: explicitWorkloadId || undefined,
           ...(workloadCertPath && workloadKeyPath
             ? {
                 certPem: readFileSync(workloadCertPath),

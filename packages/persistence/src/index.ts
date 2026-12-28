@@ -47,6 +47,8 @@ export {
   isEncryptedSecretText,
   rotateVaultSecrets,
   sanitizeUpstreamError,
+  verifyVaultDecryptableReadOnly,
+  type VaultPreflightCheckResult,
   type VaultRotationReport,
 } from './crypto-vault';
 export {

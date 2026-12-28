@@ -98,6 +98,13 @@ class SqlitePreparedStatement {
   }
 }
 
+interface ExpectedForeignKey {
+  fromCols: readonly string[];
+  parentTable: string;
+  toCols: readonly string[];
+  onDelete?: string;
+}
+
 interface SchemaInspector {
   tables: Set<string>;
   triggers: Set<string>;
@@ -105,15 +112,23 @@ interface SchemaInspector {
   assertTableColumns: (file: string, table: string, requiredCols: readonly string[]) => void;
   assertPrimaryKey: (file: string, table: string, expectedPkCols: readonly string[]) => void;
   assertUniqueConstraint: (file: string, table: string, expectedCols: readonly string[]) => void;
+  assertForeignKey: (file: string, table: string, expected: ExpectedForeignKey) => void;
+  assertTableDdlContains: (file: string, table: string, requiredPatterns: readonly RegExp[]) => void;
+  assertMutationGuardsCheckEnforced: (file: string) => void;
   assertTriggers: (file: string, requiredTriggers: readonly string[]) => void;
 }
 
 function createSchemaInspector(sqlite: DatabaseSync): SchemaInspector {
   const masterRows = sqlite
-    .prepare("SELECT type, name FROM sqlite_master WHERE type IN ('table', 'trigger')")
-    .all() as { type: string; name: string }[];
+    .prepare("SELECT type, name, sql FROM sqlite_master WHERE type IN ('table', 'trigger')")
+    .all() as { type: string; name: string; sql: string | null }[];
   const tables = new Set(masterRows.filter(r => r.type === 'table').map(r => r.name));
   const triggers = new Set(masterRows.filter(r => r.type === 'trigger').map(r => r.name));
+  const tableDdlMap = new Map<string, string>(
+    masterRows
+      .filter(r => r.type === 'table')
+      .map(r => [r.name, (r.sql ?? '').replace(/\s+/g, ' ').trim()]),
+  );
 
   const tableInfoCache = new Map<string, { name: string; pk: number }[]>();
   const getTableInfo = (table: string): { name: string; pk: number }[] => {
@@ -207,6 +222,97 @@ function createSchemaInspector(sqlite: DatabaseSync): SchemaInspector {
     );
   };
 
+  const assertForeignKey = (
+    file: string,
+    table: string,
+    expected: ExpectedForeignKey,
+  ): void => {
+    const fkRows = sqlite
+      .prepare(`PRAGMA foreign_key_list("${table}")`)
+      .all() as {
+      id: number;
+      seq: number;
+      table: string;
+      from: string;
+      to: string;
+      on_delete: string;
+    }[];
+
+    const grouped = new Map<
+      number,
+      { parentTable: string; onDelete: string; pairs: { seq: number; from: string; to: string }[] }
+    >();
+    for (const r of fkRows) {
+      let g = grouped.get(r.id);
+      if (!g) {
+        g = {
+          parentTable: r.table.replace(/^"|"$/g, ''),
+          onDelete: (r.on_delete ?? 'NO ACTION').toUpperCase(),
+          pairs: [],
+        };
+        grouped.set(r.id, g);
+      }
+      g.pairs.push({ seq: r.seq, from: r.from, to: r.to });
+    }
+
+    const expectedDelete = expected.onDelete?.toUpperCase();
+    for (const g of grouped.values()) {
+      if (g.parentTable !== expected.parentTable) continue;
+      if (expectedDelete && g.onDelete !== expectedDelete) continue;
+      const sorted = [...g.pairs].sort((a, b) => a.seq - b.seq);
+      const fromCols = sorted.map(p => p.from);
+      const toCols = sorted.map(p => p.to);
+      if (
+        fromCols.length === expected.fromCols.length &&
+        fromCols.every((c, i) => c === expected.fromCols[i]) &&
+        toCols.length === expected.toCols.length &&
+        toCols.every((c, i) => c === expected.toCols[i])
+      ) {
+        return;
+      }
+    }
+
+    throw new Error(
+      `SQLite schema integrity failure in ${file}: table "${table}" is missing required FOREIGN KEY (${expected.fromCols.join(', ')}) REFERENCES ${expected.parentTable}(${expected.toCols.join(', ')})${expectedDelete ? ` ON DELETE ${expectedDelete}` : ''}.`,
+    );
+  };
+
+  const assertTableDdlContains = (
+    file: string,
+    table: string,
+    requiredPatterns: readonly RegExp[],
+  ): void => {
+    const ddl = tableDdlMap.get(table) ?? '';
+    for (const pattern of requiredPatterns) {
+      if (!pattern.test(ddl)) {
+        throw new Error(
+          `SQLite schema integrity failure in ${file}: table "${table}" is missing required CHECK constraint matching ${String(pattern)}.`,
+        );
+      }
+    }
+  };
+
+  const assertMutationGuardsCheckEnforced = (file: string): void => {
+    assertTableDdlContains(file, 'mutation_guards', [/CHECK\s*\(\s*passed\s*=\s*1\s*\)/i]);
+    sqlite.exec('SAVEPOINT _luypage_guard_check_probe');
+    let rejectedInvalidGuard = false;
+    try {
+      sqlite
+        .prepare('INSERT INTO mutation_guards (id, passed) VALUES (?, 0)')
+        .run(`__probe_invalid_guard_${Date.now()}`);
+    } catch {
+      rejectedInvalidGuard = true;
+    } finally {
+      sqlite.exec('ROLLBACK TO _luypage_guard_check_probe');
+      sqlite.exec('RELEASE _luypage_guard_check_probe');
+    }
+    if (!rejectedInvalidGuard) {
+      throw new Error(
+        `SQLite schema integrity failure in ${file}: table "mutation_guards" failed behavioral CHECK(passed = 1) enforcement probe.`,
+      );
+    }
+  };
+
   const assertTriggers = (file: string, requiredTriggers: readonly string[]): void => {
     for (const trig of requiredTriggers) {
       if (!triggers.has(trig)) {
@@ -224,6 +330,9 @@ function createSchemaInspector(sqlite: DatabaseSync): SchemaInspector {
     assertTableColumns,
     assertPrimaryKey,
     assertUniqueConstraint,
+    assertForeignKey,
+    assertTableDdlContains,
+    assertMutationGuardsCheckEnforced,
     assertTriggers,
   };
 }
@@ -321,6 +430,65 @@ const MIGRATION_SPECS: readonly MigrationInvariantSpec[] = [
       ctx.assertPrimaryKey(file, 'mutation_receipts', ['owner_id', 'operation_id']);
       ctx.assertTableColumns(file, 'mutation_guards', ['id', 'passed']);
       ctx.assertPrimaryKey(file, 'mutation_guards', ['id']);
+      ctx.assertMutationGuardsCheckEnforced(file);
+      ctx.assertTableDdlContains(file, 'workspace_state', [
+        /CHECK\s*\(\s*data_revision\s*>=\s*0\s*\)/i,
+        /json_valid\s*\(\s*preferences\s*\)/i,
+      ]);
+      ctx.assertTableDdlContains(file, 'bookmarks', [/CHECK\s*\(\s*version\s*>\s*0\s*\)/i]);
+      ctx.assertForeignKey(file, 'auth_identities', {
+        fromCols: ['owner_id'],
+        parentTable: 'users',
+        toCols: ['id'],
+        onDelete: 'CASCADE',
+      });
+      ctx.assertForeignKey(file, 'workspace_state', {
+        fromCols: ['owner_id'],
+        parentTable: 'users',
+        toCols: ['id'],
+        onDelete: 'CASCADE',
+      });
+      ctx.assertForeignKey(file, 'groups', {
+        fromCols: ['owner_id'],
+        parentTable: 'users',
+        toCols: ['id'],
+        onDelete: 'CASCADE',
+      });
+      ctx.assertForeignKey(file, 'tags', {
+        fromCols: ['owner_id'],
+        parentTable: 'users',
+        toCols: ['id'],
+        onDelete: 'CASCADE',
+      });
+      ctx.assertForeignKey(file, 'bookmarks', {
+        fromCols: ['owner_id'],
+        parentTable: 'users',
+        toCols: ['id'],
+        onDelete: 'CASCADE',
+      });
+      ctx.assertForeignKey(file, 'bookmarks', {
+        fromCols: ['owner_id', 'group_id'],
+        parentTable: 'groups',
+        toCols: ['owner_id', 'id'],
+      });
+      ctx.assertForeignKey(file, 'bookmark_tags', {
+        fromCols: ['owner_id', 'bookmark_id'],
+        parentTable: 'bookmarks',
+        toCols: ['owner_id', 'id'],
+        onDelete: 'CASCADE',
+      });
+      ctx.assertForeignKey(file, 'bookmark_tags', {
+        fromCols: ['owner_id', 'tag_id'],
+        parentTable: 'tags',
+        toCols: ['owner_id', 'id'],
+        onDelete: 'CASCADE',
+      });
+      ctx.assertForeignKey(file, 'mutation_receipts', {
+        fromCols: ['owner_id'],
+        parentTable: 'users',
+        toCols: ['id'],
+        onDelete: 'CASCADE',
+      });
     },
   },
   {
@@ -385,6 +553,30 @@ const MIGRATION_SPECS: readonly MigrationInvariantSpec[] = [
         'error_code',
         'attempts',
       ]);
+      ctx.assertTableDdlContains(file, 'background_control', [
+        /CHECK\s*\(\s*singleton\s*=\s*1\s*\)/i,
+        /CHECK\s*\(\s*dispatch_epoch\s*>\s*0\s*\)/i,
+      ]);
+      ctx.assertForeignKey(file, 'background_jobs', {
+        fromCols: ['owner_id'],
+        parentTable: 'users',
+        toCols: ['id'],
+      });
+      ctx.assertForeignKey(file, 'job_chunks', {
+        fromCols: ['job_id'],
+        parentTable: 'background_jobs',
+        toCols: ['id'],
+      });
+      ctx.assertForeignKey(file, 'job_item_results', {
+        fromCols: ['job_id'],
+        parentTable: 'background_jobs',
+        toCols: ['id'],
+      });
+      ctx.assertForeignKey(file, 'outbox_events', {
+        fromCols: ['job_id', 'dispatch_epoch'],
+        parentTable: 'background_jobs',
+        toCols: ['id', 'dispatch_epoch'],
+      });
       ctx.assertTriggers(file, [
         'background_job_transition',
         'background_job_identity',
@@ -427,6 +619,12 @@ const MIGRATION_SPECS: readonly MigrationInvariantSpec[] = [
         'updated_at',
       ]);
       ctx.assertPrimaryKey(file, 'ai_settings', ['owner_id']);
+      ctx.assertForeignKey(file, 'ai_settings', {
+        fromCols: ['owner_id'],
+        parentTable: 'users',
+        toCols: ['id'],
+        onDelete: 'CASCADE',
+      });
     },
   },
   {
@@ -445,6 +643,12 @@ const MIGRATION_SPECS: readonly MigrationInvariantSpec[] = [
         'version',
       ]);
       ctx.assertPrimaryKey(file, 'memos', ['owner_id', 'id']);
+      ctx.assertForeignKey(file, 'memos', {
+        fromCols: ['owner_id'],
+        parentTable: 'users',
+        toCols: ['id'],
+        onDelete: 'CASCADE',
+      });
     },
   },
   {
@@ -487,6 +691,20 @@ const MIGRATION_SPECS: readonly MigrationInvariantSpec[] = [
         'version',
       ]);
       ctx.assertPrimaryKey(file, 'todos', ['owner_id', 'id']);
+      ctx.assertTableDdlContains(file, 'workspaces', [/json_valid\s*\(\s*layout_json\s*\)/i]);
+      ctx.assertTableDdlContains(file, 'todos', [/CHECK\s*\(\s*priority\s+IN/i]);
+      ctx.assertForeignKey(file, 'workspaces', {
+        fromCols: ['owner_id'],
+        parentTable: 'users',
+        toCols: ['id'],
+        onDelete: 'CASCADE',
+      });
+      ctx.assertForeignKey(file, 'todos', {
+        fromCols: ['owner_id'],
+        parentTable: 'users',
+        toCols: ['id'],
+        onDelete: 'CASCADE',
+      });
     },
   },
   {
@@ -553,6 +771,44 @@ const MIGRATION_SPECS: readonly MigrationInvariantSpec[] = [
         'updated_at',
       ]);
       ctx.assertPrimaryKey(file, 'resource_index', ['owner_id', 'id']);
+      ctx.assertTableDdlContains(file, 'service_connections', [
+        /CHECK\s*\(\s*auth_mode\s+IN/i,
+        /CHECK\s*\(\s*version\s*>\s*0\s*\)/i,
+      ]);
+      ctx.assertTableDdlContains(file, 'service_snapshots', [
+        /json_valid\s*\(\s*payload_json\s*\)/i,
+      ]);
+      ctx.assertTableDdlContains(file, 'inbox_items', [/CHECK\s*\(\s*severity\s+IN/i]);
+      ctx.assertForeignKey(file, 'service_connections', {
+        fromCols: ['owner_id'],
+        parentTable: 'users',
+        toCols: ['id'],
+        onDelete: 'CASCADE',
+      });
+      ctx.assertForeignKey(file, 'service_snapshots', {
+        fromCols: ['owner_id'],
+        parentTable: 'users',
+        toCols: ['id'],
+        onDelete: 'CASCADE',
+      });
+      ctx.assertForeignKey(file, 'service_snapshots', {
+        fromCols: ['owner_id', 'connection_id'],
+        parentTable: 'service_connections',
+        toCols: ['owner_id', 'id'],
+        onDelete: 'CASCADE',
+      });
+      ctx.assertForeignKey(file, 'inbox_items', {
+        fromCols: ['owner_id'],
+        parentTable: 'users',
+        toCols: ['id'],
+        onDelete: 'CASCADE',
+      });
+      ctx.assertForeignKey(file, 'resource_index', {
+        fromCols: ['owner_id'],
+        parentTable: 'users',
+        toCols: ['id'],
+        onDelete: 'CASCADE',
+      });
     },
   },
   {
@@ -561,6 +817,9 @@ const MIGRATION_SPECS: readonly MigrationInvariantSpec[] = [
     verifyComplete: (ctx, file) => {
       ctx.assertTableColumns(file, 'service_connections', ['config_json']);
       ctx.assertPrimaryKey(file, 'service_snapshots', ['owner_id', 'connection_id']);
+      ctx.assertTableDdlContains(file, 'service_connections', [
+        /json_valid\s*\(\s*config_json\s*\)/i,
+      ]);
     },
   },
   {
@@ -572,6 +831,13 @@ const MIGRATION_SPECS: readonly MigrationInvariantSpec[] = [
     verifyComplete: (ctx, file) => {
       ctx.assertTableColumns(file, 'service_connections', ['instance_uid', 'sync_seq']);
       ctx.assertTableColumns(file, 'inbox_items', ['archived_reason']);
+      ctx.assertTableDdlContains(file, 'service_connections', [
+        /CHECK\s*\(\s*sync_seq\s*>=\s*0\s*\)/i,
+        /'mtls_workload'/,
+      ]);
+      ctx.assertTableDdlContains(file, 'inbox_items', [
+        /archived_reason\s+IN\s*\(\s*'manual'\s*,\s*'auto'\s*\)/i,
+      ]);
     },
   },
 ];
