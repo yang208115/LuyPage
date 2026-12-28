@@ -140,6 +140,8 @@ export const todos = sqliteTable('todos', {
 export const serviceConnections = sqliteTable('service_connections', {
   ownerId: text('owner_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
   id: text('id').notNull(),
+  instanceUid: text('instance_uid').notNull(),
+  syncSeq: integer('sync_seq').notNull().default(0),
   provider: text('provider').$type<ServiceProvider>().notNull(),
   name: text('name').notNull(),
   baseUrl: text('base_url').notNull(),
@@ -159,6 +161,7 @@ export const serviceConnections = sqliteTable('service_connections', {
 }, t => [
   primaryKey({ columns: [t.ownerId, t.id] }),
   index('service_connections_provider').on(t.ownerId, t.provider, t.id),
+  check('service_connection_sync_seq_nonnegative', sql`${t.syncSeq} >= 0`),
 ]);
 
 export const serviceSnapshots = sqliteTable('service_snapshots', {
@@ -184,6 +187,7 @@ export const inboxItems = sqliteTable('inbox_items', {
   targetView: text('target_view').$type<HubTargetView>(),
   readAt: text('read_at'),
   archivedAt: text('archived_at'),
+  archivedReason: text('archived_reason').$type<'manual' | 'auto'>(),
   firstSeenAt: text('first_seen_at').notNull(),
   lastSeenAt: text('last_seen_at').notNull(),
 }, t => [

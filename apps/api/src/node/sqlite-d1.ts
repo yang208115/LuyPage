@@ -53,7 +53,7 @@ class SqlitePreparedStatement {
       return {
         results,
         success: true,
-        meta: makeD1Meta(0, 0, performance.now() - started),
+        meta: makeD1Meta(results.length, 0, performance.now() - started),
       };
     }
     const info = stmt.run(...this.boundValues);
@@ -98,119 +98,597 @@ class SqlitePreparedStatement {
   }
 }
 
-function detectPreExistingMigrations(sqlite: DatabaseSync, migrationFiles: string[]): string[] {
-  const tableRows = sqlite
-    .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-    .all() as { name: string }[];
-  const tables = new Set(tableRows.map(r => r.name));
+interface SchemaInspector {
+  tables: Set<string>;
+  triggers: Set<string>;
+  hasColumn: (table: string, col: string) => boolean;
+  assertTableColumns: (file: string, table: string, requiredCols: readonly string[]) => void;
+  assertPrimaryKey: (file: string, table: string, expectedPkCols: readonly string[]) => void;
+  assertUniqueConstraint: (file: string, table: string, expectedCols: readonly string[]) => void;
+  assertTriggers: (file: string, requiredTriggers: readonly string[]) => void;
+}
 
-  // If `users` does not exist, confirm no stray business tables exist on a fresh database
-  if (!tables.has('users')) {
-    const stray = ['workspace_state', 'bookmarks', 'workspaces', 'service_connections'].find(t =>
-      tables.has(t),
-    );
-    if (stray) {
+function createSchemaInspector(sqlite: DatabaseSync): SchemaInspector {
+  const masterRows = sqlite
+    .prepare("SELECT type, name FROM sqlite_master WHERE type IN ('table', 'trigger')")
+    .all() as { type: string; name: string }[];
+  const tables = new Set(masterRows.filter(r => r.type === 'table').map(r => r.name));
+  const triggers = new Set(masterRows.filter(r => r.type === 'trigger').map(r => r.name));
+
+  const tableInfoCache = new Map<string, { name: string; pk: number }[]>();
+  const getTableInfo = (table: string): { name: string; pk: number }[] => {
+    let cached = tableInfoCache.get(table);
+    if (!cached) {
+      cached = tables.has(table)
+        ? (sqlite.prepare(`PRAGMA table_info("${table}")`).all() as { name: string; pk: number }[])
+        : [];
+      tableInfoCache.set(table, cached);
+    }
+    return cached;
+  };
+
+  const hasColumn = (table: string, col: string): boolean =>
+    getTableInfo(table).some(c => c.name === col);
+
+  const assertTableColumns = (
+    file: string,
+    table: string,
+    requiredCols: readonly string[],
+  ): void => {
+    if (!tables.has(table)) {
       throw new Error(
-        `SQLite schema integrity failure: found "${stray}" without core "users" table`,
+        `SQLite schema integrity failure in ${file}: missing required table "${table}". Restore from backup or recreate missing table before starting LuyPage.`,
       );
     }
-    return [];
+    const existingCols = new Set(getTableInfo(table).map(c => c.name));
+    for (const col of requiredCols) {
+      if (!existingCols.has(col)) {
+        throw new Error(
+          `SQLite schema integrity failure in ${file}: table "${table}" is missing required column "${col}".`,
+        );
+      }
+    }
+  };
+
+  const assertPrimaryKey = (
+    file: string,
+    table: string,
+    expectedPkCols: readonly string[],
+  ): void => {
+    const pkCols = getTableInfo(table)
+      .filter(c => c.pk > 0)
+      .sort((a, b) => a.pk - b.pk)
+      .map(c => c.name);
+    if (
+      pkCols.length !== expectedPkCols.length ||
+      pkCols.some((col, idx) => col !== expectedPkCols[idx])
+    ) {
+      throw new Error(
+        `SQLite schema integrity failure in ${file}: table "${table}" primary key [${pkCols.join(', ')}] does not match expected [${expectedPkCols.join(', ')}].`,
+      );
+    }
+  };
+
+  const assertUniqueConstraint = (
+    file: string,
+    table: string,
+    expectedCols: readonly string[],
+  ): void => {
+    const pkCols = getTableInfo(table)
+      .filter(c => c.pk > 0)
+      .sort((a, b) => a.pk - b.pk)
+      .map(c => c.name);
+    if (
+      pkCols.length === expectedCols.length &&
+      pkCols.every((col, idx) => col === expectedCols[idx])
+    ) {
+      return;
+    }
+
+    const indexList = sqlite
+      .prepare(`PRAGMA index_list("${table}")`)
+      .all() as { name: string; unique: number; partial: number }[];
+    for (const idx of indexList) {
+      if (idx.unique !== 1 || idx.partial !== 0) continue;
+      const info = sqlite
+        .prepare(`PRAGMA index_info("${idx.name}")`)
+        .all() as { seqno: number; name: string }[];
+      const cols = info.sort((a, b) => a.seqno - b.seqno).map(c => c.name);
+      if (
+        cols.length === expectedCols.length &&
+        cols.every((col, i) => col === expectedCols[i])
+      ) {
+        return;
+      }
+    }
+
+    throw new Error(
+      `SQLite schema integrity failure in ${file}: table "${table}" is missing required UNIQUE(${expectedCols.join(', ')}) constraint.`,
+    );
+  };
+
+  const assertTriggers = (file: string, requiredTriggers: readonly string[]): void => {
+    for (const trig of requiredTriggers) {
+      if (!triggers.has(trig)) {
+        throw new Error(
+          `SQLite schema integrity failure in ${file}: missing required trigger "${trig}".`,
+        );
+      }
+    }
+  };
+
+  return {
+    tables,
+    triggers,
+    hasColumn,
+    assertTableColumns,
+    assertPrimaryKey,
+    assertUniqueConstraint,
+    assertTriggers,
+  };
+}
+
+interface MigrationInvariantSpec {
+  prefix: string;
+  anyArtifactPresent: (ctx: SchemaInspector) => boolean;
+  verifyComplete: (ctx: SchemaInspector, file: string) => void;
+}
+
+const MIGRATION_SPECS: readonly MigrationInvariantSpec[] = [
+  {
+    prefix: '0001_',
+    anyArtifactPresent: ctx =>
+      [
+        'users',
+        'auth_identities',
+        'workspace_state',
+        'groups',
+        'tags',
+        'bookmarks',
+        'bookmark_tags',
+        'mutation_receipts',
+        'mutation_guards',
+      ].some(t => ctx.tables.has(t)),
+    verifyComplete: (ctx, file) => {
+      ctx.assertTableColumns(file, 'users', ['id', 'created_at']);
+      ctx.assertPrimaryKey(file, 'users', ['id']);
+      ctx.assertTableColumns(file, 'auth_identities', [
+        'provider',
+        'issuer',
+        'subject',
+        'owner_id',
+        'display_name',
+      ]);
+      ctx.assertPrimaryKey(file, 'auth_identities', ['provider', 'issuer', 'subject']);
+      ctx.assertTableColumns(file, 'workspace_state', [
+        'owner_id',
+        'data_revision',
+        'preferences',
+      ]);
+      ctx.assertPrimaryKey(file, 'workspace_state', ['owner_id']);
+      ctx.assertTableColumns(file, 'groups', [
+        'owner_id',
+        'id',
+        'name',
+        'name_key',
+        'position',
+        'created_at',
+        'version',
+      ]);
+      ctx.assertPrimaryKey(file, 'groups', ['owner_id', 'id']);
+      ctx.assertUniqueConstraint(file, 'groups', ['owner_id', 'name_key']);
+      ctx.assertTableColumns(file, 'tags', [
+        'owner_id',
+        'id',
+        'name',
+        'name_key',
+        'created_at',
+        'version',
+      ]);
+      ctx.assertPrimaryKey(file, 'tags', ['owner_id', 'id']);
+      ctx.assertUniqueConstraint(file, 'tags', ['owner_id', 'name_key']);
+      ctx.assertTableColumns(file, 'bookmarks', [
+        'owner_id',
+        'id',
+        'url',
+        'normalized_url',
+        'title',
+        'title_key',
+        'note',
+        'search_key',
+        'group_id',
+        'pinned',
+        'position',
+        'pinned_position',
+        'icon_type',
+        'icon_key',
+        'created_at',
+        'updated_at',
+        'deleted_at',
+        'version',
+      ]);
+      ctx.assertPrimaryKey(file, 'bookmarks', ['owner_id', 'id']);
+      ctx.assertUniqueConstraint(file, 'bookmarks', ['owner_id', 'normalized_url']);
+      ctx.assertTableColumns(file, 'bookmark_tags', ['owner_id', 'bookmark_id', 'tag_id']);
+      ctx.assertPrimaryKey(file, 'bookmark_tags', ['owner_id', 'bookmark_id', 'tag_id']);
+      ctx.assertTableColumns(file, 'mutation_receipts', [
+        'owner_id',
+        'operation_id',
+        'request_hash',
+        'response_json',
+        'created_at',
+      ]);
+      ctx.assertPrimaryKey(file, 'mutation_receipts', ['owner_id', 'operation_id']);
+      ctx.assertTableColumns(file, 'mutation_guards', ['id', 'passed']);
+      ctx.assertPrimaryKey(file, 'mutation_guards', ['id']);
+    },
+  },
+  {
+    prefix: '0002_',
+    anyArtifactPresent: ctx =>
+      [
+        'background_control',
+        'background_jobs',
+        'job_chunks',
+        'job_item_results',
+        'outbox_events',
+        'background_failures',
+      ].some(t => ctx.tables.has(t)),
+    verifyComplete: (ctx, file) => {
+      ctx.assertTableColumns(file, 'background_control', ['singleton', 'dispatch_epoch', 'paused']);
+      ctx.assertTableColumns(file, 'background_jobs', [
+        'id',
+        'owner_id',
+        'kind',
+        'status',
+        'dispatch_epoch',
+        'total',
+        'cursor',
+        'lease_generation',
+        'created_at',
+        'updated_at',
+        'expires_at',
+        'results_expires_at',
+      ]);
+      ctx.assertUniqueConstraint(file, 'background_jobs', ['id', 'owner_id']);
+      ctx.assertUniqueConstraint(file, 'background_jobs', ['id', 'dispatch_epoch']);
+      ctx.assertTableColumns(file, 'job_chunks', [
+        'job_id',
+        'stage',
+        'chunk_index',
+        'object_key',
+        'byte_length',
+        'sha256',
+        'created_at',
+      ]);
+      ctx.assertUniqueConstraint(file, 'job_chunks', ['object_key']);
+      ctx.assertTableColumns(file, 'job_item_results', [
+        'job_id',
+        'source_index',
+        'outcome',
+        'lease_generation',
+        'updated_at',
+      ]);
+      ctx.assertTableColumns(file, 'outbox_events', [
+        'id',
+        'job_id',
+        'event_type',
+        'dispatch_epoch',
+        'status',
+        'available_at',
+        'created_at',
+      ]);
+      ctx.assertTableColumns(file, 'background_failures', [
+        'queue_name',
+        'message_id',
+        'status',
+        'error_code',
+        'attempts',
+      ]);
+      ctx.assertTriggers(file, [
+        'background_job_transition',
+        'background_job_identity',
+        'input_chunk_frozen',
+        'immutable_chunk',
+        'live_chunk_retention',
+        'item_result_insert_fence',
+        'item_result_update_fence',
+        'item_result_insert_counts',
+        'item_result_update_counts',
+        'import_cursor_contiguous',
+        'item_result_retention',
+        'immutable_outbox_identity',
+      ]);
+    },
+  },
+  {
+    prefix: '0003_',
+    anyArtifactPresent: ctx => ctx.hasColumn('workspace_state', 'homepage_preferences'),
+    verifyComplete: (ctx, file) => {
+      ctx.assertTableColumns(file, 'workspace_state', ['homepage_preferences']);
+    },
+  },
+  {
+    prefix: '0004_',
+    anyArtifactPresent: ctx => ctx.hasColumn('workspace_state', 'homepage_layout'),
+    verifyComplete: (ctx, file) => {
+      ctx.assertTableColumns(file, 'workspace_state', ['homepage_layout']);
+    },
+  },
+  {
+    prefix: '0005_',
+    anyArtifactPresent: ctx => ctx.tables.has('ai_settings'),
+    verifyComplete: (ctx, file) => {
+      ctx.assertTableColumns(file, 'ai_settings', [
+        'owner_id',
+        'base_url',
+        'api_key',
+        'model',
+        'updated_at',
+      ]);
+      ctx.assertPrimaryKey(file, 'ai_settings', ['owner_id']);
+    },
+  },
+  {
+    prefix: '0006_',
+    anyArtifactPresent: ctx => ctx.tables.has('memos'),
+    verifyComplete: (ctx, file) => {
+      ctx.assertTableColumns(file, 'memos', [
+        'owner_id',
+        'id',
+        'title',
+        'content',
+        'search_key',
+        'pinned',
+        'created_at',
+        'updated_at',
+        'version',
+      ]);
+      ctx.assertPrimaryKey(file, 'memos', ['owner_id', 'id']);
+    },
+  },
+  {
+    prefix: '0007_',
+    anyArtifactPresent: ctx => ctx.tables.has('workspaces') || ctx.tables.has('todos'),
+    verifyComplete: (ctx, file) => {
+      ctx.assertTableColumns(file, 'workspaces', [
+        'owner_id',
+        'id',
+        'slug',
+        'name',
+        'name_key',
+        'icon',
+        'template',
+        'position',
+        'is_default',
+        'wallpaper_id',
+        'layout_json',
+        'created_at',
+        'updated_at',
+        'version',
+      ]);
+      ctx.assertPrimaryKey(file, 'workspaces', ['owner_id', 'id']);
+      ctx.assertUniqueConstraint(file, 'workspaces', ['owner_id', 'slug']);
+      ctx.assertUniqueConstraint(file, 'workspaces', ['owner_id', 'name_key']);
+      ctx.assertTableColumns(file, 'todos', [
+        'owner_id',
+        'id',
+        'title',
+        'note',
+        'search_key',
+        'priority',
+        'due_date',
+        'pinned',
+        'completed',
+        'completed_at',
+        'position',
+        'created_at',
+        'updated_at',
+        'version',
+      ]);
+      ctx.assertPrimaryKey(file, 'todos', ['owner_id', 'id']);
+    },
+  },
+  {
+    prefix: '0008_',
+    anyArtifactPresent: ctx =>
+      ['service_connections', 'service_snapshots', 'inbox_items', 'resource_index'].some(t =>
+        ctx.tables.has(t),
+      ),
+    verifyComplete: (ctx, file) => {
+      ctx.assertTableColumns(file, 'service_connections', [
+        'owner_id',
+        'id',
+        'provider',
+        'name',
+        'base_url',
+        'browser_url',
+        'auth_mode',
+        'encrypted_credentials',
+        'credential_flags_json',
+        'enabled',
+        'poll_interval_sec',
+        'last_sync_at',
+        'last_status',
+        'last_error',
+        'created_at',
+        'updated_at',
+        'version',
+      ]);
+      ctx.assertPrimaryKey(file, 'service_connections', ['owner_id', 'id']);
+      ctx.assertTableColumns(file, 'service_snapshots', [
+        'owner_id',
+        'connection_id',
+        'provider',
+        'payload_json',
+        'fetched_at',
+      ]);
+      ctx.assertTableColumns(file, 'inbox_items', [
+        'owner_id',
+        'id',
+        'source',
+        'dedup_key',
+        'severity',
+        'title',
+        'summary',
+        'target_url',
+        'target_view',
+        'read_at',
+        'archived_at',
+        'first_seen_at',
+        'last_seen_at',
+      ]);
+      ctx.assertPrimaryKey(file, 'inbox_items', ['owner_id', 'id']);
+      ctx.assertUniqueConstraint(file, 'inbox_items', ['owner_id', 'dedup_key']);
+      ctx.assertTableColumns(file, 'resource_index', [
+        'owner_id',
+        'id',
+        'source',
+        'resource_type',
+        'title',
+        'subtitle',
+        'search_key',
+        'target_url',
+        'target_view',
+        'updated_at',
+      ]);
+      ctx.assertPrimaryKey(file, 'resource_index', ['owner_id', 'id']);
+    },
+  },
+  {
+    prefix: '0009_',
+    anyArtifactPresent: ctx => ctx.hasColumn('service_connections', 'config_json'),
+    verifyComplete: (ctx, file) => {
+      ctx.assertTableColumns(file, 'service_connections', ['config_json']);
+      ctx.assertPrimaryKey(file, 'service_snapshots', ['owner_id', 'connection_id']);
+    },
+  },
+  {
+    prefix: '0010_',
+    anyArtifactPresent: ctx =>
+      ctx.hasColumn('service_connections', 'instance_uid') ||
+      ctx.hasColumn('service_connections', 'sync_seq') ||
+      ctx.hasColumn('inbox_items', 'archived_reason'),
+    verifyComplete: (ctx, file) => {
+      ctx.assertTableColumns(file, 'service_connections', ['instance_uid', 'sync_seq']);
+      ctx.assertTableColumns(file, 'inbox_items', ['archived_reason']);
+    },
+  },
+];
+
+function assertDatabaseForeignKeysAndQuickCheck(sqlite: DatabaseSync): void {
+  const quickRows = sqlite.prepare('PRAGMA quick_check').all() as { quick_check?: string }[];
+  if (quickRows.length !== 1 || quickRows[0]?.quick_check !== 'ok') {
+    throw new Error(
+      `Refusing to open corrupted SQLite database: PRAGMA quick_check returned ${JSON.stringify(quickRows)}`,
+    );
   }
 
-  // 1. Prefer Wrangler / Cloudflare D1 `d1_migrations` history table when present
-  if (tables.has('d1_migrations')) {
+  const fkErrors = sqlite.prepare('PRAGMA foreign_key_check').all() as {
+    table?: string;
+    rowid?: number;
+    parent?: string;
+    fkid?: number;
+  }[];
+  if (fkErrors.length > 0) {
+    const first = fkErrors[0]!;
+    throw new Error(
+      `Refusing to adopt/open SQLite database with ${fkErrors.length} foreign key violation(s) (first: table="${first.table ?? 'unknown'}", rowid=${String(first.rowid ?? '?')}, parent="${first.parent ?? 'unknown'}"). Repair orphaned rows before starting LuyPage.`,
+    );
+  }
+}
+
+function verifyRecordedMigrationSet(
+  sqlite: DatabaseSync,
+  migrationFiles: string[],
+  recordedSet: ReadonlySet<string>,
+  sourceLabel: string,
+): string[] {
+  const ctx = createSchemaInspector(sqlite);
+  const unknown = [...recordedSet].filter(name => !migrationFiles.includes(name));
+  if (unknown.length > 0) {
+    throw new Error(
+      `SQLite migration history (${sourceLabel}) contains unrecognized migration(s): ${unknown.join(', ')}`,
+    );
+  }
+
+  const contiguous: string[] = [];
+  let seenGap = false;
+  for (const file of migrationFiles) {
+    const isRecorded = recordedSet.has(file);
+    const spec = MIGRATION_SPECS.find(s => file.startsWith(s.prefix));
+    if (isRecorded) {
+      if (seenGap) {
+        throw new Error(
+          `SQLite migration history (${sourceLabel}) is non-contiguous: "${file}" is recorded while an earlier migration is missing.`,
+        );
+      }
+      if (spec) {
+        spec.verifyComplete(ctx, file);
+      }
+      contiguous.push(file);
+    } else {
+      seenGap = true;
+      if (spec && spec.anyArtifactPresent(ctx)) {
+        throw new Error(
+          `SQLite schema integrity failure (${sourceLabel}): migration "${file}" is not recorded in history, yet its schema objects already exist in the database.`,
+        );
+      }
+    }
+  }
+
+  assertDatabaseForeignKeysAndQuickCheck(sqlite);
+  return contiguous;
+}
+
+function detectPreExistingMigrations(sqlite: DatabaseSync, migrationFiles: string[]): string[] {
+  const ctx = createSchemaInspector(sqlite);
+
+  // 1. If Wrangler / Cloudflare D1 `d1_migrations` history table exists and has entries, verify BOTH
+  //    history continuity, actual table/column/unique/trigger completeness, AND foreign key integrity!
+  if (ctx.tables.has('d1_migrations')) {
     const d1Rows = sqlite
       .prepare('SELECT name FROM d1_migrations ORDER BY id ASC')
       .all() as { name: string }[];
-    const d1Names = new Set(d1Rows.map(r => r.name));
-    const matched = migrationFiles.filter(f => d1Names.has(f));
-    if (matched.length > 0) {
-      return matched;
+    if (d1Rows.length > 0) {
+      return verifyRecordedMigrationSet(
+        sqlite,
+        migrationFiles,
+        new Set(d1Rows.map(r => r.name)),
+        'd1_migrations',
+      );
     }
   }
 
-  // 2. Structural schema inspection for raw D1/SQLite dumps missing migration metadata tables
-  const hasColumn = (table: string, col: string): boolean => {
-    if (!tables.has(table)) return false;
-    const cols = sqlite.prepare(`PRAGMA table_info("${table}")`).all() as { name: string }[];
-    return cols.some(c => c.name === col);
-  };
+  // 2. Fresh database check: if no migration artifacts exist at all, verify quick_check & return []
+  const anyBusinessArtifact = MIGRATION_SPECS.some(s => s.anyArtifactPresent(ctx));
+  if (!anyBusinessArtifact) {
+    assertDatabaseForeignKeysAndQuickCheck(sqlite);
+    return [];
+  }
 
-  const checks: { prefix: string; present: () => boolean }[] = [
-    {
-      prefix: '0001_',
-      present: () =>
-        tables.has('users') &&
-        tables.has('auth_identities') &&
-        tables.has('workspace_state') &&
-        tables.has('groups') &&
-        tables.has('tags') &&
-        tables.has('bookmarks') &&
-        tables.has('mutation_receipts'),
-    },
-    {
-      prefix: '0002_',
-      present: () => tables.has('background_control') && tables.has('background_jobs'),
-    },
-    {
-      prefix: '0003_',
-      present: () => hasColumn('workspace_state', 'homepage_preferences'),
-    },
-    {
-      prefix: '0004_',
-      present: () => hasColumn('workspace_state', 'homepage_layout'),
-    },
-    {
-      prefix: '0005_',
-      present: () => tables.has('ai_settings'),
-    },
-    {
-      prefix: '0006_',
-      present: () => tables.has('memos'),
-    },
-    {
-      prefix: '0007_',
-      present: () => tables.has('workspaces') && tables.has('todos'),
-    },
-    {
-      prefix: '0008_',
-      present: () =>
-        tables.has('service_connections') &&
-        tables.has('service_snapshots') &&
-        tables.has('inbox_items') &&
-        tables.has('resource_index'),
-    },
-    {
-      prefix: '0009_',
-      present: () => hasColumn('service_connections', 'config_json'),
-    },
-  ];
-
+  // 3. Historyless pre-existing database: detect contiguous prefix and verify EVERY required table,
+  //    column, primary key, unique index, trigger, and foreign key constraint!
   const detected: string[] = [];
   let stopped = false;
 
   for (const file of migrationFiles) {
-    const rule = checks.find(c => file.startsWith(c.prefix));
-    if (!rule) continue;
-    const isPresent = rule.present();
-    if (!stopped && isPresent) {
+    const spec = MIGRATION_SPECS.find(s => file.startsWith(s.prefix));
+    if (!spec) continue;
+    const hasArtifact = spec.anyArtifactPresent(ctx);
+    if (!stopped && hasArtifact) {
+      spec.verifyComplete(ctx, file);
       detected.push(file);
-    } else if (!isPresent) {
+    } else if (!hasArtifact) {
       stopped = true;
     } else {
-      // Later migration table exists while an earlier migration is missing!
       throw new Error(
-        `SQLite schema integrity failure: migration "${file}" artifacts exist while an earlier migration is missing`,
+        `SQLite schema integrity failure: migration "${file}" artifacts exist while an earlier migration is missing.`,
       );
     }
   }
 
-  // Verify foreign key consistency before adopting an external database
-  const fkErrors = sqlite.prepare('PRAGMA foreign_key_check').all();
-  if (fkErrors.length > 0) {
-    throw new Error(`Refusing to adopt SQLite database with ${fkErrors.length} foreign key violation(s)`);
-  }
-
+  assertDatabaseForeignKeysAndQuickCheck(sqlite);
   return detected;
 }
 
@@ -248,8 +726,9 @@ export class SqliteD1Database {
       .all() as { name: string }[];
     const applied = new Set(appliedRows.map(r => r.name));
 
-    // Safely adopt existing D1 / SQLite databases that lack _luypage_migrations history
-    if (applied.size === 0) {
+    if (applied.size > 0) {
+      verifyRecordedMigrationSet(this.sqlite, files, applied, '_luypage_migrations');
+    } else {
       const preExisting = detectPreExistingMigrations(this.sqlite, files);
       if (preExisting.length > 0) {
         const now = new Date().toISOString();
@@ -287,6 +766,8 @@ export class SqliteD1Database {
         throw err;
       }
     }
+
+    assertDatabaseForeignKeysAndQuickCheck(this.sqlite);
     return newlyApplied;
   }
 

@@ -38,19 +38,26 @@ export {
 } from './workspaces';
 export {
   assertStrongMasterKey,
+  canDecryptCredentialsWithKey,
+  canDecryptSecretTextWithKey,
   encryptCredentials,
   decryptCredentials,
   encryptSecretText,
   decryptSecretText,
   isEncryptedSecretText,
+  rotateVaultSecrets,
   sanitizeUpstreamError,
+  type VaultRotationReport,
 } from './crypto-vault';
 export {
+  createFetchConnectorTransport,
   fetchConnectorTransport,
   getIntegrationsOverview,
   saveServiceConnection,
   deleteServiceConnection,
   syncServiceConnection,
+  scrubNonCompliantConnections,
+  summarizeWorkloadPolicy,
   metapiRefreshHealthAction,
   metapiRefreshAccountBalanceAction,
   metapiClearRouteCooldownAction,
@@ -61,4 +68,5 @@ export {
   type ConnectorRequestOptions,
   type ConnectorResponse,
   type ConnectorTransport,
+  type FetchConnectorTransportOptions,
 } from './integrations';

@@ -3,7 +3,8 @@ import type { IncomingMessage } from 'node:http';
 import type { PeerCertificate, TLSSocket } from 'node:tls';
 import type { Hono, MiddlewareHandler } from 'hono';
 import { createMiddleware } from 'hono/factory';
-import { AppError } from '@luypage/contracts';
+import { AppError, type WorkloadIdentityPolicy } from '@luypage/contracts';
+import type { ConnectorTransport } from '@luypage/persistence';
 import type { AppEnv } from '../context';
 import {
   type IdentityRole,
@@ -23,6 +24,8 @@ export interface NodeAuthOptions {
   webhookToken?: string;
   masterKey?: string;
   previousMasterKey?: string;
+  connectorTransport?: ConnectorTransport;
+  workloadPolicy?: WorkloadIdentityPolicy;
 }
 
 function verifyBearerSecret(authHeader: string | undefined, expectedToken: string): boolean {
@@ -185,7 +188,10 @@ export function createNodeAuthMiddleware(
     const incoming = rawEnv.incoming as IncomingMessage | undefined;
     rawEnv.DB = getDb();
     rawEnv.APP_ORIGIN = getAppOrigin();
-    c.set('connectorTransport', nodeHttpsConnectorTransport);
+    c.set('connectorTransport', options.connectorTransport ?? nodeHttpsConnectorTransport);
+    if (options.workloadPolicy) {
+      c.set('workloadPolicy', options.workloadPolicy);
+    }
     if (options.masterKey) {
       c.set('masterKey', options.masterKey);
     }

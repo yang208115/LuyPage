@@ -129,6 +129,13 @@ function generateTestPki(dir: string) {
     'subjectAltName = URI:spiffe://luyca.internal/workload/id_01arz3ndektsv4rrffq69g5fdy',
   ]);
 
+  const unpinnedOtherWorkload = issueCert('other-workload', [
+    'basicConstraints = critical, CA:FALSE',
+    'keyUsage = critical, digitalSignature',
+    'extendedKeyUsage = clientAuth',
+    'subjectAltName = URI:spiffe://luyca.internal/workload/id_01arz3ndektsv4rrffq69g5fzz',
+  ]);
+
   return {
     caPem: readFileSync(caCert, 'utf8'),
     server,
@@ -136,6 +143,7 @@ function generateTestPki(dir: string) {
     personalPhone,
     deviceNode,
     readonlyWorkload,
+    unpinnedOtherWorkload,
   };
 }
 
@@ -236,6 +244,9 @@ describe('VPS Node.js native LuyCA SPIFFE mTLS + local SQLite WAL host', () => {
         certPem: pki.server.certPem,
         keyPem: pki.server.keyPem,
         identityCaPem: pki.caPem,
+      },
+      workload: {
+        expectedIdentityId: 'id_01arz3ndektsv4rrffq69g5fdy',
       },
       luyca: {
         revocationPubkeyBase64: ed25519PubBase64,
@@ -344,7 +355,26 @@ describe('VPS Node.js native LuyCA SPIFFE mTLS + local SQLite WAL host', () => {
     });
     expect(rejectAdminPem.status).toBe(422);
 
-    // Uploading a read-only workload certificate succeeds!
+    // P0-01: Uploading a DIFFERENT (unpinned) workload certificate MUST also be rejected (422)!
+    const rejectOtherWorkload = await mtlsFetch(running.port, pki.caPem, origin, {
+      method: 'PUT',
+      path: '/api/integrations/connections',
+      client: pki.adminClient,
+      body: {
+        operationId: crypto.randomUUID(),
+        provider: 'luyca',
+        name: 'Unpinned Other Workload',
+        baseUrl: 'https://ca.int.lyuy.top',
+        authMode: 'mtls_cert',
+        credentials: {
+          clientCertPem: pki.unpinnedOtherWorkload.certPem,
+          clientKeyPem: pki.unpinnedOtherWorkload.keyPem,
+        },
+      },
+    });
+    expect(rejectOtherWorkload.status).toBe(422);
+
+    // Uploading the single pinned read-only workload certificate succeeds!
     const acceptWorkloadPem = await mtlsFetch(running.port, pki.caPem, origin, {
       method: 'PUT',
       path: '/api/integrations/connections',
@@ -570,10 +600,13 @@ describe('VPS Node.js native LuyCA SPIFFE mTLS + local SQLite WAL host', () => {
     );
     seedDb.close();
 
-    // Reopen with full 0001..0009 migrations directory -> must detect 0001..0008 baseline and apply only 0009!
+    // Reopen with full 0001..0010 migrations directory -> must detect 0001..0008 baseline and apply 0009 + 0010!
     const adoptedDb = new SqliteD1Database(adoptDbPath);
     const newlyApplied = adoptedDb.applyMigrations(allMigrationsDir);
-    expect(newlyApplied).toEqual(['0009_phase3_integrations.sql']);
+    expect(newlyApplied).toEqual([
+      '0009_phase3_integrations.sql',
+      '0010_sync_fences_and_archive_reason.sql',
+    ]);
     const userRow = await adoptedDb
       .asD1()
       .prepare("SELECT id FROM users WHERE id = 'u-legacy'")

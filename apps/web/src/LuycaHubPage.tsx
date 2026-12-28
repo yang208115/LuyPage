@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import {
   ArrowUpRight,
   Check,
@@ -10,13 +10,19 @@ import {
   Plus,
   RefreshCw,
   ShieldAlert,
-  ShieldCheck,
   Terminal,
 } from 'lucide-react';
+import type {
+  LuycaCertSummary,
+  LuycaIdentitySummary,
+  LuycaSnapshot,
+  LuycaTemplateSummary,
+  ServiceConnection,
+} from '@luypage/contracts';
 import { useQueryClient } from '@tanstack/react-query';
 import { useCommand } from './api';
-import { useIntegrationsOverview } from './data';
-import { useDirectUpstreamAction } from './lib/direct-upstream';
+import { computeSnapshotStaleNotice, useIntegrationsOverview } from './data';
+import { directUpstreamRequest, useDirectUpstreamAction } from './lib/direct-upstream';
 import {
   downloadTextFile,
   generateBrowserEcdsaP256Csr,
@@ -37,6 +43,55 @@ import { cn } from '@/lib/utils';
 
 export type LuycaHubTab = 'ssh' | 'certs' | 'identities' | 'trust';
 
+/**
+ * Resolves the approved HTTPS direct-connect origin for LuyCA browser mTLS calls.
+ * Always prioritizes the operator-configured `connection.browserUrl` (which aligns with
+ * `LUYPAGE_DIRECT_CONNECT_ORIGINS` CSP), NEVER letting remote `snapshot.serverExternalUrl`
+ * redirect privileged client-certificate requests to an unapproved host (P1-04).
+ */
+export function resolveApprovedDirectLuycaBaseUrl(
+  connection: ServiceConnection | undefined,
+  snapshot: Pick<LuycaSnapshot, 'browserUrl'> | null,
+): string | null {
+  const candidate = connection?.browserUrl || snapshot?.browserUrl || '';
+  const safe = safeWebsite(candidate)?.replace(/\/+$/, '');
+  if (!safe) return null;
+  try {
+    const parsed = new URL(safe);
+    const isLocalLoopback =
+      parsed.hostname === '127.0.0.1' ||
+      parsed.hostname === 'localhost' ||
+      parsed.hostname === '[::1]';
+    if (parsed.protocol !== 'https:' && !isLocalLoopback) {
+      return null;
+    }
+    return parsed.origin + (parsed.pathname === '/' ? '' : parsed.pathname);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Selects a real LuyCA template ID from a trusted loaded template list.
+ * NEVER guesses or falls back to category names such as `'server_tls'` (whose real built-in
+ * template ID in LuyCA is `'internal-web'`) when the template list is unavailable (P1-04).
+ */
+export function resolveTrustedLuycaTemplateId(
+  selectedTemplateId: string,
+  templates: readonly LuycaTemplateSummary[],
+): string | null {
+  if (templates.length === 0) return null;
+  if (selectedTemplateId) {
+    const exact = templates.find(t => t.id === selectedTemplateId);
+    if (exact) return exact.id;
+  }
+  return (
+    templates.find(t => t.category === 'server_tls')?.id ??
+    templates[0]?.id ??
+    null
+  );
+}
+
 export function LuycaHubPage({
   initialTab = 'ssh',
   onOpenSettings,
@@ -53,9 +108,17 @@ export function LuycaHubPage({
   const syncCmd = useCommand(send);
   const directCmd = useDirectUpstreamAction();
   const overview = useIntegrationsOverview();
+  const luycaConnection = overview.data?.connections.find(c => c.provider === 'luyca');
   const snapshot = overview.data?.luyca ?? null;
+  const directBaseUrl = resolveApprovedDirectLuycaBaseUrl(luycaConnection, snapshot);
 
   const [tab, setTab] = useState<LuycaHubTab>(initialTab);
+
+  // Browser Direct mTLS loaded admin lists (used when server connector runs in public/minimal mode)
+  const [directTemplates, setDirectTemplates] = useState<LuycaTemplateSummary[]>([]);
+  const [directCertificates, setDirectCertificates] = useState<LuycaCertSummary[] | null>(null);
+  const [directIdentities, setDirectIdentities] = useState<LuycaIdentitySummary[] | null>(null);
+  const [directLoading, setDirectLoading] = useState(false);
 
   // SSH Self-Service Signer State
   const [sshPrincipals, setSshPrincipals] = useState('yang,root');
@@ -74,7 +137,7 @@ export function LuycaHubPage({
   const [certCommonName, setCertCommonName] = useState('app.int.lyuy.top');
   const [certDnsInput, setCertDnsInput] = useState('app.int.lyuy.top');
   const [certIpInput, setCertIpInput] = useState('');
-  const [certLabel, setCertLabel] = useState('');
+  const [certLabel] = useState('');
   const [certFenceError, setCertFenceError] = useState<string | null>(null);
   const [certResult, setCertResult] = useState<{
     privateKeyPem: string;
@@ -94,6 +157,77 @@ export function LuycaHubPage({
     token: string;
   } | null>(null);
 
+  const availableTemplates =
+    snapshot && snapshot.templates.length > 0 ? snapshot.templates : directTemplates;
+  const effectiveTemplateId = resolveTrustedLuycaTemplateId(certTemplateId, availableTemplates);
+  const displayedCertificates =
+    snapshot && snapshot.certificates.length > 0
+      ? snapshot.certificates
+      : (directCertificates ?? snapshot?.certificates ?? []);
+  const displayedIdentities =
+    snapshot && snapshot.identities.length > 0
+      ? snapshot.identities
+      : (directIdentities ?? snapshot?.identities ?? []);
+
+  useEffect(() => {
+    if (!directBaseUrl) return;
+    if ((tab === 'certs' && availableTemplates.length === 0) || (tab === 'identities' && displayedIdentities.length === 0 && (!snapshot || snapshot.accessLevel === 'public'))) {
+      void loadDirectAdminSummaryQuietly(directBaseUrl);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab, directBaseUrl]);
+
+  async function loadDirectAdminSummaryQuietly(baseUrl: string) {
+    if (directLoading) return;
+    setDirectLoading(true);
+    try {
+      const [tplRes, certRes, idRes] = await Promise.all([
+        directUpstreamRequest<{ templates?: LuycaTemplateSummary[] }>(
+          baseUrl,
+          '/api/v1/admin/templates',
+          { method: 'GET' },
+        ).catch(() => null),
+        directUpstreamRequest<{
+          certificates?: (Omit<LuycaCertSummary, 'daysRemaining'> & {
+            daysRemaining?: number;
+            revokedAt?: string;
+          })[];
+        }>(baseUrl, '/api/v1/admin/certificates', { method: 'GET' }).catch(() => null),
+        directUpstreamRequest<{ identities?: LuycaIdentitySummary[] }>(
+          baseUrl,
+          '/api/v1/admin/identities',
+          { method: 'GET' },
+        ).catch(() => null),
+      ]);
+      if (tplRes && Array.isArray(tplRes.templates)) {
+        setDirectTemplates(tplRes.templates);
+      }
+      if (certRes && Array.isArray(certRes.certificates)) {
+        const nowMs = Date.now();
+        setDirectCertificates(
+          certRes.certificates
+            .filter(c => !c.revokedAt)
+            .slice(0, 200)
+            .map(c => ({
+              ...c,
+              label: c.label ?? '',
+              dnsNames: c.dnsNames ?? [],
+              ipAddresses: c.ipAddresses ?? [],
+              daysRemaining:
+                typeof c.daysRemaining === 'number'
+                  ? c.daysRemaining
+                  : Math.floor(((Date.parse(c.notAfter) || nowMs) - nowMs) / 86_400_000),
+            })),
+        );
+      }
+      if (idRes && Array.isArray(idRes.identities)) {
+        setDirectIdentities(idRes.identities);
+      }
+    } finally {
+      setDirectLoading(false);
+    }
+  }
+
   function invalidateAll() {
     void client.invalidateQueries({ queryKey: ['private', session.user.id, 'integrations'] });
     void client.invalidateQueries({ queryKey: ['private', session.user.id, 'inbox'] });
@@ -107,7 +241,12 @@ export function LuycaHubPage({
 
   async function handleRefresh() {
     if (syncCmd.pending) return;
-    await syncCmd.execute('/api/integrations/connections/luyca/sync', 'POST', {});
+    await syncCmd
+      .execute('/api/integrations/connections/luyca/sync', 'POST', {})
+      .catch(() => undefined);
+    if (directBaseUrl) {
+      await loadDirectAdminSummaryQuietly(directBaseUrl);
+    }
     invalidateAll();
     onNotify('已同步 LuyCA 最新状态');
   }
@@ -116,12 +255,15 @@ export function LuycaHubPage({
     await syncCmd
       .execute('/api/integrations/connections/luyca/sync', 'POST', {})
       .catch(() => undefined);
+    if (directBaseUrl) {
+      await loadDirectAdminSummaryQuietly(directBaseUrl);
+    }
     invalidateAll();
   }
 
   async function handleSignSsh(e: FormEvent) {
     e.preventDefault();
-    if (!snapshot || sshGenerating || directCmd.pending) return;
+    if (!directBaseUrl || sshGenerating || directCmd.pending) return;
     const principals = sshPrincipals
       .split(',')
       .map(s => s.trim())
@@ -140,9 +282,8 @@ export function LuycaHubPage({
       }
       if (!pubKey) return;
 
-      const targetBase = snapshot.serverExternalUrl || snapshot.browserUrl;
       const res = await directCmd.execute<{ certAuthorized: string }>(
-        targetBase,
+        directBaseUrl,
         '/api/v1/ssh/sign-user',
         {
           method: 'POST',
@@ -167,7 +308,14 @@ export function LuycaHubPage({
 
   async function handleIssueCert(e: FormEvent) {
     e.preventDefault();
-    if (!snapshot || certGenerating || directCmd.pending) return;
+    if (!directBaseUrl || certGenerating || directCmd.pending) return;
+
+    if (!effectiveTemplateId) {
+      setCertFenceError(
+        '尚未从 LuyCA 获取到可信证书模板 ID（禁止使用未核实的默认模板名猜测签发）；请确认当前浏览器已安装管理员 mTLS 证书且上游已放行跨域直连，点击「直连加载模板」后再签发。',
+      );
+      return;
+    }
 
     const dnsNames = certDnsInput
       .split(',')
@@ -178,20 +326,16 @@ export function LuycaHubPage({
       .map(s => s.trim())
       .filter(Boolean);
 
-    const fenceErr =
-      validateLuycaDnsFence(dnsNames, snapshot.fence.permittedDnsDomains) ??
-      validateLuycaIpFence(ipAddresses, snapshot.fence.permittedIpRanges);
-    if (fenceErr) {
-      setCertFenceError(fenceErr);
-      return;
+    if (snapshot) {
+      const fenceErr =
+        validateLuycaDnsFence(dnsNames, snapshot.fence.permittedDnsDomains) ??
+        validateLuycaIpFence(ipAddresses, snapshot.fence.permittedIpRanges);
+      if (fenceErr) {
+        setCertFenceError(fenceErr);
+        return;
+      }
     }
     setCertFenceError(null);
-
-    const effectiveTemplate =
-      certTemplateId ||
-      snapshot.templates.find(t => t.category === 'server_tls')?.id ||
-      snapshot.templates[0]?.id ||
-      'server_tls';
 
     setCertGenerating(true);
     directCmd.clearError();
@@ -199,22 +343,20 @@ export function LuycaHubPage({
       const csrBundle = await generateBrowserEcdsaP256Csr(
         certCommonName.trim() || dnsNames[0] || 'luypage-cert',
       );
-      // Always expose the local CSR + private key in memory even if direct upstream requires admin mTLS
       setCertResult({
         privateKeyPem: csrBundle.privateKeyPem,
         csrPem: csrBundle.csrPem,
       });
 
-      const targetBase = snapshot.serverExternalUrl || snapshot.browserUrl;
       const res = await directCmd.execute<{
         certificate?: { certPem?: string; fullChainPem?: string };
         certificatePem?: string;
         fullChainPem?: string;
-      }>(targetBase, '/api/v1/admin/certificates/issue', {
+      }>(directBaseUrl, '/api/v1/admin/certificates/issue', {
         method: 'POST',
         headers: { 'X-LuyCA-Request': '1' },
         body: {
-          templateId: effectiveTemplate,
+          templateId: effectiveTemplateId,
           csrPem: csrBundle.csrPem,
           dnsNames,
           ipAddresses,
@@ -239,9 +381,8 @@ export function LuycaHubPage({
 
   async function handleCreateIdentity(e: FormEvent) {
     e.preventDefault();
-    if (!snapshot || !idName.trim() || directCmd.pending) return;
-    const targetBase = snapshot.serverExternalUrl || snapshot.browserUrl;
-    await directCmd.execute(targetBase, '/api/v1/admin/identities', {
+    if (!directBaseUrl || !idName.trim() || directCmd.pending) return;
+    await directCmd.execute(directBaseUrl, '/api/v1/admin/identities', {
       method: 'POST',
       headers: { 'X-LuyCA-Request': '1' },
       body: {
@@ -257,10 +398,9 @@ export function LuycaHubPage({
   }
 
   async function handleEnrollToken(identityId: string, identityName: string) {
-    if (!snapshot || directCmd.pending) return;
-    const targetBase = snapshot.serverExternalUrl || snapshot.browserUrl;
+    if (!directBaseUrl || directCmd.pending) return;
     const res = await directCmd.execute<{ token: string; enrollCommand: string }>(
-      targetBase,
+      directBaseUrl,
       `/api/v1/admin/identities/${encodeURIComponent(identityId)}/enroll-token`,
       {
         method: 'POST',
@@ -277,7 +417,7 @@ export function LuycaHubPage({
   }
 
   async function handleRevokeIdentity(identityId: string, identityName: string) {
-    if (!snapshot || directCmd.pending) return;
+    if (!directBaseUrl || directCmd.pending) return;
     if (
       !window.confirm(
         `确定级联注销身份「${identityName}」吗？名下子服务与有效证书将被立即拉入 Ed25519 签名黑名单并推送到全网节点！`,
@@ -285,9 +425,8 @@ export function LuycaHubPage({
     ) {
       return;
     }
-    const targetBase = snapshot.serverExternalUrl || snapshot.browserUrl;
     await directCmd.execute(
-      targetBase,
+      directBaseUrl,
       `/api/v1/admin/identities/${encodeURIComponent(identityId)}/revoke`,
       {
         method: 'POST',
@@ -299,7 +438,7 @@ export function LuycaHubPage({
     onNotify(`已级联注销 ${identityName} 并更新签名黑名单`);
   }
 
-  if (!snapshot) {
+  if (!snapshot && !luycaConnection) {
     return (
       <div className="mx-auto flex w-full max-w-3xl flex-col gap-4 pb-12">
         <Card className="glass-surface flex flex-col items-center gap-4 p-10 text-center">
@@ -316,6 +455,8 @@ export function LuycaHubPage({
     );
   }
 
+  const staleNotice = computeSnapshotStaleNotice(snapshot?.fetchedAt, luycaConnection, snapshot);
+
   return (
     <div className="mx-auto flex w-full max-w-5xl flex-col gap-5 pb-12">
       <header className="flex flex-wrap items-center justify-between gap-3">
@@ -324,16 +465,24 @@ export function LuycaHubPage({
             <h1 className="text-xl font-bold tracking-tight text-foreground">
               LuyCA 证书与统一身份台
             </h1>
-            <Badge variant="secondary" className="tabular-nums">
-              黑名单 v{snapshot.revocationVersion}
-            </Badge>
+            {snapshot && (
+              <Badge variant="secondary" className="tabular-nums">
+                黑名单 v{snapshot.revocationVersion}
+              </Badge>
+            )}
             <Badge variant="outline">
-              {snapshot.accessLevel === 'admin' ? '完整管理模式' : '公开信任 / 自助模式'}
+              {snapshot?.accessLevel === 'admin'
+                ? '完整只读摘要模式'
+                : availableTemplates.length > 0
+                  ? '浏览器 mTLS 直连增强模式'
+                  : '公开信任 / 浏览器直连模式'}
             </Badge>
           </div>
           <p className="mt-0.5 text-xs text-muted-foreground">
-            信任域 {snapshot.trustDomain} · 名称约束围栏：
-            {snapshot.fence.permittedDnsDomains.join(' / ') || '无'}
+            {snapshot
+              ? `信任域 ${snapshot.trustDomain} · 名称约束围栏：${snapshot.fence.permittedDnsDomains.join(' / ') || '无'}`
+              : `直连目标 ${directBaseUrl ?? '未配置有效的 HTTPS 直连地址'}`}
+            {staleNotice ? ` · ${staleNotice}` : ''}
           </p>
         </div>
 
@@ -345,26 +494,23 @@ export function LuycaHubPage({
           <Button
             variant="outline"
             size="sm"
-            disabled={syncCmd.pending}
+            disabled={syncCmd.pending || directLoading}
             onClick={() => void handleRefresh()}
           >
-            <RefreshCw className={syncCmd.pending ? 'size-3.5 spin' : 'size-3.5'} />
+            <RefreshCw className={syncCmd.pending || directLoading ? 'size-3.5 spin' : 'size-3.5'} />
             同步
           </Button>
-          {(() => {
-            const safeBrowserUrl = safeWebsite(snapshot.browserUrl);
-            return safeBrowserUrl ? (
-              <a
-                href={safeBrowserUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex h-8 items-center gap-1 rounded-lg border border-border bg-popover/80 px-3 text-xs font-medium text-foreground transition-colors hover:bg-popover"
-              >
-                LuyCA 原生控制台
-                <ArrowUpRight className="size-3.5" />
-              </a>
-            ) : null;
-          })()}
+          {directBaseUrl ? (
+            <a
+              href={directBaseUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex h-8 items-center gap-1 rounded-lg border border-border bg-popover/80 px-3 text-xs font-medium text-foreground transition-colors hover:bg-popover"
+            >
+              LuyCA 原生控制台
+              <ArrowUpRight className="size-3.5" />
+            </a>
+          ) : null}
         </div>
       </header>
 
@@ -372,8 +518,8 @@ export function LuycaHubPage({
         {(
           [
             { id: 'ssh', label: '12h SSH 登录证书' },
-            { id: 'certs', label: `证书与 WebCrypto 签发 (${snapshot.certificates.length})` },
-            { id: 'identities', label: `SPIFFE 身份中心 (${snapshot.identities.length})` },
+            { id: 'certs', label: `证书与 WebCrypto 签发 (${displayedCertificates.length})` },
+            { id: 'identities', label: `SPIFFE 身份中心 (${displayedIdentities.length})` },
             { id: 'trust', label: 'Trust Center 信任分发' },
           ] as const
         ).map(item => (
@@ -408,7 +554,7 @@ export function LuycaHubPage({
               <h2 className="text-sm font-semibold">自助签发临时 SSH 登录证书</h2>
             </div>
             <p className="text-xs leading-relaxed text-muted-foreground">
-              使用浏览器内置 WebCrypto 本地生成临时 Ed25519 密钥对，仅将公钥发送至 LuyCA 签发短周期证书，私钥全程零落盘、零上云。
+              使用浏览器内置 WebCrypto 本地生成临时 Ed25519 密钥对，仅将公钥直接发送至批准的 LuyCA HTTPS 地址签发短周期证书，私钥全程零落盘、零经由工作台服务端。
             </p>
 
             <form onSubmit={e => void handleSignSsh(e)} className="flex flex-col gap-3">
@@ -462,9 +608,11 @@ export function LuycaHubPage({
                   type="button"
                   variant="outline"
                   size="sm"
+                  disabled={!directBaseUrl}
                   onClick={() =>
+                    directBaseUrl &&
                     void copyText(
-                      `luyca ssh login --server ${snapshot.serverExternalUrl} --principals ${sshPrincipals}`,
+                      `luyca ssh login --server ${directBaseUrl} --principals ${sshPrincipals}`,
                       'CLI 登录命令',
                     )
                   }
@@ -472,7 +620,7 @@ export function LuycaHubPage({
                   <Terminal className="size-3.5" />
                   复制 CLI 命令
                 </Button>
-                <Button type="submit" disabled={sshGenerating || directCmd.pending}>
+                <Button type="submit" disabled={!directBaseUrl || sshGenerating || directCmd.pending}>
                   <KeyRound className="size-4" />
                   {sshGenerating || directCmd.pending ? '正在直连签发…' : `立即签发 ${sshTtlHours}h 证书`}
                 </Button>
@@ -537,14 +685,28 @@ export function LuycaHubPage({
       {tab === 'certs' && (
         <div className="flex flex-col gap-4">
           <Card className="glass-surface flex flex-col gap-3.5 p-5">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <FileKey2 className="size-4 text-sky-500" />
                 <h2 className="text-sm font-semibold">WebCrypto 浏览器零落盘证书签发（ECDSA P-256）</h2>
               </div>
-              <span className="text-xs text-muted-foreground">
-                允许域名：{snapshot.fence.permittedDnsDomains.join(', ') || '按 CA 策略'}
-              </span>
+              <div className="flex items-center gap-2">
+                <span className="text-xs text-muted-foreground">
+                  允许域名：{snapshot?.fence.permittedDnsDomains.join(', ') || '按 CA 策略'}
+                </span>
+                {availableTemplates.length === 0 && directBaseUrl && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={directLoading}
+                    onClick={() => void loadDirectAdminSummaryQuietly(directBaseUrl)}
+                  >
+                    <RefreshCw className={directLoading ? 'size-3 spin' : 'size-3'} />
+                    直连加载模板
+                  </Button>
+                )}
+              </div>
             </div>
 
             {certFenceError && (
@@ -557,17 +719,17 @@ export function LuycaHubPage({
               <div className="flex flex-col gap-1">
                 <label className="text-xs text-muted-foreground">签发模板</label>
                 <NativeSelect
-                  value={certTemplateId}
+                  value={effectiveTemplateId ?? ''}
                   onChange={e => setCertTemplateId(e.target.value)}
                 >
-                  {snapshot.templates.length > 0 ? (
-                    snapshot.templates.map(t => (
+                  {availableTemplates.length > 0 ? (
+                    availableTemplates.map(t => (
                       <option key={t.id} value={t.id}>
                         {t.name} ({Math.round(t.ttlHours / 24)}d)
                       </option>
                     ))
                   ) : (
-                    <option value="server_tls">内网 HTTPS 服务端证书</option>
+                    <option value="">未获取真实模板 ID（请先直连加载）</option>
                   )}
                 </NativeSelect>
               </div>
@@ -589,14 +751,22 @@ export function LuycaHubPage({
                 />
               </div>
               <div className="flex flex-col gap-1">
-                <label className="text-xs text-muted-foreground">IP SANs / 备注标签</label>
+                <label className="text-xs text-muted-foreground">IP SANs / 签发</label>
                 <div className="flex gap-1.5">
                   <Input
                     value={certIpInput}
                     onChange={e => setCertIpInput(e.target.value)}
                     placeholder="192.168.123.10"
                   />
-                  <Button type="submit" disabled={certGenerating || directCmd.pending}>
+                  <Button
+                    type="submit"
+                    disabled={!directBaseUrl || !effectiveTemplateId || certGenerating || directCmd.pending}
+                    title={
+                      effectiveTemplateId
+                        ? `使用模板 ${effectiveTemplateId} 直连签发`
+                        : '需先从 LuyCA 加载真实证书模板列表后才允许签发'
+                    }
+                  >
                     {certGenerating ? '生成中…' : '签发'}
                   </Button>
                 </div>
@@ -608,7 +778,7 @@ export function LuycaHubPage({
                 <span>
                   {certResult.fullChainPem || certResult.certificatePem
                     ? '证书已签发！私钥仅驻留在当前浏览器内存，离开页面即销毁，请立即下载保存：'
-                    : '已在浏览器内存生成私钥与 CSR（若连接器未配置管理员写权限，可下载 CSR 到原控制台签发）：'}
+                    : '已在浏览器内存生成私钥与 CSR（若当前浏览器未安装管理员证书，可下载 CSR 到原控制台签发）：'}
                 </span>
                 <div className="flex flex-wrap gap-1.5">
                   <Button
@@ -649,16 +819,18 @@ export function LuycaHubPage({
           </Card>
 
           <Card className="glass-surface overflow-hidden p-4">
-            <h3 className="mb-3 text-sm font-semibold">有效叶证书台账（{snapshot.certificates.length}）</h3>
-            {snapshot.certificates.length === 0 ? (
+            <h3 className="mb-3 text-sm font-semibold">
+              有效叶证书台账（{displayedCertificates.length}）
+            </h3>
+            {displayedCertificates.length === 0 ? (
               <p className="py-6 text-center text-xs text-muted-foreground">
-                {snapshot.accessLevel === 'public'
-                  ? '当前为公开只读模式，配置管理凭据后可同步完整证书列表。'
+                {snapshot?.accessLevel === 'public'
+                  ? '当前服务端为公开只读模式；若浏览器已携带管理员 mTLS 证书且上游已放行 CORS，点击右上角「同步」即可直连加载台账。'
                   : '暂无已签发的有效叶证书。'}
               </p>
             ) : (
               <div className="flex flex-col gap-2">
-                {snapshot.certificates.map(cert => (
+                {displayedCertificates.map(cert => (
                   <div
                     key={cert.serialHex}
                     className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/65 bg-popover/45 px-3.5 py-2.5 text-xs"
@@ -718,7 +890,7 @@ export function LuycaHubPage({
                 onChange={e => setIdDesc(e.target.value)}
                 placeholder="用途备注（可选）"
               />
-              <Button type="submit" disabled={!idName.trim() || directCmd.pending}>
+              <Button type="submit" disabled={!directBaseUrl || !idName.trim() || directCmd.pending}>
                 <Plus className="size-4" />
                 创建身份
               </Button>
@@ -745,14 +917,16 @@ export function LuycaHubPage({
           </Card>
 
           <Card className="glass-surface p-4">
-            <h3 className="mb-3 text-sm font-semibold">SPIFFE 身份列表（{snapshot.identities.length}）</h3>
-            {snapshot.identities.length === 0 ? (
+            <h3 className="mb-3 text-sm font-semibold">
+              SPIFFE 身份列表（{displayedIdentities.length}）
+            </h3>
+            {displayedIdentities.length === 0 ? (
               <p className="py-6 text-center text-xs text-muted-foreground">
-                暂无已同步的身份列表（公开模式下不返回身份清单）。
+                暂无已同步的身份列表（公开模式下需开放专用只读 workload 权限或由浏览器携带管理员证书直连加载）。
               </p>
             ) : (
               <div className="flex flex-col gap-2">
-                {snapshot.identities.map(ident => (
+                {displayedIdentities.map(ident => (
                   <div
                     key={ident.id}
                     className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/65 bg-popover/45 px-3.5 py-2.5 text-xs"
@@ -779,7 +953,7 @@ export function LuycaHubPage({
                         <Button
                           size="sm"
                           variant="outline"
-                          disabled={directCmd.pending}
+                          disabled={!directBaseUrl || directCmd.pending}
                           onClick={() => void handleEnrollToken(ident.id, ident.name)}
                         >
                           注册令牌
@@ -787,7 +961,7 @@ export function LuycaHubPage({
                         <Button
                           size="sm"
                           variant="ghost"
-                          disabled={directCmd.pending}
+                          disabled={!directBaseUrl || directCmd.pending}
                           onClick={() => void handleRevokeIdentity(ident.id, ident.name)}
                           className="text-destructive hover:text-destructive"
                         >
@@ -809,7 +983,7 @@ export function LuycaHubPage({
           <Card className="glass-surface flex flex-col gap-3 p-5">
             <h2 className="text-sm font-semibold">双根与中间 CA 健康度</h2>
             <div className="flex flex-col gap-2">
-              {snapshot.cas.map(caItem => (
+              {(snapshot?.cas ?? []).map(caItem => (
                 <div
                   key={caItem.id}
                   className="flex items-center justify-between rounded-xl border border-border/65 bg-popover/50 px-3.5 py-2.5 text-xs"
@@ -827,36 +1001,33 @@ export function LuycaHubPage({
                 </div>
               ))}
             </div>
-            {(() => {
-              const safeBase = safeWebsite(snapshot.browserUrl)?.replace(/\/+$/, '');
-              return safeBase ? (
-                <div className="flex flex-wrap gap-2 pt-2">
-                  <a
-                    href={`${safeBase}/api/v1/public/tls-root.crt`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-popover px-3 text-xs font-medium hover:bg-accent"
-                  >
-                    <Download className="size-3.5" />
-                    下载 Luy TLS Root CA (.crt)
-                  </a>
-                  <a
-                    href={`${safeBase}/api/v1/public/tls-chain.pem`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-popover px-3 text-xs font-medium hover:bg-accent"
-                  >
-                    <Download className="size-3.5" />
-                    下载完整 TLS 证书链
-                  </a>
-                </div>
-              ) : null;
-            })()}
+            {directBaseUrl ? (
+              <div className="flex flex-wrap gap-2 pt-2">
+                <a
+                  href={`${directBaseUrl}/api/v1/public/tls-root.crt`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-popover px-3 text-xs font-medium hover:bg-accent"
+                >
+                  <Download className="size-3.5" />
+                  下载 Luy TLS Root CA (.crt)
+                </a>
+                <a
+                  href={`${directBaseUrl}/api/v1/public/tls-chain.pem`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-popover px-3 text-xs font-medium hover:bg-accent"
+                >
+                  <Download className="size-3.5" />
+                  下载完整 TLS 证书链
+                </a>
+              </div>
+            ) : null}
           </Card>
 
           <Card className="glass-surface flex flex-col gap-3 p-5">
             <h2 className="text-sm font-semibold">SSH CA 信任快捷配置</h2>
-            {!snapshot.sshCa ? (
+            {!snapshot?.sshCa ? (
               <p className="text-xs text-muted-foreground">未检测到 SSH CA 公开信息。</p>
             ) : (
               <div className="flex flex-col gap-3 text-xs">

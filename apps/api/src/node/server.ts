@@ -1,13 +1,25 @@
+import { lookup as dnsLookup } from 'node:dns/promises';
 import { existsSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { createServer as createHttpServer, type Server as HttpServer } from 'node:http';
 import { createServer as createHttpsServer, request as httpsRequest, type Server as HttpsServer } from 'node:https';
+import { isIP } from 'node:net';
 import path from 'node:path';
 import { createAdaptorServer } from '@hono/node-server';
-import { assertStrongMasterKey, syncServiceConnection } from '@luypage/persistence';
+import {
+  parseHostAllowlist,
+  verifyWorkloadClientCredentials,
+  type WorkloadIdentityPolicy,
+} from '@luypage/contracts';
+import {
+  assertStrongMasterKey,
+  rotateVaultSecrets,
+  scrubNonCompliantConnections,
+  syncServiceConnection,
+} from '@luypage/persistence';
 import { createApp } from '../app';
 import { RevocationGuard } from './luyca-guard';
 import { createNodeAuthMiddleware, registerNodePublicRoutes } from './mtls-auth';
-import { nodeHttpsConnectorTransport } from './mtls-transport';
+import { createNodeHttpsConnectorTransport } from './mtls-transport';
 import { SqliteD1Database } from './sqlite-d1';
 
 export interface LuyPageNodeServerConfig {
@@ -19,6 +31,7 @@ export interface LuyPageNodeServerConfig {
   masterKey?: string;
   previousMasterKey?: string;
   directConnectOrigins?: string[];
+  allowedPrivateHosts?: string[];
   connectorPollCheckMs?: number;
   backupIntervalMs?: number;
   dbPath: string;
@@ -28,6 +41,12 @@ export interface LuyPageNodeServerConfig {
     certPem: string | Buffer;
     keyPem: string | Buffer;
     identityCaPem: string | Buffer;
+  };
+  workload?: {
+    expectedIdentityId?: string;
+    certPem?: string | Buffer;
+    keyPem?: string | Buffer;
+    caCertPem?: string | Buffer;
   };
   luyca?: {
     revocationPubkeyBase64: string;
@@ -113,48 +132,8 @@ function fetchTextWithCa(
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     let settled = false;
+    let req: ReturnType<typeof httpsRequest> | null = null;
     const parsed = new URL(urlStr);
-
-    const req = httpsRequest(
-      parsed,
-      {
-        method: 'GET',
-        timeout: timeoutMs,
-        ...(caPem ? { ca: caPem } : {}),
-      },
-      res => {
-        if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
-          res.resume();
-          fail(new Error(`HTTP ${res.statusCode ?? 0}`));
-          return;
-        }
-        const chunks: Buffer[] = [];
-        let totalBytes = 0;
-        res.on('data', (chunk: Buffer) => {
-          totalBytes += chunk.length;
-          if (totalBytes > MAX_POLL_RESPONSE_BYTES) {
-            res.destroy();
-            fail(new Error('Revocation poll response exceeded 2 MiB safety cap'));
-            return;
-          }
-          chunks.push(chunk);
-        });
-        res.on('aborted', () => fail(new Error('Revocation poll stream aborted')));
-        res.on('error', err => fail(err instanceof Error ? err : new Error(String(err))));
-        res.on('close', () => {
-          if (!res.complete) {
-            fail(new Error('Revocation poll connection closed before response completed'));
-          }
-        });
-        res.on('end', () => {
-          if (!res.complete) {
-            fail(new Error('Revocation poll response incomplete'));
-            return;
-          }
-          succeed(Buffer.concat(chunks).toString('utf8'));
-        });
-      },
-    );
 
     const deadlineTimer = setTimeout(() => {
       fail(new Error(`Request timed out (${timeoutMs}ms)`));
@@ -164,7 +143,7 @@ function fetchTextWithCa(
       if (settled) return;
       settled = true;
       clearTimeout(deadlineTimer);
-      if (!req.destroyed) req.destroy();
+      if (req && !req.destroyed) req.destroy();
       reject(err);
     }
 
@@ -175,9 +154,74 @@ function fetchTextWithCa(
       resolve(text);
     }
 
-    req.on('timeout', () => fail(new Error('Request timed out')));
-    req.on('error', err => fail(err instanceof Error ? err : new Error(String(err))));
-    req.end();
+    void (async () => {
+      const rawHost =
+        parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']')
+          ? parsed.hostname.slice(1, -1)
+          : parsed.hostname;
+      let pinnedAddr = rawHost;
+      let pinnedFamily: 4 | 6 = isIP(rawHost) === 6 ? 6 : 4;
+      if (isIP(rawHost) === 0) {
+        const resolved = await dnsLookup(rawHost, { all: true, verbatim: true });
+        if (!resolved.length) throw new Error(`Cannot resolve ${rawHost}`);
+        pinnedAddr = resolved[0]!.address;
+        pinnedFamily = resolved[0]!.family === 6 ? 6 : 4;
+      }
+      if (settled) return;
+
+      req = httpsRequest(
+        parsed,
+        {
+          method: 'GET',
+          timeout: timeoutMs,
+          ...(isIP(rawHost) === 0 ? { servername: rawHost } : {}),
+          ...(caPem ? { ca: caPem } : {}),
+          lookup: (_h, opts, cb) => {
+            if (typeof opts === 'object' && opts !== null && 'all' in opts && opts.all) {
+              cb(null, [{ address: pinnedAddr, family: pinnedFamily }]);
+              return;
+            }
+            cb(null, pinnedAddr, pinnedFamily);
+          },
+        },
+        res => {
+          if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
+            res.resume();
+            fail(new Error(`HTTP ${res.statusCode ?? 0}`));
+            return;
+          }
+          const chunks: Buffer[] = [];
+          let totalBytes = 0;
+          res.on('data', (chunk: Buffer) => {
+            totalBytes += chunk.length;
+            if (totalBytes > MAX_POLL_RESPONSE_BYTES) {
+              res.destroy();
+              fail(new Error('Revocation poll response exceeded 2 MiB safety cap'));
+              return;
+            }
+            chunks.push(chunk);
+          });
+          res.on('aborted', () => fail(new Error('Revocation poll stream aborted')));
+          res.on('error', err => fail(err instanceof Error ? err : new Error(String(err))));
+          res.on('close', () => {
+            if (!res.complete) {
+              fail(new Error('Revocation poll connection closed before response completed'));
+            }
+          });
+          res.on('end', () => {
+            if (!res.complete) {
+              fail(new Error('Revocation poll response incomplete'));
+              return;
+            }
+            succeed(Buffer.concat(chunks).toString('utf8'));
+          });
+        },
+      );
+
+      req.on('timeout', () => fail(new Error('Request timed out')));
+      req.on('error', err => fail(err instanceof Error ? err : new Error(String(err))));
+      req.end();
+    })().catch(err => fail(err instanceof Error ? err : new Error(String(err))));
   });
 }
 
@@ -189,7 +233,6 @@ function performRotatingSqliteBackup(sqliteDb: SqliteD1Database, dbPath: string)
   if (!existsSync(dest)) {
     sqliteDb.backupTo(dest);
   }
-  // Retain latest 7 daily backups
   if (existsSync(backupDir)) {
     const files = readdirSync(backupDir)
       .filter(f => /^luypage-\d{4}-\d{2}-\d{2}\.db$/.test(f))
@@ -228,10 +271,93 @@ export async function startLuyPageNodeServer(
   }
 
   const approvedDirectOrigins = parseApprovedDirectOrigins(config.directConnectOrigins);
+  const allowedPrivateHosts = parseHostAllowlist(config.allowedPrivateHosts);
   const htmlCsp = buildHtmlContentSecurityPolicy(approvedDirectOrigins);
+
+  // Build dedicated readonly workload identity policy (P0-01)
+  const expectedTrustDomain = config.luyca?.trustDomain?.trim() || 'luyca.internal';
+  const identityCaPem = config.tls?.identityCaPem
+    ? String(config.tls.identityCaPem)
+    : undefined;
+  let pinnedIdentityId = config.workload?.expectedIdentityId?.trim() || undefined;
+  const hasServerMountedCert = Boolean(config.workload?.certPem && config.workload?.keyPem);
+
+  if (hasServerMountedCert) {
+    const verifiedMounted = await verifyWorkloadClientCredentials(
+      {
+        clientCertPem: String(config.workload!.certPem),
+        clientKeyPem: String(config.workload!.keyPem),
+      },
+      {
+        expectedTrustDomain,
+        expectedIdentityId: pinnedIdentityId,
+        identityCaPem,
+      },
+    );
+    pinnedIdentityId = verifiedMounted.identityId;
+  }
+
+  const workloadPolicy: WorkloadIdentityPolicy = {
+    expectedTrustDomain,
+    expectedIdentityId: pinnedIdentityId,
+    requirePinnedIdentity: config.authMode === 'mtls',
+    identityCaPem,
+    hasServerMountedCert,
+  };
+
+  const serverConnectorTransport = createNodeHttpsConnectorTransport({
+    workloadPolicy,
+    mountedWorkload: hasServerMountedCert
+      ? {
+          certPem: config.workload!.certPem!,
+          keyPem: config.workload!.keyPem!,
+          caCertPem: config.workload?.caCertPem ?? config.luyca?.pollRootCaPem,
+        }
+      : undefined,
+    allowedPrivateHosts,
+  });
 
   const sqliteDb = new SqliteD1Database(config.dbPath);
   sqliteDb.applyMigrations(config.migrationsDir);
+
+  const effectiveMasterKey =
+    config.masterKey?.trim() ||
+    (config.authMode === 'local' ? 'luypage-local-dev-master-key-32b' : '');
+
+  if (effectiveMasterKey) {
+    // 1. P1-20: Automatically complete vault key rotation & single-key verification on startup
+    if (config.previousMasterKey?.trim()) {
+      const rot = await rotateVaultSecrets(
+        sqliteDb.asD1(),
+        effectiveMasterKey,
+        config.previousMasterKey,
+        config.authMode === 'local',
+      );
+      if (rot.rotatedConnections > 0 || rot.rotatedAiSettings > 0) {
+        console.info(
+          JSON.stringify({
+            event: 'vault_secrets_rotated',
+            ...rot,
+          }),
+        );
+      }
+    }
+    // 2. P0-01: Scan existing connections and disable + scrub any non-compliant stored mTLS credentials
+    const scrubbed = await scrubNonCompliantConnections(
+      sqliteDb.asD1(),
+      effectiveMasterKey,
+      config.previousMasterKey,
+      workloadPolicy,
+    );
+    if (scrubbed.scrubbedIds.length > 0) {
+      console.warn(
+        JSON.stringify({
+          event: 'scrubbed_non_compliant_connections',
+          ids: scrubbed.scrubbedIds,
+        }),
+      );
+    }
+  }
 
   let luycaGuard: RevocationGuard | undefined;
   if (config.luyca) {
@@ -243,7 +369,6 @@ export async function startLuyPageNodeServer(
     await luycaGuard.loadFromDisk();
   }
 
-  // Attempt initial synchronous revocation snapshot fetch before opening traffic if no disk cache exists
   const pollOnce = async () => {
     if (!luycaGuard || !config.luyca?.revocationsPollUrl) return;
     try {
@@ -277,6 +402,8 @@ export async function startLuyPageNodeServer(
       webhookToken: config.luyca?.webhookToken,
       masterKey: config.masterKey,
       previousMasterKey: config.previousMasterKey,
+      connectorTransport: serverConnectorTransport,
+      workloadPolicy,
     },
   );
 
@@ -305,7 +432,6 @@ export async function startLuyPageNodeServer(
       let fileToServe = candidate;
       let isImmutableAsset = c.req.path.startsWith('/assets/');
       if (!existsSync(fileToServe) || !statSync(fileToServe).isFile()) {
-        // SPA fallback for client-side routes (/w/ops, /hub/ca, /todos, etc.)
         if (path.extname(relative) !== '') {
           return c.text('Not Found', 404);
         }
@@ -346,8 +472,6 @@ export async function startLuyPageNodeServer(
             key: config.tls.keyPem,
             ca: config.tls.identityCaPem,
             requestCert: true,
-            // Handshake accepts socket so exempt endpoints (/api/luyca/revocations) and structured
-            // 403/503 JSON errors work cleanly; mtls-auth strictly verifies socket.authorized === true.
             rejectUnauthorized: false,
             minVersion: 'TLSv1.3',
           },
@@ -372,7 +496,6 @@ export async function startLuyPageNodeServer(
     resolvedOrigin = `${proto}://${config.host}:${actualPort}`;
   }
 
-  // Optional 60s background LuyCA revocation polling fallback
   let pollTimer: NodeJS.Timeout | null = null;
   if (luycaGuard && config.luyca?.revocationsPollUrl) {
     const intervalMs = config.luyca.pollIntervalMs ?? 60_000;
@@ -380,7 +503,6 @@ export async function startLuyPageNodeServer(
     pollTimer.unref();
   }
 
-  // Automatic daily consistent SQLite backup (`VACUUM INTO`)
   let backupTimer: NodeJS.Timeout | null = null;
   if (config.dbPath !== ':memory:') {
     const backupMs = config.backupIntervalMs ?? 12 * 3600_000;
@@ -399,11 +521,7 @@ export async function startLuyPageNodeServer(
     backupTimer.unref();
   }
 
-  // Background periodic polling of enabled service connections
   let connectorTimer: NodeJS.Timeout | null = null;
-  const effectiveMasterKey =
-    config.masterKey?.trim() ||
-    (config.authMode === 'local' ? 'luypage-local-dev-master-key-32b' : '');
   if (effectiveMasterKey) {
     const checkMs = config.connectorPollCheckMs ?? 30_000;
     let syncing = false;
@@ -428,8 +546,9 @@ export async function startLuyPageNodeServer(
               conn.owner_id,
               conn.id,
               effectiveMasterKey,
-              nodeHttpsConnectorTransport,
+              serverConnectorTransport,
               config.previousMasterKey,
+              workloadPolicy,
             ).catch(() => undefined);
           }
         }
@@ -484,6 +603,30 @@ export function loadConfigFromEnv(env: NodeJS.ProcessEnv = process.env): LuyPage
   const masterKey = env.LUYPAGE_MASTER_KEY;
   const previousMasterKey = env.LUYPAGE_PREVIOUS_MASTER_KEY;
   const directConnectOrigins = parseApprovedDirectOrigins(env.LUYPAGE_DIRECT_CONNECT_ORIGINS);
+  const allowedPrivateHosts = parseHostAllowlist(env.LUYPAGE_ALLOWED_PRIVATE_HOSTS);
+
+  const workloadCertPath = env.LUYPAGE_WORKLOAD_CERT_PATH?.trim();
+  const workloadKeyPath = env.LUYPAGE_WORKLOAD_KEY_PATH?.trim();
+  if (Boolean(workloadCertPath) !== Boolean(workloadKeyPath)) {
+    throw new Error(
+      'LUYPAGE_WORKLOAD_CERT_PATH and LUYPAGE_WORKLOAD_KEY_PATH must be provided together.',
+    );
+  }
+  const workload =
+    env.LUYPAGE_WORKLOAD_IDENTITY_ID?.trim() || (workloadCertPath && workloadKeyPath)
+      ? {
+          expectedIdentityId: env.LUYPAGE_WORKLOAD_IDENTITY_ID?.trim() || undefined,
+          ...(workloadCertPath && workloadKeyPath
+            ? {
+                certPem: readFileSync(workloadCertPath),
+                keyPem: readFileSync(workloadKeyPath),
+              }
+            : {}),
+          ...(env.LUYPAGE_WORKLOAD_CA_PATH?.trim()
+            ? { caCertPem: readFileSync(env.LUYPAGE_WORKLOAD_CA_PATH.trim()) }
+            : {}),
+        }
+      : undefined;
 
   if (authMode === 'local') {
     return {
@@ -495,6 +638,8 @@ export function loadConfigFromEnv(env: NodeJS.ProcessEnv = process.env): LuyPage
       masterKey,
       previousMasterKey,
       directConnectOrigins,
+      allowedPrivateHosts,
+      workload,
       dbPath,
       migrationsDir,
       staticDir,
@@ -528,6 +673,8 @@ export function loadConfigFromEnv(env: NodeJS.ProcessEnv = process.env): LuyPage
     masterKey,
     previousMasterKey,
     directConnectOrigins,
+    allowedPrivateHosts,
+    workload,
     dbPath,
     migrationsDir,
     staticDir,

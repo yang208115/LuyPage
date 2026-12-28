@@ -26,7 +26,7 @@ import {
   saveAiSettings,
 } from '@luypage/persistence';
 import type { AppEnv } from './context';
-import { resolveOptionalMasterKeys } from './integrations';
+import { assertAdminForPrivilegedConfig, resolveOptionalMasterKeys } from './integrations';
 
 const contentPartSchema = z.object({
   type: z.string().optional(),
@@ -215,6 +215,7 @@ export function registerAiRoutes(app: Hono<AppEnv>): void {
   });
 
   app.put('/api/ai/settings', async c => {
+    assertAdminForPrivilegedConfig(c);
     const input = aiSettingsInputSchema.parse(await c.req.json());
     const { masterKey, previousMasterKey } = resolveOptionalMasterKeys(c);
     return c.json(
@@ -230,24 +231,45 @@ export function registerAiRoutes(app: Hono<AppEnv>): void {
   });
 
   app.delete('/api/ai/settings', async c => {
+    assertAdminForPrivilegedConfig(c);
     await deleteAiSettings(c.env.DB, c.get('ownerId'));
     return c.json({ cleared: true });
   });
 
   app.post('/api/ai/test', async c => {
+    assertAdminForPrivilegedConfig(c);
     const input = aiTestInputSchema.parse(await c.req.json());
     const { masterKey, previousMasterKey } = resolveOptionalMasterKeys(c);
     const saved = await getAiCredentials(c.env.DB, c.get('ownerId'), masterKey, previousMasterKey);
     const baseUrl = input.baseUrl || saved?.baseUrl || '';
     const model = input.model || saved?.model || '';
-    const apiKey = input.apiKey || saved?.apiKey || '';
 
     if (!baseUrl) throw new AppError('VALIDATION_ERROR', '请填写接口地址 (Base URL)。', 422);
     if (!model) throw new AppError('VALIDATION_ERROR', '请填写模型名称。', 422);
 
     const parsedUrl = assertSafeAiBaseUrl(baseUrl, c.get('isLocal'));
+
+    // Cross-origin credential isolation: never transmit saved.apiKey to a different origin or downgraded HTTP URL!
+    let canReuseSavedKey = false;
+    if (saved?.baseUrl && saved.apiKey) {
+      try {
+        const savedUrl = new URL(saved.baseUrl);
+        const tlsDowngraded = savedUrl.protocol === 'https:' && parsedUrl.protocol === 'http:';
+        canReuseSavedKey = savedUrl.origin === parsedUrl.origin && !tlsDowngraded;
+      } catch {
+        canReuseSavedKey = false;
+      }
+    }
+
+    const apiKey = input.apiKey || (canReuseSavedKey ? (saved?.apiKey ?? '') : '');
     if (!apiKey && !(c.get('isLocal') && isLoopbackUrl(parsedUrl))) {
-      throw new AppError('VALIDATION_ERROR', '请填写 API Key。', 422);
+      throw new AppError(
+        'VALIDATION_ERROR',
+        input.baseUrl && saved?.apiKey && !canReuseSavedKey
+          ? '测试地址 (Origin) 与已保存配置不一致，请显式填写该测试站点的 API Key。'
+          : '请填写 API Key。',
+        422,
+      );
     }
 
     const startedAt = Date.now();

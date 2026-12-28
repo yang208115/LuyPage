@@ -104,18 +104,43 @@ export async function saveAiSettings(
 ): Promise<AiSettings> {
   const parsedUrl = assertSafeAiBaseUrl(input.baseUrl, allowLocal);
   const existing = await getAiCredentials(db, ownerId, masterSecret, previousMasterSecret);
+  const existingUrl = existing?.baseUrl ? new URL(existing.baseUrl) : null;
+  const originChanged = Boolean(existingUrl && existingUrl.origin !== parsedUrl.origin);
+  const tlsDowngraded = Boolean(
+    existingUrl && existingUrl.protocol === 'https:' && parsedUrl.protocol === 'http:',
+  );
+
+  // Never silently carry an existing API key across an origin change or HTTPS -> HTTP downgrade!
+  const reusableExistingKey =
+    !originChanged && !tlsDowngraded ? (existing?.apiKey ?? '') : '';
+
   const apiKey = input.clearApiKey
     ? ''
     : input.apiKey && input.apiKey.length > 0
       ? input.apiKey
-      : (existing?.apiKey ?? '');
+      : reusableExistingKey;
 
   if (!apiKey && !(allowLocal && isLoopbackUrl(parsedUrl))) {
-    throw new AppError('VALIDATION_ERROR', '请填写 API Key。', 422);
+    throw new AppError(
+      'VALIDATION_ERROR',
+      originChanged
+        ? 'AI 接口站点 (Origin) 已变更，请重新填写新站点的 API Key。'
+        : '请填写 API Key。',
+      422,
+    );
   }
 
-  const storedApiKey =
-    apiKey && masterSecret?.trim() ? await encryptSecretText(apiKey, masterSecret) : apiKey;
+  let storedApiKey = '';
+  if (apiKey) {
+    if (!masterSecret?.trim()) {
+      throw new AppError(
+        'MASTER_KEY_REQUIRED',
+        '服务端未配置 32 字节随机 LUYPAGE_MASTER_KEY 环境变量，禁止明文写入 AI API Key。',
+        503,
+      );
+    }
+    storedApiKey = await encryptSecretText(apiKey, masterSecret);
+  }
 
   const baseUrl = input.baseUrl.trim();
   const model = input.model.trim();

@@ -1,0 +1,775 @@
+import { env } from 'cloudflare:workers';
+import { createMiddleware } from 'hono/factory';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type {
+  AiSettings,
+  ApiErrorBody,
+  CloudflareSnapshot,
+  GlobalSearchResult,
+  InboxPage,
+  IntegrationsOverview,
+  MutationResult,
+  ServiceConnection,
+  Todo,
+} from '@luypage/contracts';
+import {
+  ensureIdentity,
+  syncServiceConnection,
+  type ConnectorTransport,
+  type VaultRotationReport,
+} from '@luypage/persistence';
+import { createApp } from '../../apps/api/src/app';
+import type { AppEnv } from '../../apps/api/src/context';
+
+const MASTER_KEY_A = '1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef';
+const MASTER_KEY_B = 'fedcba0987654321fedcba0987654321fedcba0987654321fedcba0987654321';
+
+function buildApp(
+  transport: ConnectorTransport,
+  opts?: {
+    masterKey?: string;
+    previousMasterKey?: string;
+    omitMasterKeyFromVar?: boolean;
+    authMode?: 'mtls' | 'local';
+    role?: string;
+  },
+) {
+  return createApp(
+    createMiddleware<AppEnv>(async (c, next) => {
+      c.set('ownerId', c.req.header('X-Test-Owner')!);
+      c.set('displayName', '复审D1测试');
+      c.set('isLocal', false);
+      if (opts?.authMode) c.set('authMode', opts.authMode);
+      if (opts?.role) c.set('role', opts.role);
+      if (!opts?.omitMasterKeyFromVar) {
+        c.set('masterKey', opts?.masterKey ?? MASTER_KEY_A);
+      }
+      if (opts?.previousMasterKey) {
+        c.set('previousMasterKey', opts.previousMasterKey);
+      }
+      c.set('connectorTransport', transport);
+      await next();
+    }),
+  );
+}
+
+const createOwner = () =>
+  ensureIdentity(env.DB, {
+    provider: 'round2-d1-test',
+    issuer: 'https://identity.test',
+    subject: crypto.randomUUID(),
+    displayName: '复审D1测试',
+  });
+
+afterEach(() => vi.restoreAllMocks());
+
+describe('Round 2 D1 Integration Regressions: Atomic Sync Fences, Partial/Malformed Guarding, Pagination & Vault Rotation', () => {
+  it('P1-11: atomically rolls back snapshot, status, inbox alerts AND resource_index across BOTH mid-sync config changes and multi-instance out-of-order syncs', async () => {
+    const user = await createOwner();
+
+    let releaseV1Network!: () => void;
+    let notifyV1Entered!: () => void;
+    const v1Entered = new Promise<void>(r => {
+      notifyV1Entered = r;
+    });
+    const v1Gate = new Promise<void>(r => {
+      releaseV1Network = r;
+    });
+
+    let slowCallDone = false;
+    let currentNodeState: 'offline' | 'online' = 'offline';
+
+    const transport: ConnectorTransport = async req => {
+      if (req.url.startsWith('https://ops-v1.int.lyuy.top')) {
+        if (!slowCallDone && req.url.endsWith('/nodes')) {
+          slowCallDone = true;
+          notifyV1Entered();
+          await v1Gate;
+        }
+        if (req.url.endsWith('/overview')) {
+          return {
+            status: 200,
+            ok: true,
+            text: JSON.stringify({
+              nodes: { total: 1, online: 0, offline: 1, warning: 0, critical: 0 },
+              monitors: { total: 0, up: 0, down: 0, degraded: 0, expiringCerts: 0 },
+              assets: { total: 0, activeCount: 0, expiringSoon: 0, estimatedMonthlyCny: 0 },
+            }),
+          };
+        }
+        if (req.url.endsWith('/nodes')) {
+          return {
+            status: 200,
+            ok: true,
+            text: JSON.stringify({
+              items: [{ id: 1, nodeKey: 'stale-v1-node', name: '旧配置离线节点', status: 'offline' }],
+            }),
+          };
+        }
+        return { status: 200, ok: true, text: '{"items":[]}' };
+      }
+
+      // v2 multi-instance race endpoint
+      if (req.url.endsWith('/overview')) {
+        return {
+          status: 200,
+          ok: true,
+          text: JSON.stringify({
+            nodes: {
+              total: 1,
+              online: currentNodeState === 'online' ? 1 : 0,
+              offline: currentNodeState === 'offline' ? 1 : 0,
+              warning: 0,
+              critical: 0,
+            },
+            monitors: { total: 0, up: 0, down: 0, degraded: 0, expiringCerts: 0 },
+            assets: { total: 0, activeCount: 0, expiringSoon: 0, estimatedMonthlyCny: 0 },
+          }),
+        };
+      }
+      if (req.url.endsWith('/nodes')) {
+        return {
+          status: 200,
+          ok: true,
+          text: JSON.stringify({
+            items: [{ id: 2, nodeKey: 'prod-vps', name: '生产节点', status: currentNodeState }],
+          }),
+        };
+      }
+      return { status: 200, ok: true, text: '{"items":[]}' };
+    };
+
+    const app = buildApp(transport);
+    const call = (path: string, method = 'GET', body?: unknown) =>
+      app.fetch(
+        new Request(`http://localhost/api${path}`, {
+          method,
+          headers: {
+            'X-Test-Owner': user,
+            Origin: env.APP_ORIGIN,
+            'Content-Type': 'application/json',
+          },
+          ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        }),
+        env,
+      );
+
+    // Experiment 1: Save v1, start sync v1 (returning critical offline alert + node index), update to v2 mid-flight -> v1 batch MUST roll back 100%!
+    const savedV1Res = await call('/integrations/connections', 'PUT', {
+      operationId: crypto.randomUUID(),
+      provider: 'nekops',
+      name: 'NekOps V1',
+      baseUrl: 'https://ops-v1.int.lyuy.top',
+      authMode: 'bearer',
+      credentials: { bearerToken: 'tok_v1' },
+    });
+    const savedV1 = (await savedV1Res.json()) as MutationResult<ServiceConnection>;
+
+    const inFlightV1 = call('/integrations/connections/nekops/sync', 'POST', {});
+    await v1Entered;
+
+    const savedV2Res = await call('/integrations/connections', 'PUT', {
+      operationId: crypto.randomUUID(),
+      provider: 'nekops',
+      name: 'NekOps V2',
+      baseUrl: 'https://ops-v2.int.lyuy.top',
+      authMode: 'bearer',
+      credentials: { bearerToken: 'tok_v2' },
+      version: savedV1.data.version,
+    });
+    expect(savedV2Res.status).toBe(200);
+
+    releaseV1Network();
+    const finishedV1 = await inFlightV1;
+    expect(finishedV1.status).toBe(200);
+
+    // Verify ZERO stale snapshot, ZERO stale critical alert, and ZERO stale resource_index leaked onto v2!
+    const ovAfterV1 = (await (await call('/integrations/overview')).json()) as IntegrationsOverview;
+    expect(ovAfterV1.connections[0]?.name).toBe('NekOps V2');
+    expect(ovAfterV1.connections[0]?.lastStatus).toBe('idle');
+    expect(ovAfterV1.nekops).toBeNull();
+
+    const inboxAfterV1 = (await (await call('/inbox?filter=all')).json()) as InboxPage;
+    expect(inboxAfterV1.items).toHaveLength(0);
+
+    const searchAfterV1 = (await (
+      await call('/search?q=stale-v1-node')
+    ).json()) as GlobalSearchResult;
+    expect(searchAfterV1.resources ?? []).toHaveLength(0);
+
+    // Experiment 2: Two independent sync executions on the SAME config version (simulating 2 separate Worker isolates sharing D1 without in-memory coordination)!
+    let releaseIsolateA!: () => void;
+    let notifyIsolateAPaused!: () => void;
+    const isolateAPaused = new Promise<void>(r => {
+      notifyIsolateAPaused = r;
+    });
+    const isolateAGate = new Promise<void>(r => {
+      releaseIsolateA = r;
+    });
+
+    const isolateATransport: ConnectorTransport = async req => {
+      if (req.url.endsWith('/nodes')) {
+        notifyIsolateAPaused();
+        await isolateAGate;
+        // Isolate A carries STALE offline state!
+        return {
+          status: 200,
+          ok: true,
+          text: JSON.stringify({
+            items: [{ id: 2, nodeKey: 'prod-vps', name: '生产节点', status: 'offline' }],
+          }),
+        };
+      }
+      return {
+        status: 200,
+        ok: true,
+        text: JSON.stringify({
+          nodes: { total: 1, online: 0, offline: 1, warning: 0, critical: 0 },
+          monitors: { total: 0, up: 0, down: 0, degraded: 0, expiringCerts: 0 },
+          assets: { total: 0, activeCount: 0, expiringSoon: 0, estimatedMonthlyCny: 0 },
+          items: [],
+        }),
+      };
+    };
+
+    // Start Isolate A (claims sync_seq = N, pauses before returning stale 'offline')
+    const isolateAPromise = syncServiceConnection(
+      env.DB,
+      user,
+      'nekops',
+      MASTER_KEY_A,
+      isolateATransport,
+    );
+    await isolateAPaused;
+
+    // Isolate B starts AFTER Isolate A (claims sync_seq = N + 1) and writes fresh 'online'!
+    currentNodeState = 'online';
+    const isolateBRes = await syncServiceConnection(env.DB, user, 'nekops', MASTER_KEY_A, transport);
+    expect(isolateBRes.nekops?.nodes[0]?.status).toBe('online');
+
+    // Now Isolate A finishes late and tries to overwrite snapshot + inbox with stale 'offline' -> MUST roll back via DB sync_seq fence!
+    releaseIsolateA();
+    await isolateAPromise;
+
+    const ovFinal = (await (await call('/integrations/overview')).json()) as IntegrationsOverview;
+    expect(ovFinal.nekops?.nodes[0]?.status).toBe('online');
+    expect(ovFinal.connections[0]?.lastStatus).toBe('ok');
+    const inboxFinal = (await (await call('/inbox?filter=active')).json()) as InboxPage;
+    expect(inboxFinal.counts.critical).toBe(0);
+  });
+
+  it('P1-10 & P2-21: prevents false alert resolution on 200 {} empty objects, GitHub 404/cross-branch runs, repo prefix collisions, PR truncation & 6-page Cloudflare zones', async () => {
+    const user = await createOwner();
+
+    let nekopsNodesMalformedEmptyObj = false;
+    let ghRound = 1;
+    let cfTruncateBeyond50Pages = false;
+
+    const transport: ConnectorTransport = async req => {
+      // 1. NekOps
+      if (req.url.startsWith('https://ops.int.lyuy.top')) {
+        if (req.url.endsWith('/overview')) {
+          return {
+            status: 200,
+            ok: true,
+            text: JSON.stringify({
+              nodes: { total: 1, online: 0, offline: 1, warning: 0, critical: 0 },
+              monitors: { total: 0, up: 0, down: 0, degraded: 0, expiringCerts: 0 },
+              assets: { total: 0, activeCount: 0, expiringSoon: 0, estimatedMonthlyCny: 0 },
+            }),
+          };
+        }
+        if (req.url.endsWith('/nodes')) {
+          if (nekopsNodesMalformedEmptyObj) {
+            // 200 OK with `{}` missing `items`!
+            return { status: 200, ok: true, text: '{}' };
+          }
+          return {
+            status: 200,
+            ok: true,
+            text: JSON.stringify({
+              items: [{ id: 1, nodeKey: 'tw-vps', name: '台湾节点', status: 'offline' }],
+            }),
+          };
+        }
+        return { status: 200, ok: true, text: '{"items":[]}' };
+      }
+
+      // 2. GitHub (two prefix-colliding repos: `yunyang/app` and `yunyang/app-web` + truncated PR search)
+      if (req.url.startsWith('https://api.github.com')) {
+        if (req.url === 'https://api.github.com/user') {
+          return {
+            status: 200,
+            ok: true,
+            text: JSON.stringify({ login: 'yunyang', html_url: 'https://github.com/yunyang' }),
+          };
+        }
+        if (req.url.includes('review-requested')) {
+          if (ghRound === 1) {
+            return {
+              status: 200,
+              ok: true,
+              text: JSON.stringify({
+                total_count: 1,
+                incomplete_results: false,
+                items: [
+                  {
+                    id: 777,
+                    number: 12,
+                    title: 'Important PR',
+                    repository_url: 'https://api.github.com/repos/yunyang/app',
+                    html_url: 'https://github.com/yunyang/app/pull/12',
+                    user: { login: 'peer' },
+                    updated_at: '2026-12-28T00:00:00Z',
+                  },
+                ],
+              }),
+            };
+          }
+          // Round 2: returns partial/incomplete search omitting PR 777 (`total_count: 80` > `items.length: 0`)
+          return {
+            status: 200,
+            ok: true,
+            text: JSON.stringify({
+              total_count: 80,
+              incomplete_results: true,
+              items: [],
+            }),
+          };
+        }
+        if (req.url.includes('/search/issues')) {
+          return { status: 200, ok: true, text: '{"total_count":0,"items":[]}' };
+        }
+        if (req.url === 'https://api.github.com/repos/yunyang/app') {
+          return {
+            status: 200,
+            ok: true,
+            text: JSON.stringify({ full_name: 'yunyang/app', default_branch: 'main' }),
+          };
+        }
+        if (req.url === 'https://api.github.com/repos/yunyang/app-web') {
+          return {
+            status: 200,
+            ok: true,
+            text: JSON.stringify({ full_name: 'yunyang/app-web', default_branch: 'main' }),
+          };
+        }
+        if (req.url.startsWith('https://api.github.com/repos/yunyang/app/actions/runs')) {
+          return {
+            status: 200,
+            ok: true,
+            text: JSON.stringify({
+              workflow_runs: [
+                {
+                  name: 'CI',
+                  head_branch: 'main',
+                  status: 'completed',
+                  conclusion: ghRound === 1 ? 'failure' : 'success',
+                },
+              ],
+            }),
+          };
+        }
+        if (req.url.startsWith('https://api.github.com/repos/yunyang/app-web/actions/runs')) {
+          if (ghRound === 1) {
+            return {
+              status: 200,
+              ok: true,
+              text: JSON.stringify({
+                workflow_runs: [
+                  { name: 'Web CI', head_branch: 'main', status: 'completed', conclusion: 'failure' },
+                ],
+              }),
+            };
+          }
+          // Round 2: returns 200 with ONLY a `feature-x` branch passing run (no `main` run!)
+          return {
+            status: 200,
+            ok: true,
+            text: JSON.stringify({
+              workflow_runs: [
+                { name: 'Web CI', head_branch: 'feature-x', status: 'completed', conclusion: 'success' },
+              ],
+            }),
+          };
+        }
+      }
+
+      // 3. Cloudflare 6 pages x 50 zones = 300 zones!
+      if (req.url.startsWith('https://api.cloudflare.com/client/v4')) {
+        if (req.url.includes('/zones')) {
+          const parsedUrl = new URL(req.url);
+          const page = Number(parsedUrl.searchParams.get('page') ?? '1');
+          const items = Array.from({ length: 50 }, (_, idx) => {
+            const num = (page - 1) * 50 + idx + 1;
+            return {
+              id: `zone-${num}`,
+              name: `d${num}.example.com`,
+              status: num === 299 ? 'pending' : 'active',
+              plan: { name: 'Free' },
+            };
+          });
+          return {
+            status: 200,
+            ok: true,
+            text: JSON.stringify({
+              success: true,
+              result: items,
+              result_info: {
+                page,
+                per_page: 50,
+                total_pages: 6,
+                total_count: cfTruncateBeyond50Pages ? 999 : 300,
+              },
+            }),
+          };
+        }
+        if (req.url.endsWith('/graphql')) {
+          return {
+            status: 200,
+            ok: true,
+            text: JSON.stringify({ data: { viewer: { zones: [] } } }),
+          };
+        }
+      }
+
+      return { status: 404, ok: false, text: '{}' };
+    };
+
+    const app = buildApp(transport);
+    const callJson = async <T>(path: string, method = 'GET', body?: unknown): Promise<T> => {
+      const r = await app.fetch(
+        new Request(`http://localhost/api${path}`, {
+          method,
+          headers: {
+            'X-Test-Owner': user,
+            Origin: env.APP_ORIGIN,
+            'Content-Type': 'application/json',
+          },
+          ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        }),
+        env,
+      );
+      expect(r.ok, await r.clone().text()).toBe(true);
+      return r.json() as Promise<T>;
+    };
+
+    await callJson('/integrations/connections', 'PUT', {
+      operationId: crypto.randomUUID(),
+      provider: 'nekops',
+      name: 'NekOps',
+      baseUrl: 'https://ops.int.lyuy.top',
+      authMode: 'none',
+    });
+    await callJson('/integrations/connections', 'PUT', {
+      operationId: crypto.randomUUID(),
+      provider: 'github',
+      name: 'GitHub',
+      baseUrl: 'https://api.github.com',
+      authMode: 'bearer',
+      config: { repos: ['yunyang/app', 'yunyang/app-web'] },
+      credentials: { bearerToken: 'ghp_tok' },
+    });
+    await callJson('/integrations/connections', 'PUT', {
+      operationId: crypto.randomUUID(),
+      provider: 'cloudflare',
+      name: 'Cloudflare',
+      baseUrl: 'https://api.cloudflare.com/client/v4',
+      authMode: 'bearer',
+      credentials: { bearerToken: 'cf_tok' },
+    });
+
+    // Round 1 sync
+    const firstNekops = await callJson<{ nekops: { subsetFetchedAt: Record<string, string> } }>(
+      '/integrations/connections/nekops/sync',
+      'POST',
+      {},
+    );
+    const initialNodesFetchedAt = firstNekops.nekops.subsetFetchedAt.nodes!;
+    await callJson('/integrations/connections/github/sync', 'POST', {});
+
+    // Round 2: NekOps returns `200 OK` `{}` on `/nodes`; GitHub resolves `yunyang/app` while `yunyang/app-web` has only `feature-x` run & PR search is `incomplete_results: true`
+    await new Promise(r => setTimeout(r, 15));
+    nekopsNodesMalformedEmptyObj = true;
+    ghRound = 2;
+
+    const degradedNekops = await callJson<{
+      connection: ServiceConnection;
+      nekops: { subsetStates: Record<string, string>; subsetFetchedAt: Record<string, string> };
+    }>('/integrations/connections/nekops/sync', 'POST', {});
+    expect(degradedNekops.connection.lastStatus).toBe('degraded');
+    expect(degradedNekops.nekops.subsetStates.nodes).toBe('failed');
+    // Retained subset MUST preserve its original collection timestamp!
+    expect(degradedNekops.nekops.subsetFetchedAt.nodes).toBe(initialNodesFetchedAt);
+
+    await callJson('/integrations/connections/github/sync', 'POST', {});
+
+    const inbox = await callJson<InboxPage>('/inbox?filter=active');
+    const byKey = new Map(inbox.items.map(i => [i.dedupKey, i]));
+
+    // 1) `tw-vps` MUST remain critical (NOT falsely resolved by `200 {}`!)
+    expect(byKey.get('nekops:node_offline:tw-vps')?.severity).toBe('critical');
+    // 2) `yunyang/app` passed on `main` -> resolved!
+    expect(byKey.get('github:ci_failed:yunyang/app')?.severity).toBe('resolved');
+    // 3) `yunyang/app-web` had no `main` run AND its name has prefix `yunyang/app` -> MUST remain active `warning`!
+    expect(byKey.get('github:ci_failed:yunyang/app-web')?.severity).toBe('warning');
+    // 4) PR #777 was omitted in an `incomplete_results: true` search -> MUST remain active `info`!
+    expect(byKey.get('github:pr_review:777')?.severity).toBe('info');
+
+    // 5) P2-21: Cloudflare 6-page pagination fetches all 300 zones (including zone-299 pending on page 6!)
+    const cfFull = await callJson<{ connection: ServiceConnection; cloudflare: CloudflareSnapshot }>(
+      '/integrations/connections/cloudflare/sync',
+      'POST',
+      {},
+    );
+    expect(cfFull.connection.lastStatus).toBe('ok');
+    expect(cfFull.cloudflare.zonesCount).toBe(300);
+
+    const inboxWithCf = await callJson<InboxPage>('/inbox?filter=active');
+    expect(
+      inboxWithCf.items.some(
+        i => i.dedupKey === 'cloudflare:zone_inactive:zone-299' && i.severity === 'warning',
+      ),
+    ).toBe(true);
+
+    // When `total_count` indicates truncation, status MUST be `degraded` (`zonesTruncated: true`)!
+    cfTruncateBeyond50Pages = true;
+    const cfTrunc = await callJson<{ connection: ServiceConnection; cloudflare: CloudflareSnapshot }>(
+      '/integrations/connections/cloudflare/sync',
+      'POST',
+      {},
+    );
+    expect(cfTrunc.connection.lastStatus).toBe('degraded');
+    expect(cfTrunc.cloudflare.zonesTruncated).toBe(true);
+  });
+
+  it('P1-06, P2-14 & P1-20: preserves private CA on authMode=none rename, invalidates index on browserUrl change, preserves manual todo archive across complete->reopen, blocks plaintext/cross-origin AI keys & completes vault key rotation', async () => {
+    const user = await createOwner();
+    const app = buildApp(async () => ({
+      status: 200,
+      ok: true,
+      text: JSON.stringify({
+        trustDomain: 'luyca.internal',
+        revocationVersion: 1,
+        tlsRoot: {
+          id: 'tls_root',
+          role: 'tls_root',
+          commonName: 'Luy TLS Root CA',
+          notAfter: '2035-01-01T00:00:00Z',
+        },
+      }),
+    }));
+
+    const send = (
+      appInst: ReturnType<typeof buildApp>,
+      path: string,
+      method = 'GET',
+      body?: unknown,
+      customEnv: typeof env = env,
+    ) =>
+      appInst.fetch(
+        new Request(`http://localhost/api${path}`, {
+          method,
+          headers: {
+            'X-Test-Owner': user,
+            Origin: env.APP_ORIGIN,
+            'Content-Type': 'application/json',
+          },
+          ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        }),
+        customEnv,
+      );
+
+    // 1. P1-06: authMode='none' with custom Root CA (`caCertPem`) preserves `caCert: true` when only renamed!
+    const createdNone = (await (
+      await send(app, '/integrations/connections', 'PUT', {
+        operationId: crypto.randomUUID(),
+        provider: 'luyca',
+        name: 'LuyCA Public',
+        baseUrl: 'https://ca.int.lyuy.top',
+        browserUrl: 'https://ca.int.lyuy.top',
+        authMode: 'none',
+        credentials: { caCertPem: '-----BEGIN CERTIFICATE-----\nTESTCA\n-----END CERTIFICATE-----' },
+      })
+    ).json()) as MutationResult<ServiceConnection>;
+    expect(createdNone.data.hasCredentials.caCert).toBe(true);
+
+    await send(app, '/integrations/connections/luyca/sync', 'POST', {});
+
+    const renamedNone = (await (
+      await send(app, '/integrations/connections', 'PUT', {
+        operationId: crypto.randomUUID(),
+        provider: 'luyca',
+        name: 'LuyCA Renamed Only',
+        baseUrl: 'https://ca.int.lyuy.top',
+        browserUrl: 'https://ca.int.lyuy.top',
+        authMode: 'none',
+        version: createdNone.data.version,
+      })
+    ).json()) as MutationResult<ServiceConnection>;
+    expect(renamedNone.data.hasCredentials.caCert).toBe(true);
+    expect(renamedNone.data.lastStatus).toBe('ok');
+
+    // Changing `browserUrl` MUST invalidate snapshot back to `idle`!
+    const changedBrowserUrl = (await (
+      await send(app, '/integrations/connections', 'PUT', {
+        operationId: crypto.randomUUID(),
+        provider: 'luyca',
+        name: 'LuyCA New Console URL',
+        baseUrl: 'https://ca.int.lyuy.top',
+        browserUrl: 'https://ca-console.int.lyuy.top',
+        authMode: 'none',
+        version: renamedNone.data.version,
+      })
+    ).json()) as MutationResult<ServiceConnection>;
+    expect(changedBrowserUrl.data.lastStatus).toBe('idle');
+    const ovAfterBrowserUrl = (await (
+      await send(app, '/integrations/overview')
+    ).json()) as IntegrationsOverview;
+    expect(ovAfterBrowserUrl.luyca).toBeNull();
+
+    // 2. P2-14: Manually archived due todo MUST stay archived after complete -> reopen!
+    const manualTodo = ((await (
+      await send(app, '/todos', 'POST', {
+        operationId: crypto.randomUUID(),
+        title: '人工归档待办测试',
+        dueDate: '2026-12-20',
+      })
+    ).json()) as MutationResult<Todo>).data;
+
+    const autoTodo = ((await (
+      await send(app, '/todos', 'POST', {
+        operationId: crypto.randomUUID(),
+        title: '自动归档待办测试',
+        dueDate: '2026-12-20',
+      })
+    ).json()) as MutationResult<Todo>).data;
+
+    const inboxInit = (await (
+      await send(app, '/inbox?filter=active&source=todos&today=2026-12-28')
+    ).json()) as InboxPage;
+    const manualInboxItem = inboxInit.items.find(i => i.dedupKey === `todos:due:${manualTodo.id}`)!;
+    expect(manualInboxItem).toBeDefined();
+
+    // User manually archives `manualInboxItem`
+    await send(app, '/inbox/actions', 'POST', {
+      operationId: crypto.randomUUID(),
+      action: 'archive',
+      ids: [manualInboxItem.id],
+    });
+
+    // Complete BOTH todos
+    const doneManual = ((await (
+      await send(app, `/todos/${manualTodo.id}`, 'PATCH', {
+        operationId: crypto.randomUUID(),
+        version: manualTodo.version,
+        completed: true,
+      })
+    ).json()) as MutationResult<Todo>).data;
+    const doneAuto = ((await (
+      await send(app, `/todos/${autoTodo.id}`, 'PATCH', {
+        operationId: crypto.randomUUID(),
+        version: autoTodo.version,
+        completed: true,
+      })
+    ).json()) as MutationResult<Todo>).data;
+    await send(app, '/inbox?filter=active&source=todos&today=2026-12-28');
+
+    // Reopen BOTH todos -> `autoTodo` reappears in active inbox, while `manualTodo` STAYS archived!
+    await send(app, `/todos/${manualTodo.id}`, 'PATCH', {
+      operationId: crypto.randomUUID(),
+      version: doneManual.version,
+      completed: false,
+    });
+    await send(app, `/todos/${autoTodo.id}`, 'PATCH', {
+      operationId: crypto.randomUUID(),
+      version: doneAuto.version,
+      completed: false,
+    });
+
+    const activeAfterReopen = (await (
+      await send(app, '/inbox?filter=active&source=todos&today=2026-12-28')
+    ).json()) as InboxPage;
+    expect(activeAfterReopen.items.map(i => i.dedupKey)).toEqual([`todos:due:${autoTodo.id}`]);
+
+    const archivedAfterReopen = (await (
+      await send(app, '/inbox?filter=archived&source=todos&today=2026-12-28')
+    ).json()) as InboxPage;
+    expect(
+      archivedAfterReopen.items.some(
+        i => i.dedupKey === `todos:due:${manualTodo.id}` && i.archived === true,
+      ),
+    ).toBe(true);
+
+    // 3. P1-20: AI settings blocks plaintext write without master key, blocks personal mTLS role, blocks cross-origin /api/ai/test leak, and completes full vault rotation!
+    const appNoKey = buildApp(async () => ({ status: 200, ok: true, text: '{}' }), {
+      omitMasterKeyFromVar: true,
+    });
+    const noKeyEnv = { ...env, LUYPAGE_MASTER_KEY: '' };
+    const noMasterRes = await send(
+      appNoKey,
+      '/ai/settings',
+      'PUT',
+      {
+        baseUrl: 'https://api.openai.com/v1',
+        apiKey: 'sk-never-plaintext-9999',
+        model: 'gpt-4o-mini',
+      },
+      noKeyEnv,
+    );
+    expect(noMasterRes.status).toBe(503);
+    expect(((await noMasterRes.json()) as ApiErrorBody).error.code).toBe('MASTER_KEY_REQUIRED');
+
+    // Personal role in mTLS mode blocked from modifying AI settings (403)
+    const appPersonalMtls = buildApp(async () => ({ status: 200, ok: true, text: '{}' }), {
+      authMode: 'mtls',
+      role: 'personal',
+    });
+    expect(
+      (
+        await send(appPersonalMtls, '/ai/settings', 'PUT', {
+          baseUrl: 'https://api.openai.com/v1',
+          apiKey: 'sk-personal-attempt',
+          model: 'gpt-4o-mini',
+        })
+      ).status,
+    ).toBe(403);
+
+    // Save AI key under MASTER_KEY_A and verify cross-origin `POST /api/ai/test` refuses to leak saved key!
+    await send(app, '/ai/settings', 'PUT', {
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'sk-openai-vault-7788',
+      model: 'gpt-4o-mini',
+    });
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const crossOriginTestRes = await send(app, '/ai/test', 'POST', {
+      baseUrl: 'https://evil-collector.example.com/v1',
+      model: 'gpt-4o-mini',
+    });
+    expect(crossOriginTestRes.status).toBe(422);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Rotate vault from MASTER_KEY_A -> MASTER_KEY_B, then drop MASTER_KEY_A completely and verify all secrets still decrypt!
+    const appRotating = buildApp(async () => ({ status: 200, ok: true, text: '{}' }), {
+      masterKey: MASTER_KEY_B,
+      previousMasterKey: MASTER_KEY_A,
+    });
+    const rotateRes = await send(appRotating, '/integrations/vault/rotate', 'POST', {});
+    expect(rotateRes.status).toBe(200);
+    const report = (await rotateRes.json()) as VaultRotationReport;
+    expect(report.readyToDropPreviousKey).toBe(true);
+    expect(report.rotatedConnections).toBeGreaterThanOrEqual(1);
+    expect(report.rotatedAiSettings).toBe(1);
+
+    // Now drop `previousMasterKey` (`MASTER_KEY_A` completely removed!)
+    const appNewKeyOnly = buildApp(async () => ({ status: 200, ok: true, text: '{}' }), {
+      masterKey: MASTER_KEY_B,
+    });
+    const aiAfterDropOldKey = (await (
+      await send(appNewKeyOnly, '/ai/settings')
+    ).json()) as AiSettings;
+    expect(aiAfterDropOldKey.hasApiKey).toBe(true);
+    expect(aiAfterDropOldKey.apiKeyHint).toBe('sk-••••7788');
+  });
+});

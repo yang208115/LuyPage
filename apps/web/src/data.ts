@@ -14,6 +14,7 @@ import type {
   MemoPage,
   MemoQuery,
   ServiceConnection,
+  SnapshotSubsetMetadata,
   TodoPage,
   TodoQuery,
   TodoWidgetFilter,
@@ -189,11 +190,49 @@ export function useGlobalSearch(q: string, enabled: boolean) {
 export function computeSnapshotStaleNotice(
   fetchedAt: string | null | undefined,
   connection?: ServiceConnection,
+  subsetMeta?: SnapshotSubsetMetadata | null,
 ): string | null {
+  const nowMs = Date.now();
+
+  if (subsetMeta?.subsetStates) {
+    const failedSubsets = Object.entries(subsetMeta.subsetStates)
+      .filter(([, state]) => state === 'failed')
+      .map(([name]) => name);
+    const partialSubsets = Object.entries(subsetMeta.subsetStates)
+      .filter(([, state]) => state === 'partial')
+      .map(([name]) => name);
+
+    if (failedSubsets.length > 0) {
+      let oldestName: string | null = null;
+      let oldestAgeSec = -1;
+      for (const name of failedSubsets) {
+        const subIso = subsetMeta.subsetFetchedAt?.[name];
+        if (!subIso) continue;
+        const subMs = Date.parse(subIso);
+        if (!Number.isNaN(subMs)) {
+          const age = Math.max(0, Math.floor((nowMs - subMs) / 1000));
+          if (age > oldestAgeSec) {
+            oldestAgeSec = age;
+            oldestName = name;
+          }
+        }
+      }
+      if (oldestName && oldestAgeSec >= 0) {
+        const mins = Math.max(1, Math.round(oldestAgeSec / 60));
+        return `子集 ${failedSubsets.join('/')} 降级 · 上次成功采集于 ${mins} 分钟前`;
+      }
+      return `子集 ${failedSubsets.join('/')} 暂不可用 · 已保留未恢复告警`;
+    }
+
+    if (partialSubsets.length > 0) {
+      return `子集 ${partialSubsets.join('/')} 已达分页上限 · 仅展示部分列表`;
+    }
+  }
+
   if (!fetchedAt) return null;
   const fetchedMs = Date.parse(fetchedAt);
   if (Number.isNaN(fetchedMs)) return null;
-  const ageSec = Math.max(0, Math.floor((Date.now() - fetchedMs) / 1000));
+  const ageSec = Math.max(0, Math.floor((nowMs - fetchedMs) / 1000));
   const thresholdSec = Math.max(180, (connection?.pollIntervalSec ?? 120) * 2.5);
   const mins = Math.max(1, Math.round(ageSec / 60));
   if (connection?.lastStatus === 'error') {

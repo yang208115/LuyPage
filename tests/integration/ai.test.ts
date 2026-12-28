@@ -139,11 +139,32 @@ describe('AI organizer API', () => {
     });
     expect(JSON.stringify(saved)).not.toContain('sk-secret-key-9876');
 
+    // Same-origin model update preserves existing encrypted API key
+    const sameOriginUpdated = await json<AiSettings>(alice, '/ai/settings', 'PUT', {
+      baseUrl: 'https://api.openai.com/v1',
+      model: 'gpt-4.1-mini',
+    });
+    expect(sameOriginUpdated.apiKeyHint).toBe('sk-••••9876');
+
+    // P1-20: Cross-origin baseUrl change MUST NOT silently reuse previous origin's API key!
+    const crossOriginWithoutKey = await json<ApiErrorBody>(
+      alice,
+      '/ai/settings',
+      'PUT',
+      {
+        baseUrl: 'https://api.deepseek.com/v1',
+        model: 'deepseek-chat',
+      },
+      422,
+    );
+    expect(crossOriginWithoutKey.error.code).toBe('VALIDATION_ERROR');
+
     const updated = await json<AiSettings>(alice, '/ai/settings', 'PUT', {
       baseUrl: 'https://api.deepseek.com/v1',
       model: 'deepseek-chat',
+      apiKey: 'sk-deepseek-key-5432',
     });
-    expect(updated.apiKeyHint).toBe('sk-••••9876');
+    expect(updated.apiKeyHint).toBe('sk-••••5432');
 
     expect((await json<AiSettings>(bob, '/ai/settings')).configured).toBe(false);
 

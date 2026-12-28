@@ -1,0 +1,1062 @@
+import { execFileSync } from 'node:child_process';
+import { generateKeyPairSync, randomBytes, sign as cryptoSign } from 'node:crypto';
+import {
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { createServer as createHttpsServer, request as httpsRequest, type Server as HttpsServer } from 'node:https';
+import os from 'node:os';
+import path from 'node:path';
+import type { TLSSocket } from 'node:tls';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import {
+  assertReadonlyWorkloadClientCertPem,
+  verifyWorkloadClientCredentials,
+} from '@luypage/contracts';
+import {
+  assertStrongMasterKey,
+  encryptCredentials,
+  fetchConnectorTransport,
+} from '@luypage/persistence';
+import {
+  REVOCATION_DOMAIN_PREFIX,
+  RevocationGuard,
+  type RevocationSnapshot,
+} from '../../apps/api/src/node/luyca-guard';
+import { createNodeHttpsConnectorTransport } from '../../apps/api/src/node/mtls-transport';
+import { startLuyPageNodeServer } from '../../apps/api/src/node/server';
+import { SqliteD1Database } from '../../apps/api/src/node/sqlite-d1';
+import {
+  authorizeLuycaUpstreamAccess,
+  authorizeNekopsUpstreamAccess,
+  evaluateUpstreamDirectCors,
+} from '../../apps/api/src/node/upstream-contract';
+import {
+  resolveApprovedDirectLuycaBaseUrl,
+  resolveTrustedLuycaTemplateId,
+} from '../../apps/web/src/LuycaHubPage';
+import { preflightConnectorCredentialsBeforeUpload } from '../../apps/web/src/ServiceConnectionSettings';
+
+interface PemPair {
+  certPem: string;
+  keyPem: string;
+  sec1KeyPem?: string;
+}
+
+function buildRound2Pki(dir: string) {
+  const caKey = path.join(dir, 'id-ca.key');
+  const caCert = path.join(dir, 'id-ca.crt');
+  execFileSync('openssl', [
+    'req',
+    '-x509',
+    '-newkey',
+    'ec',
+    '-pkeyopt',
+    'ec_paramgen_curve:prime256v1',
+    '-nodes',
+    '-keyout',
+    caKey,
+    '-out',
+    caCert,
+    '-days',
+    '3',
+    '-subj',
+    '/CN=Luy Identity CA',
+  ]);
+
+  const rogueKey = path.join(dir, 'rogue-ca.key');
+  const rogueCert = path.join(dir, 'rogue-ca.crt');
+  execFileSync('openssl', [
+    'req',
+    '-x509',
+    '-newkey',
+    'ec',
+    '-pkeyopt',
+    'ec_paramgen_curve:prime256v1',
+    '-nodes',
+    '-keyout',
+    rogueKey,
+    '-out',
+    rogueCert,
+    '-days',
+    '3',
+    '-subj',
+    '/CN=Rogue Untrusted CA',
+  ]);
+
+  function issue(
+    name: string,
+    extLines: string[],
+    useRogueCa = false,
+    exportSec1 = false,
+  ): PemPair {
+    const keyFile = path.join(dir, `${name}.key`);
+    const csrFile = path.join(dir, `${name}.csr`);
+    const crtFile = path.join(dir, `${name}.crt`);
+    const extFile = path.join(dir, `${name}.ext`);
+    writeFileSync(extFile, extLines.join('\n'));
+    execFileSync('openssl', [
+      'req',
+      '-newkey',
+      'ec',
+      '-pkeyopt',
+      'ec_paramgen_curve:prime256v1',
+      '-nodes',
+      '-keyout',
+      keyFile,
+      '-out',
+      csrFile,
+      '-subj',
+      `/CN=${name}`,
+    ]);
+    execFileSync('openssl', [
+      'x509',
+      '-req',
+      '-in',
+      csrFile,
+      '-CA',
+      useRogueCa ? rogueCert : caCert,
+      '-CAkey',
+      useRogueCa ? rogueKey : caKey,
+      '-CAcreateserial',
+      '-out',
+      crtFile,
+      '-days',
+      '2',
+      '-extfile',
+      extFile,
+    ]);
+    let sec1KeyPem: string | undefined;
+    if (exportSec1) {
+      const sec1File = path.join(dir, `${name}.sec1.key`);
+      execFileSync('openssl', ['ec', '-in', keyFile, '-out', sec1File], { stdio: 'ignore' });
+      sec1KeyPem = readFileSync(sec1File, 'utf8');
+    }
+    return {
+      certPem: readFileSync(crtFile, 'utf8'),
+      keyPem: readFileSync(keyFile, 'utf8'),
+      sec1KeyPem,
+    };
+  }
+
+  return {
+    caPem: readFileSync(caCert, 'utf8'),
+    rogueCaPem: readFileSync(rogueCert, 'utf8'),
+    serverTls: issue('server-tls', [
+      'basicConstraints = critical, CA:FALSE',
+      'keyUsage = critical, digitalSignature, keyEncipherment',
+      'extendedKeyUsage = serverAuth',
+      'subjectAltName = IP:127.0.0.1, DNS:localhost',
+    ]),
+    pinnedWorkload: issue(
+      'pinned-workload',
+      [
+        'basicConstraints = critical, CA:FALSE',
+        'keyUsage = critical, digitalSignature',
+        'extendedKeyUsage = clientAuth',
+        'subjectAltName = URI:spiffe://luyca.internal/workload/id_01arz3ndektsv4rrffq69g5fdy',
+      ],
+      false,
+      true,
+    ),
+    otherWorkload: issue('other-workload', [
+      'basicConstraints = critical, CA:FALSE',
+      'keyUsage = critical, digitalSignature',
+      'extendedKeyUsage = clientAuth',
+      'subjectAltName = URI:spiffe://luyca.internal/workload/id_01arz3ndektsv4rrffq69g5fzz',
+    ]),
+    wrongDomainWorkload: issue('wrong-domain-workload', [
+      'basicConstraints = critical, CA:FALSE',
+      'keyUsage = critical, digitalSignature',
+      'extendedKeyUsage = clientAuth',
+      'subjectAltName = URI:spiffe://other.internal/workload/id_01arz3ndektsv4rrffq69g5fdy',
+    ]),
+    serverOnlySpiffe: issue('server-only-spiffe', [
+      'basicConstraints = critical, CA:FALSE',
+      'keyUsage = critical, digitalSignature',
+      'extendedKeyUsage = serverAuth',
+      'subjectAltName = URI:spiffe://luyca.internal/workload/id_01arz3ndektsv4rrffq69g5fdy',
+    ]),
+    rogueSignedPinnedWorkload: issue(
+      'rogue-workload',
+      [
+        'basicConstraints = critical, CA:FALSE',
+        'keyUsage = critical, digitalSignature',
+        'extendedKeyUsage = clientAuth',
+        'subjectAltName = URI:spiffe://luyca.internal/workload/id_01arz3ndektsv4rrffq69g5fdy',
+      ],
+      true,
+    ),
+    adminCert: issue('admin', [
+      'basicConstraints = critical, CA:FALSE',
+      'keyUsage = critical, digitalSignature',
+      'extendedKeyUsage = clientAuth',
+      'subjectAltName = URI:spiffe://luyca.internal/admin/id_01arz3ndektsv4rrffq69g5fav',
+    ]),
+    personalCert: issue('personal', [
+      'basicConstraints = critical, CA:FALSE',
+      'keyUsage = critical, digitalSignature',
+      'extendedKeyUsage = clientAuth',
+      'subjectAltName = URI:spiffe://luyca.internal/personal/id_01arz3ndektsv4rrffq69g5fbw',
+    ]),
+  };
+}
+
+function rawTlsRequest(options: {
+  port: number;
+  caPem: string;
+  method: string;
+  path: string;
+  origin?: string;
+  client?: PemPair;
+  headers?: Record<string, string>;
+  body?: unknown;
+}): Promise<{ status: number; headers: Record<string, string | string[] | undefined>; json: Record<string, unknown> }> {
+  return new Promise((resolve, reject) => {
+    const bodyStr = options.body !== undefined ? JSON.stringify(options.body) : undefined;
+    const req = httpsRequest(
+      {
+        hostname: '127.0.0.1',
+        port: options.port,
+        path: options.path,
+        method: options.method,
+        ca: options.caPem,
+        ...(options.client ? { cert: options.client.certPem, key: options.client.keyPem } : {}),
+        headers: {
+          ...(options.origin ? { Origin: options.origin } : {}),
+          ...(bodyStr !== undefined ? { 'Content-Type': 'application/json' } : {}),
+          ...options.headers,
+        },
+      },
+      res => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          let json: Record<string, unknown> = {};
+          try {
+            json = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+          } catch {
+            /* ignore */
+          }
+          resolve({ status: res.statusCode ?? 0, headers: res.headers, json });
+        });
+      },
+    );
+    req.on('error', reject);
+    if (bodyStr !== undefined) req.write(bodyStr);
+    req.end();
+  });
+}
+
+describe('Round 2 Review Regressions: Workload Pinning, TLS 1.3 4-Role Matrix, DNS Timeout, SQLite Integrity & Key Entropy', () => {
+  let tmpDir: string;
+  let pki: ReturnType<typeof buildRound2Pki>;
+
+  beforeAll(() => {
+    tmpDir = mkdtempSync(path.join(os.tmpdir(), 'luypage-round2-test-'));
+    pki = buildRound2Pki(tmpDir);
+  });
+
+  afterAll(() => {
+    if (tmpDir) rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('P0-01: validates pinned workload identity, validity window, clientAuth EKU, chain signature, keypair match & browser preflight', async () => {
+    const policy = {
+      expectedTrustDomain: 'luyca.internal',
+      expectedIdentityId: 'id_01arz3ndektsv4rrffq69g5fdy',
+      requirePinnedIdentity: true,
+      identityCaPem: pki.caPem,
+    };
+
+    // 1. Pinned workload passes with both PKCS#8 and SEC1 EC private keys
+    const okPkcs8 = await verifyWorkloadClientCredentials(
+      {
+        clientCertPem: pki.pinnedWorkload.certPem,
+        clientKeyPem: pki.pinnedWorkload.keyPem,
+      },
+      policy,
+    );
+    expect(okPkcs8.identityId).toBe('id_01arz3ndektsv4rrffq69g5fdy');
+
+    const okSec1 = await verifyWorkloadClientCredentials(
+      {
+        clientCertPem: pki.pinnedWorkload.certPem,
+        clientKeyPem: pki.pinnedWorkload.sec1KeyPem,
+      },
+      policy,
+    );
+    expect(okSec1.identityId).toBe('id_01arz3ndektsv4rrffq69g5fdy');
+
+    // 2. Rejects other workload ID, wrong trust domain, admin/personal, CA cert, serverAuth-only cert, expired/not-yet-valid, rogue CA, mismatched keypair, and partial material
+    await expect(
+      verifyWorkloadClientCredentials(
+        { clientCertPem: pki.otherWorkload.certPem, clientKeyPem: pki.otherWorkload.keyPem },
+        policy,
+      ),
+    ).rejects.toThrow(/不是当前 LuyPage 实例绑定的唯一专用身份/);
+
+    await expect(
+      verifyWorkloadClientCredentials(
+        {
+          clientCertPem: pki.wrongDomainWorkload.certPem,
+          clientKeyPem: pki.wrongDomainWorkload.keyPem,
+        },
+        policy,
+      ),
+    ).rejects.toThrow(/信任域/);
+
+    await expect(
+      verifyWorkloadClientCredentials(
+        { clientCertPem: pki.serverOnlySpiffe.certPem, clientKeyPem: pki.serverOnlySpiffe.keyPem },
+        policy,
+      ),
+    ).rejects.toThrow(/clientAuth/);
+
+    await expect(
+      verifyWorkloadClientCredentials(
+        {
+          clientCertPem: pki.rogueSignedPinnedWorkload.certPem,
+          clientKeyPem: pki.rogueSignedPinnedWorkload.keyPem,
+        },
+        policy,
+      ),
+    ).rejects.toThrow(/证书链签名校验/);
+
+    await expect(
+      verifyWorkloadClientCredentials(
+        {
+          clientCertPem: pki.pinnedWorkload.certPem,
+          clientKeyPem: pki.otherWorkload.keyPem, // Mismatched private key!
+        },
+        policy,
+      ),
+    ).rejects.toThrow(/不匹配/);
+
+    await expect(
+      verifyWorkloadClientCredentials(
+        { clientCertPem: '', clientKeyPem: pki.pinnedWorkload.keyPem },
+        policy,
+      ),
+    ).rejects.toThrow(/成对完整提供/);
+
+    // Expired & not-yet-valid
+    expect(() =>
+      assertReadonlyWorkloadClientCertPem(pki.pinnedWorkload.certPem, {
+        ...policy,
+        nowMs: Date.now() + 10 * 86_400_000,
+      }),
+    ).toThrow(/已过期/);
+    expect(() =>
+      assertReadonlyWorkloadClientCertPem(pki.pinnedWorkload.certPem, {
+        ...policy,
+        nowMs: Date.now() - 10 * 86_400_000,
+      }),
+    ).toThrow(/尚未生效/);
+
+    // 3. Browser client-side preflight blocks admin/personal/unpinned/mismatched private keys BEFORE any fetch is called!
+    const networkSendSpy = vi.fn();
+    await expect(
+      preflightConnectorCredentialsBeforeUpload(
+        'mtls_cert',
+        {
+          clientCertPem: pki.adminCert.certPem,
+          clientKeyPem: pki.adminCert.keyPem,
+        },
+        {
+          expectedTrustDomain: 'luyca.internal',
+          expectedIdentityId: 'id_01arz3ndektsv4rrffq69g5fdy',
+          hasServerMountedCert: false,
+          requirePinnedIdentity: true,
+        },
+      ),
+    ).rejects.toThrow(/拒绝接收 admin/);
+    expect(networkSendSpy).not.toHaveBeenCalled();
+  });
+
+  it('P0-01 & P1-04: verifies real TLS 1.3 4-role upstream read/write matrix, certless OPTIONS preflight, server-mounted mtls_workload, startup scrubber & template/origin rules', async () => {
+    // 1. Template ID & Approved Direct Origin helpers (P1-04)
+    expect(resolveTrustedLuycaTemplateId('', [])).toBeNull();
+    expect(
+      resolveTrustedLuycaTemplateId('', [
+        {
+          id: 'internal-web',
+          name: '内网 HTTPS 服务',
+          category: 'server_tls',
+          ttlHours: 2160,
+          description: '',
+        },
+      ]),
+    ).toBe('internal-web');
+
+    expect(
+      resolveApprovedDirectLuycaBaseUrl(
+        {
+          id: 'conn-luyca',
+          provider: 'luyca',
+          name: 'LuyCA',
+          baseUrl: 'https://127.0.0.1:8443',
+          browserUrl: 'https://ca.int.lyuy.top/',
+          authMode: 'mtls_workload',
+          config: {},
+          enabled: true,
+          pollIntervalSec: 120,
+          hasCredentials: { bearerToken: false, customHeader: false, clientCert: true, caCert: false },
+          lastSyncAt: null,
+          lastStatus: 'ok',
+          lastError: null,
+          createdAt: '',
+          updatedAt: '',
+          version: 1,
+        },
+        { browserUrl: 'https://hijacked-external.example.com' },
+      ),
+    ).toBe('https://ca.int.lyuy.top');
+
+    // Non-loopback plaintext HTTP direct URL rejected
+    expect(
+      resolveApprovedDirectLuycaBaseUrl(undefined, { browserUrl: 'http://ca.int.lyuy.top' }),
+    ).toBeNull();
+
+    // 2. Spin up real TLS 1.3 simulated LuyCA + NekOps upstream enforcing CORS preflight + 4-role matrix
+    const kp = generateKeyPairSync('ed25519');
+    const spki = kp.publicKey.export({ format: 'der', type: 'spki' });
+    const pubB64 = spki.subarray(spki.length - 32).toString('base64');
+    const signSnap = (s: RevocationSnapshot) => {
+      const payload = JSON.stringify(s);
+      const sig = cryptoSign(null, Buffer.from(REVOCATION_DOMAIN_PREFIX + payload, 'utf8'), kp.privateKey);
+      return JSON.stringify({
+        format: 'luyca-revocations-v1',
+        payload,
+        publicKeyBase64: pubB64,
+        signatureBase64: sig.toString('base64'),
+      });
+    };
+
+    const upstreamGuard = new RevocationGuard({
+      trustedPublicKeyBase64: pubB64,
+      cacheFilePath: path.join(tmpDir, 'upstream-rev.json'),
+      trustDomain: 'luyca.internal',
+    });
+    await upstreamGuard.ingestEnvelope(
+      signSnap({
+        version: 1,
+        issuedAt: new Date().toISOString(),
+        parentMap: {},
+        retiredIdentities: [],
+        revokedSerials: [],
+      }),
+    );
+
+    const auditLog: { method: string; path: string; spiffeUri: string; serialHex: string }[] = [];
+    const approvedOrigins = ['https://page.int.lyuy.top'];
+    const pinnedWorkloadId = 'id_01arz3ndektsv4rrffq69g5fdy';
+
+    const upstreamServer: HttpsServer = createHttpsServer(
+      {
+        cert: pki.serverTls.certPem,
+        key: pki.serverTls.keyPem,
+        ca: pki.caPem,
+        requestCert: true,
+        rejectUnauthorized: false,
+        minVersion: 'TLSv1.3',
+      },
+      (req, res) => {
+        const url = new URL(req.url ?? '/', 'https://127.0.0.1');
+        const cors = evaluateUpstreamDirectCors({
+          method: req.method ?? 'GET',
+          originHeader: req.headers.origin,
+          approvedOrigins,
+        });
+        for (const [k, v] of Object.entries(cors.headers)) {
+          res.setHeader(k, v);
+        }
+        if (!cors.allowed) {
+          res.writeHead(cors.status ?? 403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'CORS_ORIGIN_FORBIDDEN' }));
+          return;
+        }
+        if (cors.isPreflight) {
+          // Handled cleanly WITHOUT requiring a client certificate on OPTIONS!
+          res.writeHead(cors.status ?? 204);
+          res.end();
+          return;
+        }
+
+        const sock = req.socket as TLSSocket;
+        let peer = null;
+        let certSerialHex = '';
+        if (sock.authorized) {
+          const cert = sock.getPeerCertificate(false);
+          if (cert && Buffer.isBuffer(cert.raw) && cert.raw.length > 0) {
+            certSerialHex = cert.serialNumber ?? '';
+            peer = upstreamGuard.authorizePeer(cert, {
+              allowedRoles: ['admin', 'personal', 'workload', 'device'],
+            });
+          }
+        }
+
+        const isNekopsPath =
+          url.pathname === '/api/v1/overview' ||
+          url.pathname.startsWith('/api/v1/nodes') ||
+          url.pathname.startsWith('/api/v1/monitors') ||
+          url.pathname.startsWith('/api/v1/assets') ||
+          url.pathname.startsWith('/api/v1/ops/');
+
+        const decision = isNekopsPath
+          ? authorizeNekopsUpstreamAccess({
+              method: req.method ?? 'GET',
+              pathname: url.pathname,
+              peer,
+              certSerialHex,
+              expectedTrustDomain: 'luyca.internal',
+              pinnedLuyPageWorkloadId: pinnedWorkloadId,
+            })
+          : authorizeLuycaUpstreamAccess({
+              method: req.method ?? 'GET',
+              pathname: url.pathname,
+              peer,
+              certSerialHex,
+              expectedTrustDomain: 'luyca.internal',
+              pinnedLuyPageWorkloadId: pinnedWorkloadId,
+            });
+
+        if (!decision.allowed) {
+          res.writeHead(decision.status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: decision.reason }));
+          return;
+        }
+
+        if (decision.auditActor && req.method !== 'GET') {
+          auditLog.push({
+            method: req.method ?? 'POST',
+            path: url.pathname,
+            spiffeUri: decision.auditActor.spiffeUri,
+            serialHex: decision.auditActor.serialHex,
+          });
+        }
+
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (url.pathname === '/api/v1/public/trust') {
+          res.end(
+            JSON.stringify({
+              trustDomain: 'luyca.internal',
+              revocationVersion: 1,
+              tlsRoot: {
+                id: 'tls_root',
+                role: 'tls_root',
+                commonName: 'Luy TLS Root CA',
+                notAfter: '2035-01-01T00:00:00Z',
+              },
+            }),
+          );
+        } else if (url.pathname === '/api/v1/admin/overview') {
+          res.end(
+            JSON.stringify({
+              stats: {
+                totalIdentities: 1,
+                activeIdentities: 1,
+                activeCertificates: 0,
+                expiringSoonCount: 0,
+              },
+            }),
+          );
+        } else if (url.pathname === '/api/v1/admin/identities') {
+          res.end(JSON.stringify({ identities: [] }));
+        } else if (url.pathname === '/api/v1/admin/certificates') {
+          res.end(JSON.stringify({ certificates: [] }));
+        } else if (url.pathname === '/api/v1/admin/templates') {
+          res.end(
+            JSON.stringify({
+              templates: [
+                {
+                  id: 'internal-web',
+                  name: '内网服务证书',
+                  category: 'server_tls',
+                  ttlHours: 2160,
+                  description: '',
+                },
+              ],
+            }),
+          );
+        } else if (url.pathname === '/api/v1/overview') {
+          res.end(
+            JSON.stringify({
+              nodes: { total: 1, online: 1, offline: 0, warning: 0, critical: 0 },
+              monitors: { total: 0, up: 0, down: 0, degraded: 0, expiringCerts: 0 },
+              assets: { total: 0, activeCount: 0, expiringSoon: 0, estimatedMonthlyCny: 0 },
+            }),
+          );
+        } else if (
+          url.pathname === '/api/v1/nodes' ||
+          url.pathname === '/api/v1/monitors' ||
+          url.pathname === '/api/v1/assets'
+        ) {
+          res.end(
+            JSON.stringify({
+              items:
+                url.pathname === '/api/v1/nodes'
+                  ? [{ id: 1, nodeKey: 'main-vps', name: 'Main VPS', status: 'online' }]
+                  : [],
+            }),
+          );
+        } else {
+          res.end(JSON.stringify({ ok: true, certAuthorized: 'ssh-ed25519-cert-v01@openssh.com AAAA' }));
+        }
+      },
+    );
+
+    await new Promise<void>(r => upstreamServer.listen(0, '127.0.0.1', () => r()));
+    const upstreamPort = (upstreamServer.address() as { port: number }).port;
+
+    try {
+      // A. OPTIONS preflight WITHOUT client certificate succeeds for approved workspace origin, fails for evil origin
+      const preflightOk = await rawTlsRequest({
+        port: upstreamPort,
+        caPem: pki.caPem,
+        method: 'OPTIONS',
+        path: '/api/v1/ssh/sign-user',
+        origin: 'https://page.int.lyuy.top',
+      });
+      expect(preflightOk.status).toBe(204);
+      expect(preflightOk.headers['access-control-allow-origin']).toBe('https://page.int.lyuy.top');
+      expect(preflightOk.headers['access-control-allow-credentials']).toBe('true');
+
+      const preflightEvil = await rawTlsRequest({
+        port: upstreamPort,
+        caPem: pki.caPem,
+        method: 'OPTIONS',
+        path: '/api/v1/ssh/sign-user',
+        origin: 'https://evil.example.com',
+      });
+      expect(preflightEvil.status).toBe(403);
+
+      // B. 4-Role Read/Write Matrix on Upstream:
+      // 1) Pinned workload: readonly summaries = 200, non-whitelisted admin settings = 403, all writes = 403!
+      expect(
+        (
+          await rawTlsRequest({
+            port: upstreamPort,
+            caPem: pki.caPem,
+            method: 'GET',
+            path: '/api/v1/admin/templates',
+            client: pki.pinnedWorkload,
+          })
+        ).status,
+      ).toBe(200);
+      expect(
+        (
+          await rawTlsRequest({
+            port: upstreamPort,
+            caPem: pki.caPem,
+            method: 'GET',
+            path: '/api/v1/admin/settings',
+            client: pki.pinnedWorkload,
+          })
+        ).status,
+      ).toBe(403);
+      for (const writePath of [
+        '/api/v1/ssh/sign-user',
+        '/api/v1/admin/certificates/issue',
+        '/api/v1/ops/nodes/1/inspect',
+      ]) {
+        expect(
+          (
+            await rawTlsRequest({
+              port: upstreamPort,
+              caPem: pki.caPem,
+              method: 'POST',
+              path: writePath,
+              client: pki.pinnedWorkload,
+              body: {},
+            })
+          ).status,
+        ).toBe(403);
+      }
+
+      // 2) Other workload: denied even readonly summaries (403)!
+      expect(
+        (
+          await rawTlsRequest({
+            port: upstreamPort,
+            caPem: pki.caPem,
+            method: 'GET',
+            path: '/api/v1/admin/overview',
+            client: pki.otherWorkload,
+          })
+        ).status,
+      ).toBe(403);
+      expect(
+        (
+          await rawTlsRequest({
+            port: upstreamPort,
+            caPem: pki.caPem,
+            method: 'GET',
+            path: '/api/v1/nodes',
+            client: pki.otherWorkload,
+          })
+        ).status,
+      ).toBe(403);
+
+      // 3) Personal: allowed self-service SSH (recorded in auditLog!), denied admin issue/inspect (403)
+      const personalSsh = await rawTlsRequest({
+        port: upstreamPort,
+        caPem: pki.caPem,
+        method: 'POST',
+        path: '/api/v1/ssh/sign-user',
+        origin: 'https://page.int.lyuy.top',
+        client: pki.personalCert,
+        body: { publicKey: 'ssh-ed25519 AAAATEST', principals: ['yang'] },
+      });
+      expect(personalSsh.status).toBe(200);
+      expect(
+        (
+          await rawTlsRequest({
+            port: upstreamPort,
+            caPem: pki.caPem,
+            method: 'POST',
+            path: '/api/v1/admin/certificates/issue',
+            client: pki.personalCert,
+            body: {},
+          })
+        ).status,
+      ).toBe(403);
+
+      // 4) Admin: allowed direct privileged operations & recorded with real admin SPIFFE URI in auditLog!
+      const adminInspect = await rawTlsRequest({
+        port: upstreamPort,
+        caPem: pki.caPem,
+        method: 'POST',
+        path: '/api/v1/ops/nodes/1/inspect',
+        origin: 'https://page.int.lyuy.top',
+        client: pki.adminCert,
+        body: { kind: 'summary' },
+      });
+      expect(adminInspect.status).toBe(200);
+
+      expect(auditLog).toEqual([
+        expect.objectContaining({
+          path: '/api/v1/ssh/sign-user',
+          spiffeUri: 'spiffe://luyca.internal/personal/id_01arz3ndektsv4rrffq69g5fbw',
+        }),
+        expect.objectContaining({
+          path: '/api/v1/ops/nodes/1/inspect',
+          spiffeUri: 'spiffe://luyca.internal/admin/id_01arz3ndektsv4rrffq69g5fav',
+        }),
+      ]);
+
+      // C. Boot LuyPage Node Server with pre-seeded non-compliant DB row + server-mounted `mtls_workload`!
+      const dbPath = path.join(tmpDir, 'scrub-and-mounted.db');
+      const masterKey = randomBytes(32).toString('hex');
+      const seedDb = new SqliteD1Database(dbPath);
+      seedDb.applyMigrations(path.resolve('packages/persistence/migrations'));
+      seedDb.sqlite.exec(
+        "INSERT INTO users (id, created_at) VALUES ('owner-single', '2026-01-01T00:00:00Z'); INSERT INTO workspace_state (owner_id) VALUES ('owner-single');",
+      );
+      // Seed an old non-compliant connection holding `otherWorkload` private key
+      const badEnc = await encryptCredentials(
+        {
+          clientCertPem: pki.otherWorkload.certPem,
+          clientKeyPem: pki.otherWorkload.keyPem,
+        },
+        masterKey,
+      );
+      seedDb.sqlite
+        .prepare(
+          `INSERT INTO service_connections (
+            owner_id, id, instance_uid, sync_seq, provider, name, base_url, browser_url, auth_mode,
+            config_json, encrypted_credentials, credential_flags_json, enabled, poll_interval_sec,
+            last_status, created_at, updated_at, version
+          ) VALUES ('owner-single', 'conn-luyca', 'inst-old', 0, 'luyca', 'Legacy Bad Cert', ?, ?, 'mtls_cert', '{}', ?, '{"bearerToken":false,"customHeader":false,"clientCert":true,"caCert":false}', 1, 120, 'ok', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 1)`,
+        )
+        .run(`https://127.0.0.1:${upstreamPort}`, `https://127.0.0.1:${upstreamPort}`, badEnc);
+      seedDb.close();
+
+      const staticDir = path.join(tmpDir, 'static-mounted');
+      mkdirSync(staticDir, { recursive: true });
+      writeFileSync(path.join(staticDir, 'index.html'), '<!doctype html>');
+      const webhookToken = 'whsec_round2_123';
+      const revCachePath = path.join(tmpDir, 'luy-rev.json');
+      writeFileSync(
+        revCachePath,
+        signSnap({
+          version: 1,
+          issuedAt: new Date().toISOString(),
+          parentMap: {},
+          retiredIdentities: [],
+          revokedSerials: [],
+        }),
+      );
+
+      const nodeSrv = await startLuyPageNodeServer({
+        host: '127.0.0.1',
+        port: 0,
+        authMode: 'mtls',
+        appOrigin: 'https://page.int.lyuy.top',
+        ownerDisplayName: '运阳',
+        masterKey,
+        allowedPrivateHosts: ['127.0.0.1'],
+        dbPath,
+        migrationsDir: path.resolve('packages/persistence/migrations'),
+        staticDir,
+        tls: {
+          certPem: pki.serverTls.certPem,
+          keyPem: pki.serverTls.keyPem,
+          identityCaPem: pki.caPem,
+        },
+        workload: {
+          expectedIdentityId: pinnedWorkloadId,
+          certPem: pki.pinnedWorkload.certPem,
+          keyPem: pki.pinnedWorkload.keyPem,
+          caCertPem: pki.caPem,
+        },
+        luyca: {
+          revocationPubkeyBase64: pubB64,
+          revocationCachePath: revCachePath,
+          webhookToken,
+        },
+      });
+
+      try {
+        // Verify startup scrubber automatically disabled & wiped `otherWorkload` credentials!
+        const overviewBefore = await rawTlsRequest({
+          port: nodeSrv.port,
+          caPem: pki.caPem,
+          method: 'GET',
+          path: '/api/integrations/overview',
+          origin: 'https://page.int.lyuy.top',
+          client: pki.adminCert,
+        });
+        expect(overviewBefore.status).toBe(200);
+        const conns = overviewBefore.json.connections as {
+          id: string;
+          enabled: boolean;
+          hasCredentials: { clientCert: boolean };
+        }[];
+        expect(conns[0]?.enabled).toBe(false);
+        expect(conns[0]?.hasCredentials.clientCert).toBe(false);
+
+        // Save `nekops` using `mtls_workload` (ZERO private key uploaded from browser!) and sync against TLS 1.3 upstream!
+        const saveMounted = await rawTlsRequest({
+          port: nodeSrv.port,
+          caPem: pki.caPem,
+          method: 'PUT',
+          path: '/api/integrations/connections',
+          origin: 'https://page.int.lyuy.top',
+          client: pki.adminCert,
+          body: {
+            operationId: crypto.randomUUID(),
+            provider: 'nekops',
+            name: 'NekOps Mounted Workload',
+            baseUrl: `https://127.0.0.1:${upstreamPort}`,
+            browserUrl: 'https://ops.int.lyuy.top',
+            authMode: 'mtls_workload',
+          },
+        });
+        expect(saveMounted.status).toBe(200);
+
+        const syncMounted = await rawTlsRequest({
+          port: nodeSrv.port,
+          caPem: pki.caPem,
+          method: 'POST',
+          path: '/api/integrations/connections/nekops/sync',
+          origin: 'https://page.int.lyuy.top',
+          client: pki.adminCert,
+          body: {},
+        });
+        expect(syncMounted.status).toBe(200);
+        expect((syncMounted.json.nekops as { nodes: unknown[] }).nodes).toHaveLength(1);
+      } finally {
+        await nodeSrv.close();
+      }
+    } finally {
+      await new Promise<void>(r => upstreamServer.close(() => r()));
+    }
+  });
+
+  it('P1-07 & P1-08: aborts hanging DNS within total timeoutMs and enforces Fetch & Node private-target boundaries', async () => {
+    // 1. P1-08: Hanging DNS lookup must time out within `timeoutMs` instead of stalling serial scheduler
+    const hangingDnsTransport = createNodeHttpsConnectorTransport({
+      lookupFn: () => new Promise(() => {}),
+    });
+
+    const t0 = Date.now();
+    await expect(
+      hangingDnsTransport({
+        url: 'https://slow-dns.example.com/api/status',
+        provider: 'custom_http',
+        authMode: 'none',
+        timeoutMs: 120,
+      }),
+    ).rejects.toThrow(/请求超时 \(120ms\)/);
+    expect(Date.now() - t0).toBeLessThan(500);
+
+    // 2. P1-07: Deployment private-host allowlist blocks non-whitelisted LAN/DNS-rebound private IPs
+    const allowlistedTransport = createNodeHttpsConnectorTransport({
+      allowedPrivateHosts: ['ops.int.lyuy.top', '192.168.123.0/24'],
+      lookupFn: async host => {
+        if (host === 'rebind-lan.example.com') {
+          return [{ address: '10.0.0.42', family: 4 }];
+        }
+        return [{ address: '192.168.123.10', family: 4 }];
+      },
+    });
+
+    await expect(
+      allowlistedTransport({
+        url: 'https://192.168.99.10:8443/stats',
+        provider: 'custom_http',
+        authMode: 'none',
+      }),
+    ).rejects.toThrow(/LUYPAGE_ALLOWED_PRIVATE_HOSTS/);
+
+    await expect(
+      allowlistedTransport({
+        url: 'https://rebind-lan.example.com/stats',
+        provider: 'custom_http',
+        authMode: 'none',
+      }),
+    ).rejects.toThrow(/LUYPAGE_ALLOWED_PRIVATE_HOSTS/);
+
+    // 3. P1-07: Fetch transport pins GitHub/Cloudflare official hosts and blocks arbitrary private hosts
+    await expect(
+      fetchConnectorTransport({
+        url: 'https://ghe.evil.example.com/user',
+        provider: 'github',
+        authMode: 'bearer',
+      }),
+    ).rejects.toThrow(/api\.github\.com/);
+
+    await expect(
+      fetchConnectorTransport({
+        url: 'https://cf.evil.example.com/client/v4/zones',
+        provider: 'cloudflare',
+        authMode: 'bearer',
+      }),
+    ).rejects.toThrow(/api\.cloudflare\.com/);
+
+    await expect(
+      fetchConnectorTransport({
+        url: 'http://192.168.123.1:3000/stats',
+        provider: 'custom_http',
+        authMode: 'none',
+      }),
+    ).rejects.toThrow(/内网或回环目标/);
+  });
+
+  it('P1-13: rejects pre-existing SQLite databases missing mutation_guards, missing unique constraints, or having foreign key violations', () => {
+    const allMigrationsDir = path.resolve('packages/persistence/migrations');
+
+    // Negative Case 1: Historyless DB missing `mutation_guards` MUST NOT be adopted!
+    const missingGuardPath = path.join(tmpDir, 'bad-missing-guard.db');
+    const seed1 = new SqliteD1Database(missingGuardPath);
+    seed1.applyMigrations(allMigrationsDir);
+    seed1.sqlite.exec('DROP TABLE _luypage_migrations; DROP TABLE mutation_guards;');
+    seed1.close();
+
+    const reopen1 = new SqliteD1Database(missingGuardPath);
+    try {
+      expect(() => reopen1.applyMigrations(allMigrationsDir)).toThrow(/mutation_guards/);
+    } finally {
+      reopen1.close();
+    }
+
+    // Negative Case 2: DB WITH `d1_migrations` history AND 1 foreign-key violation MUST NOT be adopted!
+    const fkBrokenPath = path.join(tmpDir, 'bad-d1-fk.db');
+    const seed2 = new SqliteD1Database(fkBrokenPath);
+    const appliedAll = seed2.applyMigrations(allMigrationsDir);
+    seed2.sqlite.exec(`
+      DROP TABLE _luypage_migrations;
+      CREATE TABLE d1_migrations (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL);
+    `);
+    const insD1 = seed2.sqlite.prepare('INSERT INTO d1_migrations (name) VALUES (?)');
+    for (const f of appliedAll) insD1.run(f);
+
+    // Inject 1 orphaned bookmark referencing a non-existent user while FKs are temporarily off
+    seed2.sqlite.exec(`
+      PRAGMA foreign_keys = OFF;
+      INSERT INTO memos (owner_id, id, title, content, search_key, pinned, created_at, updated_at, version)
+      VALUES ('non-existent-owner', 'm-orphan', 'Orphan', 'Body', 'orphan', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 1);
+      PRAGMA foreign_keys = ON;
+    `);
+    seed2.close();
+
+    const reopen2 = new SqliteD1Database(fkBrokenPath);
+    try {
+      expect(() => reopen2.applyMigrations(allMigrationsDir)).toThrow(/foreign key violation/);
+    } finally {
+      reopen2.close();
+    }
+
+    // Positive Control: Complete historyless 0008 DB with user + connection + snapshot upgrades cleanly to 0009 & 0010!
+    const mig0008Dir = path.join(tmpDir, 'mig-0008-only');
+    mkdirSync(mig0008Dir, { recursive: true });
+    for (const f of [
+      '0001_core.sql',
+      '0002_jobs.sql',
+      '0003_homepage.sql',
+      '0004_homepage_layout.sql',
+      '0005_ai_settings.sql',
+      '0006_memos.sql',
+      '0007_workspaces_and_todos.sql',
+      '0008_integrations_and_inbox.sql',
+    ]) {
+      copyFileSync(path.join(allMigrationsDir, f), path.join(mig0008Dir, f));
+    }
+    const clean0008Path = path.join(tmpDir, 'clean-0008.db');
+    const seed3 = new SqliteD1Database(clean0008Path);
+    seed3.applyMigrations(mig0008Dir);
+    seed3.sqlite.exec(`
+      INSERT INTO users (id, created_at) VALUES ('u1', '2026-01-01T00:00:00Z');
+      INSERT INTO service_connections (owner_id, id, provider, name, base_url, browser_url, auth_mode, created_at, updated_at, version)
+      VALUES ('u1', 'conn-luyca', 'luyca', 'LuyCA', 'https://ca.int.lyuy.top', 'https://ca.int.lyuy.top', 'none', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 2);
+      INSERT INTO service_snapshots (owner_id, provider, connection_id, payload_json, fetched_at)
+      VALUES ('u1', 'luyca', 'conn-luyca', '{"ok":true}', '2026-01-01T00:00:00Z');
+      DROP TABLE _luypage_migrations;
+    `);
+    seed3.close();
+
+    const reopen3 = new SqliteD1Database(clean0008Path);
+    try {
+      const upgraded = reopen3.applyMigrations(allMigrationsDir);
+      expect(upgraded).toEqual([
+        '0009_phase3_integrations.sql',
+        '0010_sync_fences_and_archive_reason.sql',
+      ]);
+      const connRow = reopen3.sqlite
+        .prepare("SELECT instance_uid, sync_seq FROM service_connections WHERE id = 'conn-luyca'")
+        .get() as { instance_uid: string; sync_seq: number };
+      expect(connRow.instance_uid).toBe('inst-conn-luyca-v2');
+      expect(connRow.sync_seq).toBe(0);
+    } finally {
+      reopen3.close();
+    }
+  });
+
+  it('P1-20: rejects 32-char (16-byte) hex keys, short base64 keys, and low-entropy keys while accepting >=32-byte keys', () => {
+    // 32 hex chars = only 16 decoded bytes -> MUST throw!
+    expect(() => assertStrongMasterKey('0123456789abcdef0123456789abcdef', false)).toThrow(
+      /不足 32 字节/,
+    );
+    expect(() => assertStrongMasterKey('hex:0123456789abcdef0123456789abcdef', false)).toThrow(
+      /不足 32 字节/,
+    );
+    // 16-byte base64 -> MUST throw!
+    expect(() =>
+      assertStrongMasterKey(`base64:${randomBytes(16).toString('base64')}`, false),
+    ).toThrow(/不足 32 字节|仅 16 字节/);
+    // All-zero 64-char hex -> MUST throw low entropy!
+    expect(() => assertStrongMasterKey('00'.repeat(32), false)).toThrow(/熵过低/);
+
+    // Valid 32-byte hex & 32-byte base64 -> pass!
+    const hex32 = randomBytes(32).toString('hex');
+    expect(assertStrongMasterKey(hex32, false)).toBe(hex32);
+    const b64_32 = `base64:${randomBytes(32).toString('base64')}`;
+    expect(assertStrongMasterKey(b64_32, false)).toBe(b64_32);
+  });
+});

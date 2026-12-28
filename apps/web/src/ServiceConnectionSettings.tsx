@@ -12,11 +12,14 @@ import {
   Trash2,
   Webhook,
 } from 'lucide-react';
-import type {
-  ConnectionAuthMode,
-  CustomHttpMetricField,
-  MutationResult,
-  ServiceConnection,
+import {
+  verifyWorkloadClientCredentials,
+  type ConnectionAuthMode,
+  type CustomHttpMetricField,
+  type MutationResult,
+  type ServiceConnection,
+  type ServiceCredentialsInput,
+  type WorkloadPolicySummary,
 } from '@luypage/contracts';
 import { useQueryClient } from '@tanstack/react-query';
 import { useCommand } from './api';
@@ -59,9 +62,9 @@ const SINGLETON_PROVIDER_META: Record<
     defaultName: 'NekOps',
     defaultUrl: 'https://127.0.0.1:5896',
     defaultBrowserUrl: 'https://ops.int.lyuy.top',
-    defaultAuthMode: 'mtls_cert',
+    defaultAuthMode: 'mtls_workload',
     description:
-      '服务端仅配置只读 workload 证书拉取节点、监控与续费台账摘要；节点 Agent 实时巡检与资产续期由浏览器携带个人管理员 mTLS 证书直连。',
+      '推荐由服务端受控挂载专用只读 workload 证书（零私钥上传）拉取节点、监控与续费台账摘要；节点 Agent 实时巡检与资产续期由浏览器携带个人管理员 mTLS 证书直连。',
     icon: Server,
   },
   metapi: {
@@ -96,13 +99,66 @@ const SINGLETON_PROVIDER_META: Record<
   },
 };
 
+/**
+ * Client-side zero-leakage preflight check executed in the browser BEFORE any HTTP request
+ * is dispatched to `/api/integrations/connections`. If a user accidentally selects an `admin`,
+ * `personal`, `device`, CA, expired, wrong-workload, or mismatched private key, this throws locally
+ * so the private key is cleared in browser memory and NEVER transmitted to the VPS.
+ */
+export async function preflightConnectorCredentialsBeforeUpload(
+  authMode: ConnectionAuthMode,
+  credentials: ServiceCredentialsInput,
+  workloadPolicy?: WorkloadPolicySummary,
+  hasExistingSavedClientCert = false,
+): Promise<void> {
+  const hasCert = Boolean(credentials.clientCertPem?.trim());
+  const hasKey = Boolean(credentials.clientKeyPem?.trim());
+
+  if (authMode !== 'mtls_cert') {
+    if (hasCert || hasKey) {
+      throw new Error('当前认证模式无需上传客户端证书或私钥，已自动拦截私钥发送。');
+    }
+    if (authMode === 'mtls_workload' && workloadPolicy && !workloadPolicy.hasServerMountedCert) {
+      throw new Error(
+        '服务端尚未挂载专用只读 workload 证书（LUYPAGE_WORKLOAD_CERT_PATH），请先在 VPS 挂载证书或改用其他模式。',
+      );
+    }
+    return;
+  }
+
+  if (!hasCert && !hasKey) {
+    if (!hasExistingSavedClientCert) {
+      throw new Error('请同时粘贴专用只读 workload 客户端证书与配套私钥 PEM（或改用服务端受控挂载模式）。');
+    }
+    return;
+  }
+
+  if (hasCert !== hasKey) {
+    throw new Error('客户端证书与客户端私钥必须成对完整填写，禁止单独发送单边材料。');
+  }
+
+  await verifyWorkloadClientCredentials(
+    {
+      clientCertPem: credentials.clientCertPem,
+      clientKeyPem: credentials.clientKeyPem,
+    },
+    {
+      expectedTrustDomain: workloadPolicy?.expectedTrustDomain ?? undefined,
+      expectedIdentityId: workloadPolicy?.expectedIdentityId ?? undefined,
+      requirePinnedIdentity: workloadPolicy?.requirePinnedIdentity ?? false,
+    },
+  );
+}
+
 function ProviderConnectorForm({
   provider,
   existing,
+  workloadPolicy,
   onSaved,
 }: {
   provider: SingletonProvider;
   existing: ServiceConnection | undefined;
+  workloadPolicy?: WorkloadPolicySummary;
   onSaved: (msg: string) => void;
 }) {
   const meta = SINGLETON_PROVIDER_META[provider];
@@ -129,6 +185,7 @@ function ProviderConnectorForm({
   const [clientKeyPem, setClientKeyPem] = useState('');
   const [caCertPem, setCaCertPem] = useState('');
   const [showCredFields, setShowCredFields] = useState(!existing);
+  const [localPreflightError, setLocalPreflightError] = useState<Error | null>(null);
 
   function invalidateAll() {
     void client.invalidateQueries({ queryKey: ['private', session.user.id, 'integrations'] });
@@ -140,14 +197,44 @@ function ProviderConnectorForm({
   async function handleSaveAndSync(e: React.FormEvent) {
     e.preventDefault();
     if (saveCmd.pending || syncCmd.pending) return;
+    setLocalPreflightError(null);
 
-    const credentialsPayload: Record<string, string> = {};
-    if (bearerToken.trim()) credentialsPayload.bearerToken = bearerToken.trim();
-    if (headerName.trim()) credentialsPayload.headerName = headerName.trim();
-    if (headerValue.trim()) credentialsPayload.headerValue = headerValue.trim();
-    if (clientCertPem.trim()) credentialsPayload.clientCertPem = clientCertPem.trim();
-    if (clientKeyPem.trim()) credentialsPayload.clientKeyPem = clientKeyPem.trim();
-    if (caCertPem.trim()) credentialsPayload.caCertPem = caCertPem.trim();
+    const credentialsPayload: ServiceCredentialsInput = {};
+    if (authMode === 'bearer' && bearerToken.trim()) {
+      credentialsPayload.bearerToken = bearerToken.trim();
+    }
+    if (authMode === 'header') {
+      if (headerName.trim()) credentialsPayload.headerName = headerName.trim();
+      if (headerValue.trim()) credentialsPayload.headerValue = headerValue.trim();
+    }
+    if (authMode === 'mtls_cert') {
+      if (clientCertPem.trim()) credentialsPayload.clientCertPem = clientCertPem.trim();
+      if (clientKeyPem.trim()) credentialsPayload.clientKeyPem = clientKeyPem.trim();
+    }
+    if (caCertPem.trim()) {
+      credentialsPayload.caCertPem = caCertPem.trim();
+    }
+
+    // CRITICAL (P0-01): Validate certificate role, pinned workload ID, expiry, EKU & keypair match
+    // locally in the browser BEFORE any network call! Immediately wipe private key from state on failure.
+    try {
+      await preflightConnectorCredentialsBeforeUpload(
+        authMode,
+        {
+          clientCertPem,
+          clientKeyPem,
+          caCertPem,
+        },
+        workloadPolicy,
+        Boolean(existing?.authMode === 'mtls_cert' && existing.hasCredentials.clientCert),
+      );
+    } catch (err) {
+      setClientKeyPem('');
+      setLocalPreflightError(
+        err instanceof Error ? err : new Error('客户端证书本地安全预检未通过，已拦截发送'),
+      );
+      return;
+    }
 
     const repos =
       provider === 'github'
@@ -287,7 +374,7 @@ function ProviderConnectorForm({
           上次同步提示：{existing.lastError}
         </p>
       )}
-      <ErrorNotice error={saveCmd.error ?? syncCmd.error} />
+      <ErrorNotice error={localPreflightError ?? saveCmd.error ?? syncCmd.error} />
 
       <form onSubmit={e => void handleSaveAndSync(e)} className="flex flex-col gap-3">
         <div className="grid gap-2.5 sm:grid-cols-2">
@@ -326,14 +413,25 @@ function ProviderConnectorForm({
               aria-label={`${meta.title}认证方式`}
               value={authMode}
               onChange={e => {
-                setAuthMode(e.target.value as ConnectionAuthMode);
+                const nextMode = e.target.value as ConnectionAuthMode;
+                setAuthMode(nextMode);
+                setLocalPreflightError(null);
+                if (nextMode !== 'mtls_cert') {
+                  setClientCertPem('');
+                  setClientKeyPem('');
+                }
                 setShowCredFields(true);
               }}
             >
               <option value="none">无客户端凭据（公开接口）</option>
+              {(provider === 'luyca' || provider === 'nekops') && (
+                <option value="mtls_workload">
+                  服务端挂载专用只读 workload 证书（推荐 · 零私钥上传）
+                </option>
+              )}
               <option value="bearer">Bearer Token</option>
               <option value="header">自定义请求头 (API Key)</option>
-              <option value="mtls_cert">LuyCA 只读 workload 证书 (PEM，禁传 admin/personal)</option>
+              <option value="mtls_cert">手动粘贴专用 workload 证书 (浏览器本地预检)</option>
             </NativeSelect>
           </div>
           <div className="flex flex-col gap-1">
@@ -388,8 +486,19 @@ function ProviderConnectorForm({
           </div>
         )}
 
-        {(showCredFields || !existing) && authMode !== 'none' && (
+        {(showCredFields || !existing) &&
+          (authMode !== 'none' || provider === 'luyca' || provider === 'nekops') && (
           <div className="flex flex-col gap-2.5 rounded-xl border border-border/60 bg-background/40 p-3">
+            {authMode === 'mtls_workload' && (
+              <p className="rounded-lg bg-primary/8 px-3 py-2 text-xs text-foreground">
+                将直接使用服务端容器受控挂载的专用只读 workload 身份
+                {workloadPolicy?.expectedIdentityId ? ` (${workloadPolicy.expectedIdentityId})` : ''}
+                ，浏览器无需上传任何客户端私钥。
+                {workloadPolicy && !workloadPolicy.hasServerMountedCert
+                  ? '（提示：当前服务端尚未检测到 LUYPAGE_WORKLOAD_CERT_PATH 挂载文件）'
+                  : ''}
+              </p>
+            )}
             {authMode === 'bearer' && (
               <div className="flex flex-col gap-1">
                 <label className="text-xs text-muted-foreground">Bearer Token</label>
@@ -817,6 +926,7 @@ export function ServiceConnectionSettings({
             key={`${provider}-${existing?.version ?? 0}`}
             provider={provider}
             existing={existing}
+            workloadPolicy={overview.data?.workloadPolicy}
             onSaved={onNotify}
           />
         );

@@ -4,6 +4,7 @@ import {
   INBOX_SOURCES,
   inboxActionSchema,
   metapiActionPayloadSchema,
+  parseHostAllowlist,
   saveServiceConnectionSchema,
   versionInputSchema,
   type InboxQuery,
@@ -12,13 +13,14 @@ import {
 import {
   applyInboxAction,
   assertStrongMasterKey,
+  createFetchConnectorTransport,
   deleteServiceConnection,
-  fetchConnectorTransport,
   getIntegrationsOverview,
   listInbox,
   metapiClearRouteCooldownAction,
   metapiRefreshAccountBalanceAction,
   metapiRefreshHealthAction,
+  rotateVaultSecrets,
   saveServiceConnection,
   syncServiceConnection,
 } from '@luypage/persistence';
@@ -62,15 +64,28 @@ function resolveRequiredMasterKeys(c: Context<AppEnv>): {
 }
 
 function resolveTransport(c: Context<AppEnv>) {
-  return c.get('connectorTransport') ?? fetchConnectorTransport;
+  const custom = c.get('connectorTransport');
+  if (custom) return custom;
+  const envRecord = c.env as unknown as Record<string, unknown>;
+  const rawAllowlist =
+    typeof envRecord.LUYPAGE_ALLOWED_PRIVATE_HOSTS === 'string'
+      ? envRecord.LUYPAGE_ALLOWED_PRIVATE_HOSTS
+      : undefined;
+  const allowedPrivateHosts = c.get('isLocal')
+    ? ['127.0.0.1', 'localhost', '::1', ...parseHostAllowlist(rawAllowlist)]
+    : parseHostAllowlist(rawAllowlist);
+  return createFetchConnectorTransport({
+    allowedPrivateHosts,
+    allowPrivateHttp: c.get('isLocal'),
+  });
 }
 
 /**
  * In native mTLS mode, personal device certificates (e.g. mobile phone) can view workspace
- * summaries and inbox alerts, while modifying server-side connectors or triggering gateway
- * mutations requires an `admin` workstation SPIFFE certificate.
+ * summaries and inbox alerts, while modifying server-side connectors, AI gateway keys, vault rotation,
+ * or triggering gateway mutations requires an `admin` workstation SPIFFE certificate.
  */
-function assertAdminForPrivilegedConfig(c: Context<AppEnv>): void {
+export function assertAdminForPrivilegedConfig(c: Context<AppEnv>): void {
   if (c.get('authMode') === 'mtls' && c.get('role') !== 'admin') {
     throw new AppError(
       'ADMIN_ROLE_REQUIRED',
@@ -93,7 +108,14 @@ function parsePositiveInt(raw: string, label: string): number {
 
 export function registerIntegrationRoutes(app: Hono<AppEnv>): void {
   app.get('/api/integrations/overview', async c =>
-    c.json(await getIntegrationsOverview(c.env.DB, c.get('ownerId'), c.req.query('today'))),
+    c.json(
+      await getIntegrationsOverview(
+        c.env.DB,
+        c.get('ownerId'),
+        c.req.query('today'),
+        c.get('workloadPolicy'),
+      ),
+    ),
   );
 
   app.put('/api/integrations/connections', async c => {
@@ -107,6 +129,7 @@ export function registerIntegrationRoutes(app: Hono<AppEnv>): void {
         input,
         masterKey,
         previousMasterKey,
+        c.get('workloadPolicy'),
       ),
     );
   });
@@ -129,7 +152,16 @@ export function registerIntegrationRoutes(app: Hono<AppEnv>): void {
         masterKey,
         resolveTransport(c),
         previousMasterKey,
+        c.get('workloadPolicy'),
       ),
+    );
+  });
+
+  app.post('/api/integrations/vault/rotate', async c => {
+    assertAdminForPrivilegedConfig(c);
+    const { masterKey, previousMasterKey } = resolveRequiredMasterKeys(c);
+    return c.json(
+      await rotateVaultSecrets(c.env.DB, masterKey, previousMasterKey, c.get('isLocal')),
     );
   });
 
@@ -165,6 +197,7 @@ export function registerIntegrationRoutes(app: Hono<AppEnv>): void {
         masterKey,
         resolveTransport(c),
         previousMasterKey,
+        c.get('workloadPolicy'),
       ),
     );
   });
@@ -182,6 +215,7 @@ export function registerIntegrationRoutes(app: Hono<AppEnv>): void {
         masterKey,
         resolveTransport(c),
         previousMasterKey,
+        c.get('workloadPolicy'),
       ),
     );
   });
@@ -199,6 +233,7 @@ export function registerIntegrationRoutes(app: Hono<AppEnv>): void {
         masterKey,
         resolveTransport(c),
         previousMasterKey,
+        c.get('workloadPolicy'),
       ),
     );
   });

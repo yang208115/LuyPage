@@ -1,3 +1,4 @@
+import type { WorkloadIdentityPolicy } from '@luypage/contracts';
 import type { ConnectorTransport } from '@luypage/persistence';
 
 export interface AppEnv {
@@ -13,5 +14,6 @@ export interface AppEnv {
     connectorTransport?: ConnectorTransport;
     masterKey?: string;
     previousMasterKey?: string;
+    workloadPolicy?: WorkloadIdentityPolicy;
   };
 }
