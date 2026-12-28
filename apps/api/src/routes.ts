@@ -16,6 +16,9 @@ function parseQuery(values: Record<string, string>): BookmarkQuery {
     if (!['desktop', 'mobile'].includes(values.homepageDevice)) throw new AppError('VALIDATION_ERROR', '主页设备类型无效。');
     query.homepageDevice = values.homepageDevice as BookmarkQuery['homepageDevice'];
   }
+  if (values.workspaceId !== undefined && values.workspaceId !== '') {
+    query.workspaceId = idSchema.parse(values.workspaceId);
+  }
   if (values.q !== undefined) query.q = values.q;
   if (values.groupId !== undefined) query.groupId = values.groupId === 'ungrouped' ? 'ungrouped' : idSchema.parse(values.groupId);
   if (values.tagIds !== undefined) query.tagIds = values.tagIds ? values.tagIds.split(',').map(id => idSchema.parse(id)) : [];

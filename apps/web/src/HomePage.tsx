@@ -475,7 +475,17 @@ export function HomePage({
   const provider = providerOverride ?? preferences.searchProvider;
   const folders = (data?.folders ?? []).filter(folder => folder.id !== null || folder.count > 0);
   const layout = useWorkspaceLayout(data, navigationGuard, !!draft || !!workspaceModal);
-  const pinned = useBookmarks({ pinned: true, sort: 'manual', limit: 20, homepageDevice: layout.device });
+  const pinned = useBookmarks(
+    {
+      pinned: true,
+      sort: 'manual',
+      limit: 20,
+      homepageDevice: layout.device,
+      workspaceId: data?.activeWorkspace.id,
+    },
+    false,
+    Boolean(data?.activeWorkspace.id),
+  );
   const activeFolder = folderId !== undefined ? folders.find(folder => folder.id === folderId) : undefined;
   const loadedShortcuts = [
     ...new Map((pinned.data?.pages.flatMap(page => page.items) ?? []).map(item => [item.id, item])).values(),
@@ -1024,6 +1034,7 @@ export function HomePage({
           node: (
             <LuycaOverviewCard
               snapshot={integrationsQuery.data?.luyca ?? null}
+              connection={integrationsQuery.data?.connections.find(c => c.provider === 'luyca')}
               editing={layout.editing}
               onOpenHub={tab => onHubCa(tab)}
               onConfigure={onAccount}
@@ -1037,6 +1048,7 @@ export function HomePage({
           node: (
             <NekopsOverviewCard
               snapshot={integrationsQuery.data?.nekops ?? null}
+              connection={integrationsQuery.data?.connections.find(c => c.provider === 'nekops')}
               editing={layout.editing}
               onOpenHub={onHubOps}
               onConfigure={onAccount}
@@ -1519,6 +1531,7 @@ export function HomePage({
         <WorkspaceManagerModal
           initialMode={workspaceModal}
           workspaces={data.workspaces}
+          baseRevision={data.revision}
           onSelectWorkspace={onSelectWorkspace}
           onNotify={setNotice}
           onClose={() => setWorkspaceModal(null)}

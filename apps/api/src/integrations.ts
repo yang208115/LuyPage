@@ -3,13 +3,7 @@ import {
   AppError,
   INBOX_SOURCES,
   inboxActionSchema,
-  luycaCreateEnrollTokenSchema,
-  luycaCreateIdentitySchema,
-  luycaIssueCertSchema,
-  luycaRevokeIdentitySchema,
-  luycaSignSshUserSchema,
-  nekopsInspectNodeSchema,
-  nekopsRenewAssetSchema,
+  metapiActionPayloadSchema,
   saveServiceConnectionSchema,
   versionInputSchema,
   type InboxQuery,
@@ -17,20 +11,14 @@ import {
 } from '@luypage/contracts';
 import {
   applyInboxAction,
+  assertStrongMasterKey,
   deleteServiceConnection,
   fetchConnectorTransport,
   getIntegrationsOverview,
   listInbox,
-  luycaCreateEnrollTokenAction,
-  luycaCreateIdentityAction,
-  luycaIssueCertAction,
-  luycaRevokeIdentityAction,
-  luycaSignSshUserAction,
   metapiClearRouteCooldownAction,
   metapiRefreshAccountBalanceAction,
   metapiRefreshHealthAction,
-  nekopsInspectNodeAction,
-  nekopsRenewAssetAction,
   saveServiceConnection,
   syncServiceConnection,
 } from '@luypage/persistence';
@@ -38,22 +26,58 @@ import type { AppEnv } from './context';
 
 const LOCAL_DEV_FALLBACK_MASTER_KEY = 'luypage-local-dev-master-key-32b';
 
-function resolveMasterKey(c: Context<AppEnv>): string {
-  const fromVar = c.get('masterKey');
-  if (fromVar && fromVar.trim()) return fromVar.trim();
+export function resolveOptionalMasterKeys(c: Context<AppEnv>): {
+  masterKey?: string;
+  previousMasterKey?: string;
+} {
   const envRecord = c.env as unknown as Record<string, unknown>;
-  const fromEnv = typeof envRecord.LUYPAGE_MASTER_KEY === 'string' ? envRecord.LUYPAGE_MASTER_KEY.trim() : '';
-  if (fromEnv) return fromEnv;
-  if (c.get('isLocal')) return LOCAL_DEV_FALLBACK_MASTER_KEY;
-  throw new AppError(
-    'MASTER_KEY_REQUIRED',
-    '服务端未配置 LUYPAGE_MASTER_KEY 环境变量，请先配置主密钥后再启用外部服务凭据管理。',
-    503,
-  );
+  const fromVar = c.get('masterKey')?.trim();
+  const fromEnv =
+    typeof envRecord.LUYPAGE_MASTER_KEY === 'string' ? envRecord.LUYPAGE_MASTER_KEY.trim() : '';
+  const prevVar = c.get('previousMasterKey')?.trim();
+  const prevEnv =
+    typeof envRecord.LUYPAGE_PREVIOUS_MASTER_KEY === 'string'
+      ? envRecord.LUYPAGE_PREVIOUS_MASTER_KEY.trim()
+      : '';
+  const rawMaster = fromVar || fromEnv || (c.get('isLocal') ? LOCAL_DEV_FALLBACK_MASTER_KEY : '');
+  return {
+    ...(rawMaster ? { masterKey: assertStrongMasterKey(rawMaster, c.get('isLocal')) } : {}),
+    ...(prevVar || prevEnv ? { previousMasterKey: prevVar || prevEnv } : {}),
+  };
+}
+
+function resolveRequiredMasterKeys(c: Context<AppEnv>): {
+  masterKey: string;
+  previousMasterKey?: string;
+} {
+  const { masterKey, previousMasterKey } = resolveOptionalMasterKeys(c);
+  if (!masterKey) {
+    throw new AppError(
+      'MASTER_KEY_REQUIRED',
+      '服务端未配置 32 字节随机 LUYPAGE_MASTER_KEY 环境变量，请先配置主密钥后再启用外部服务凭据管理。',
+      503,
+    );
+  }
+  return { masterKey, previousMasterKey };
 }
 
 function resolveTransport(c: Context<AppEnv>) {
   return c.get('connectorTransport') ?? fetchConnectorTransport;
+}
+
+/**
+ * In native mTLS mode, personal device certificates (e.g. mobile phone) can view workspace
+ * summaries and inbox alerts, while modifying server-side connectors or triggering gateway
+ * mutations requires an `admin` workstation SPIFFE certificate.
+ */
+function assertAdminForPrivilegedConfig(c: Context<AppEnv>): void {
+  if (c.get('authMode') === 'mtls' && c.get('role') !== 'admin') {
+    throw new AppError(
+      'ADMIN_ROLE_REQUIRED',
+      '当前会话为 personal 身份证书，修改服务端连接器配置或执行网关管理操作需要 admin 身份证书。',
+      403,
+    );
+  }
 }
 
 function parsePositiveInt(raw: string, label: string): number {
@@ -73,13 +97,22 @@ export function registerIntegrationRoutes(app: Hono<AppEnv>): void {
   );
 
   app.put('/api/integrations/connections', async c => {
+    assertAdminForPrivilegedConfig(c);
     const input = saveServiceConnectionSchema.parse(await c.req.json());
+    const { masterKey, previousMasterKey } = resolveRequiredMasterKeys(c);
     return c.json(
-      await saveServiceConnection(c.env.DB, c.get('ownerId'), input, resolveMasterKey(c)),
+      await saveServiceConnection(
+        c.env.DB,
+        c.get('ownerId'),
+        input,
+        masterKey,
+        previousMasterKey,
+      ),
     );
   });
 
   app.delete('/api/integrations/connections/:provider', async c => {
+    assertAdminForPrivilegedConfig(c);
     const input = versionInputSchema.parse(await c.req.json());
     return c.json(
       await deleteServiceConnection(c.env.DB, c.get('ownerId'), c.req.param('provider'), input),
@@ -87,154 +120,85 @@ export function registerIntegrationRoutes(app: Hono<AppEnv>): void {
   });
 
   app.post('/api/integrations/connections/:provider/sync', async c => {
+    const { masterKey, previousMasterKey } = resolveRequiredMasterKeys(c);
     return c.json(
       await syncServiceConnection(
         c.env.DB,
         c.get('ownerId'),
         c.req.param('provider'),
-        resolveMasterKey(c),
+        masterKey,
         resolveTransport(c),
+        previousMasterKey,
       ),
     );
   });
 
-  // LuyCA L3 Actions
-  app.post('/api/integrations/luyca/ssh/sign-user', async c => {
-    const input = luycaSignSshUserSchema.parse(await c.req.json());
+  // Security Policy (PRD §2.3 & Review P0-01):
+  // Privileged LuyCA (cert issuance, SSH signing, identity creation/revocation) and NekOps
+  // (agent inspect, asset mutation) operations MUST execute via Browser Direct mTLS so the
+  // upstream service authenticates and audits the real human SPIFFE certificate directly.
+  app.all('/api/integrations/luyca/*', () => {
+    throw new AppError(
+      'DIRECT_BROWSER_MTLS_REQUIRED',
+      '安全策略：LuyCA 签发与身份吊销操作已隔离至浏览器原生 mTLS 直连通道，禁止通过工作台服务端代发。',
+      403,
+    );
+  });
+
+  app.all('/api/integrations/nekops/*', () => {
+    throw new AppError(
+      'DIRECT_BROWSER_MTLS_REQUIRED',
+      '安全策略：NekOps 节点巡检与台账变更操作已隔离至浏览器原生 mTLS 直连通道，禁止通过工作台服务端代发。',
+      403,
+    );
+  });
+
+  // Metapi L3 Actions (API Token stays server-side encrypted; gated to admin role in mTLS mode)
+  app.post('/api/integrations/metapi/accounts/refresh-health', async c => {
+    assertAdminForPrivilegedConfig(c);
+    metapiActionPayloadSchema.parse(await c.req.json().catch(() => ({})));
+    const { masterKey, previousMasterKey } = resolveRequiredMasterKeys(c);
     return c.json(
-      await luycaSignSshUserAction(
-        c.env.DB,
-        c.get('ownerId'),
-        input,
-        resolveMasterKey(c),
-        resolveTransport(c),
-      ),
-      201,
-    );
-  });
-
-  app.post('/api/integrations/luyca/certificates/issue', async c => {
-    const input = luycaIssueCertSchema.parse(await c.req.json());
-    return c.json(
-      await luycaIssueCertAction(
-        c.env.DB,
-        c.get('ownerId'),
-        input,
-        resolveMasterKey(c),
-        resolveTransport(c),
-      ),
-      201,
-    );
-  });
-
-  app.post('/api/integrations/luyca/identities', async c => {
-    const input = luycaCreateIdentitySchema.parse(await c.req.json());
-    return c.json(
-      await luycaCreateIdentityAction(
-        c.env.DB,
-        c.get('ownerId'),
-        input,
-        resolveMasterKey(c),
-        resolveTransport(c),
-      ),
-      201,
-    );
-  });
-
-  app.post('/api/integrations/luyca/identities/:id/enroll-token', async c => {
-    const input = luycaCreateEnrollTokenSchema.parse(await c.req.json());
-    return c.json(
-      await luycaCreateEnrollTokenAction(
-        c.env.DB,
-        c.get('ownerId'),
-        c.req.param('id'),
-        input.ttlMinutes,
-        resolveMasterKey(c),
-        resolveTransport(c),
-      ),
-      201,
-    );
-  });
-
-  app.post('/api/integrations/luyca/identities/:id/revoke', async c => {
-    const input = luycaRevokeIdentitySchema.parse(await c.req.json());
-    return c.json(
-      await luycaRevokeIdentityAction(
-        c.env.DB,
-        c.get('ownerId'),
-        c.req.param('id'),
-        input.reason,
-        resolveMasterKey(c),
-        resolveTransport(c),
-      ),
-    );
-  });
-
-  // NekOps L3 Actions
-  app.post('/api/integrations/nekops/nodes/:id/inspect', async c => {
-    const nodeId = parsePositiveInt(c.req.param('id'), '节点 ID');
-    const input = nekopsInspectNodeSchema.parse(await c.req.json());
-    return c.json(
-      await nekopsInspectNodeAction(
-        c.env.DB,
-        c.get('ownerId'),
-        nodeId,
-        input,
-        resolveMasterKey(c),
-        resolveTransport(c),
-      ),
-    );
-  });
-
-  app.patch('/api/integrations/nekops/assets/:id', async c => {
-    const assetId = parsePositiveInt(c.req.param('id'), '资产 ID');
-    const input = nekopsRenewAssetSchema.parse(await c.req.json());
-    return c.json(
-      await nekopsRenewAssetAction(
-        c.env.DB,
-        c.get('ownerId'),
-        assetId,
-        input.expiresAt,
-        resolveMasterKey(c),
-        resolveTransport(c),
-      ),
-    );
-  });
-
-  // Metapi L3 Actions
-  app.post('/api/integrations/metapi/accounts/refresh-health', async c =>
-    c.json(
       await metapiRefreshHealthAction(
         c.env.DB,
         c.get('ownerId'),
-        resolveMasterKey(c),
+        masterKey,
         resolveTransport(c),
+        previousMasterKey,
       ),
-    ),
-  );
+    );
+  });
 
   app.post('/api/integrations/metapi/accounts/:id/balance', async c => {
+    assertAdminForPrivilegedConfig(c);
     const accountId = parsePositiveInt(c.req.param('id'), '账号 ID');
+    metapiActionPayloadSchema.parse(await c.req.json().catch(() => ({})));
+    const { masterKey, previousMasterKey } = resolveRequiredMasterKeys(c);
     return c.json(
       await metapiRefreshAccountBalanceAction(
         c.env.DB,
         c.get('ownerId'),
         accountId,
-        resolveMasterKey(c),
+        masterKey,
         resolveTransport(c),
+        previousMasterKey,
       ),
     );
   });
 
   app.post('/api/integrations/metapi/routes/:id/clear-cooldown', async c => {
+    assertAdminForPrivilegedConfig(c);
     const routeId = parsePositiveInt(c.req.param('id'), '路由 ID');
+    metapiActionPayloadSchema.parse(await c.req.json().catch(() => ({})));
+    const { masterKey, previousMasterKey } = resolveRequiredMasterKeys(c);
     return c.json(
       await metapiClearRouteCooldownAction(
         c.env.DB,
         c.get('ownerId'),
         routeId,
-        resolveMasterKey(c),
+        masterKey,
         resolveTransport(c),
+        previousMasterKey,
       ),
     );
   });

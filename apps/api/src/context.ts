@@ -12,5 +12,6 @@ export interface AppEnv {
     role?: string;
     connectorTransport?: ConnectorTransport;
     masterKey?: string;
+    previousMasterKey?: string;
   };
 }

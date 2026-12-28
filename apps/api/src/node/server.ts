@@ -1,9 +1,9 @@
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { createServer as createHttpServer, type Server as HttpServer } from 'node:http';
 import { createServer as createHttpsServer, request as httpsRequest, type Server as HttpsServer } from 'node:https';
 import path from 'node:path';
 import { createAdaptorServer } from '@hono/node-server';
-import { syncServiceConnection } from '@luypage/persistence';
+import { assertStrongMasterKey, syncServiceConnection } from '@luypage/persistence';
 import { createApp } from '../app';
 import { RevocationGuard } from './luyca-guard';
 import { createNodeAuthMiddleware, registerNodePublicRoutes } from './mtls-auth';
@@ -17,7 +17,10 @@ export interface LuyPageNodeServerConfig {
   appOrigin: string;
   ownerDisplayName: string;
   masterKey?: string;
+  previousMasterKey?: string;
+  directConnectOrigins?: string[];
   connectorPollCheckMs?: number;
+  backupIntervalMs?: number;
   dbPath: string;
   migrationsDir: string;
   staticDir: string;
@@ -56,20 +59,73 @@ const MIME_TYPES: Record<string, string> = {
 
 const MAX_POLL_RESPONSE_BYTES = 2 * 1024 * 1024;
 
-function fetchTextWithCa(urlStr: string, caPem?: string | Buffer): Promise<string> {
+export function parseApprovedDirectOrigins(rawOrigins: string[] | string | undefined): string[] {
+  const list =
+    typeof rawOrigins === 'string'
+      ? rawOrigins.split(',').map(s => s.trim()).filter(Boolean)
+      : (rawOrigins ?? []).map(s => s.trim()).filter(Boolean);
+
+  const normalized: string[] = [];
+  for (const item of list) {
+    let parsed: URL;
+    try {
+      parsed = new URL(item);
+    } catch {
+      throw new Error(`Invalid LUYPAGE_DIRECT_CONNECT_ORIGINS entry: "${item}"`);
+    }
+    if (
+      !['https:', 'http:'].includes(parsed.protocol) ||
+      parsed.username ||
+      parsed.password ||
+      parsed.pathname !== '/' ||
+      parsed.search ||
+      parsed.hash
+    ) {
+      throw new Error(
+        `LUYPAGE_DIRECT_CONNECT_ORIGINS must contain bare HTTP(S) origins without path or credentials: "${item}"`,
+      );
+    }
+    if (!normalized.includes(parsed.origin)) {
+      normalized.push(parsed.origin);
+    }
+  }
+  return normalized;
+}
+
+export function buildHtmlContentSecurityPolicy(directOrigins: string[] = []): string {
+  const connectSources = ["'self'", ...directOrigins].join(' ');
+  return [
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob:",
+    `connect-src ${connectSources}`,
+    "frame-ancestors 'none'",
+    "base-uri 'none'",
+    "form-action 'self'",
+  ].join('; ');
+}
+
+function fetchTextWithCa(
+  urlStr: string,
+  caPem?: string | Buffer,
+  timeoutMs = 10_000,
+): Promise<string> {
   return new Promise((resolve, reject) => {
+    let settled = false;
     const parsed = new URL(urlStr);
+
     const req = httpsRequest(
       parsed,
       {
         method: 'GET',
-        timeout: 10_000,
+        timeout: timeoutMs,
         ...(caPem ? { ca: caPem } : {}),
       },
       res => {
         if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
           res.resume();
-          reject(new Error(`HTTP ${res.statusCode ?? 0}`));
+          fail(new Error(`HTTP ${res.statusCode ?? 0}`));
           return;
         }
         const chunks: Buffer[] = [];
@@ -77,20 +133,75 @@ function fetchTextWithCa(urlStr: string, caPem?: string | Buffer): Promise<strin
         res.on('data', (chunk: Buffer) => {
           totalBytes += chunk.length;
           if (totalBytes > MAX_POLL_RESPONSE_BYTES) {
-            req.destroy(new Error('Revocation poll response exceeded 2 MiB safety cap'));
+            res.destroy();
+            fail(new Error('Revocation poll response exceeded 2 MiB safety cap'));
             return;
           }
           chunks.push(chunk);
         });
-        res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+        res.on('aborted', () => fail(new Error('Revocation poll stream aborted')));
+        res.on('error', err => fail(err instanceof Error ? err : new Error(String(err))));
+        res.on('close', () => {
+          if (!res.complete) {
+            fail(new Error('Revocation poll connection closed before response completed'));
+          }
+        });
+        res.on('end', () => {
+          if (!res.complete) {
+            fail(new Error('Revocation poll response incomplete'));
+            return;
+          }
+          succeed(Buffer.concat(chunks).toString('utf8'));
+        });
       },
     );
-    req.on('timeout', () => {
-      req.destroy(new Error('Request timed out'));
-    });
-    req.on('error', reject);
+
+    const deadlineTimer = setTimeout(() => {
+      fail(new Error(`Request timed out (${timeoutMs}ms)`));
+    }, timeoutMs);
+
+    function fail(err: Error) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadlineTimer);
+      if (!req.destroyed) req.destroy();
+      reject(err);
+    }
+
+    function succeed(text: string) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadlineTimer);
+      resolve(text);
+    }
+
+    req.on('timeout', () => fail(new Error('Request timed out')));
+    req.on('error', err => fail(err instanceof Error ? err : new Error(String(err))));
     req.end();
   });
+}
+
+function performRotatingSqliteBackup(sqliteDb: SqliteD1Database, dbPath: string): void {
+  if (dbPath === ':memory:') return;
+  const backupDir = path.join(path.dirname(path.resolve(dbPath)), 'backups');
+  const stamp = new Date().toISOString().slice(0, 10);
+  const dest = path.join(backupDir, `luypage-${stamp}.db`);
+  if (!existsSync(dest)) {
+    sqliteDb.backupTo(dest);
+  }
+  // Retain latest 7 daily backups
+  if (existsSync(backupDir)) {
+    const files = readdirSync(backupDir)
+      .filter(f => /^luypage-\d{4}-\d{2}-\d{2}\.db$/.test(f))
+      .sort((a, b) => b.localeCompare(a));
+    for (const old of files.slice(7)) {
+      try {
+        unlinkSync(path.join(backupDir, old));
+      } catch {
+        /* ignore cleanup race */
+      }
+    }
+  }
 }
 
 export interface RunningLuyPageNodeServer {
@@ -112,6 +223,12 @@ export async function startLuyPageNodeServer(
   if (config.authMode === 'mtls' && (!config.tls || !config.luyca)) {
     throw new Error('authMode="mtls" requires both TLS certificates and LuyCA revocation guard configuration.');
   }
+  if (config.authMode === 'mtls' && config.masterKey !== undefined) {
+    assertStrongMasterKey(config.masterKey, false);
+  }
+
+  const approvedDirectOrigins = parseApprovedDirectOrigins(config.directConnectOrigins);
+  const htmlCsp = buildHtmlContentSecurityPolicy(approvedDirectOrigins);
 
   const sqliteDb = new SqliteD1Database(config.dbPath);
   sqliteDb.applyMigrations(config.migrationsDir);
@@ -126,6 +243,28 @@ export async function startLuyPageNodeServer(
     await luycaGuard.loadFromDisk();
   }
 
+  // Attempt initial synchronous revocation snapshot fetch before opening traffic if no disk cache exists
+  const pollOnce = async () => {
+    if (!luycaGuard || !config.luyca?.revocationsPollUrl) return;
+    try {
+      const raw = await fetchTextWithCa(
+        config.luyca.revocationsPollUrl,
+        config.luyca.pollRootCaPem,
+      );
+      await luycaGuard.ingestEnvelope(raw);
+    } catch (err) {
+      console.warn(
+        JSON.stringify({
+          event: 'luyca_revocation_poll_failed',
+          message: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    }
+  };
+  if (luycaGuard && !luycaGuard.getSnapshot() && config.luyca?.revocationsPollUrl) {
+    await pollOnce();
+  }
+
   let resolvedOrigin = config.appOrigin;
 
   const authMiddleware = createNodeAuthMiddleware(
@@ -137,6 +276,7 @@ export async function startLuyPageNodeServer(
       luycaGuard,
       webhookToken: config.luyca?.webhookToken,
       masterKey: config.masterKey,
+      previousMasterKey: config.previousMasterKey,
     },
   );
 
@@ -165,7 +305,7 @@ export async function startLuyPageNodeServer(
       let fileToServe = candidate;
       let isImmutableAsset = c.req.path.startsWith('/assets/');
       if (!existsSync(fileToServe) || !statSync(fileToServe).isFile()) {
-        // SPA fallback for client-side routes
+        // SPA fallback for client-side routes (/w/ops, /hub/ca, /todos, etc.)
         if (path.extname(relative) !== '') {
           return c.text('Not Found', 404);
         }
@@ -179,15 +319,19 @@ export async function startLuyPageNodeServer(
       const ext = path.extname(fileToServe).toLowerCase();
       const contentType = MIME_TYPES[ext] ?? 'application/octet-stream';
       const body = c.req.method === 'HEAD' ? null : readFileSync(fileToServe);
+      const headers: Record<string, string> = {
+        'Content-Type': contentType,
+        'Cache-Control': isImmutableAsset ? 'public, max-age=31536000, immutable' : 'no-cache',
+        'X-Content-Type-Options': 'nosniff',
+        'X-Frame-Options': 'DENY',
+        'Referrer-Policy': 'no-referrer',
+      };
+      if (ext === '.html') {
+        headers['Content-Security-Policy'] = htmlCsp;
+      }
       return new Response(body, {
         status: 200,
-        headers: {
-          'Content-Type': contentType,
-          'Cache-Control': isImmutableAsset ? 'public, max-age=31536000, immutable' : 'no-cache',
-          'X-Content-Type-Options': 'nosniff',
-          'X-Frame-Options': 'DENY',
-          'Referrer-Policy': 'no-referrer',
-        },
+        headers,
       });
     });
   }
@@ -203,7 +347,7 @@ export async function startLuyPageNodeServer(
             ca: config.tls.identityCaPem,
             requestCert: true,
             // Handshake accepts socket so exempt endpoints (/api/luyca/revocations) and structured
-            // 403 JSON errors work cleanly; mtls-auth strictly verifies socket.authorized === true.
+            // 403/503 JSON errors work cleanly; mtls-auth strictly verifies socket.authorized === true.
             rejectUnauthorized: false,
             minVersion: 'TLSv1.3',
           },
@@ -231,28 +375,31 @@ export async function startLuyPageNodeServer(
   // Optional 60s background LuyCA revocation polling fallback
   let pollTimer: NodeJS.Timeout | null = null;
   if (luycaGuard && config.luyca?.revocationsPollUrl) {
-    const pollUrl = config.luyca.revocationsPollUrl;
-    const pollCa = config.luyca.pollRootCaPem;
     const intervalMs = config.luyca.pollIntervalMs ?? 60_000;
-    const pollOnce = async () => {
-      try {
-        const raw = await fetchTextWithCa(pollUrl, pollCa);
-        await luycaGuard.ingestEnvelope(raw);
-      } catch (err) {
-        console.warn(
-          JSON.stringify({
-            event: 'luyca_revocation_poll_failed',
-            message: err instanceof Error ? err.message : String(err),
-          }),
-        );
-      }
-    };
-    void pollOnce();
     pollTimer = setInterval(() => void pollOnce(), intervalMs);
     pollTimer.unref();
   }
 
-  // Background periodic polling of enabled LuyCA / NekOps service connections
+  // Automatic daily consistent SQLite backup (`VACUUM INTO`)
+  let backupTimer: NodeJS.Timeout | null = null;
+  if (config.dbPath !== ':memory:') {
+    const backupMs = config.backupIntervalMs ?? 12 * 3600_000;
+    backupTimer = setInterval(() => {
+      try {
+        performRotatingSqliteBackup(sqliteDb, config.dbPath);
+      } catch (err) {
+        console.warn(
+          JSON.stringify({
+            event: 'sqlite_backup_failed',
+            message: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      }
+    }, backupMs);
+    backupTimer.unref();
+  }
+
+  // Background periodic polling of enabled service connections
   let connectorTimer: NodeJS.Timeout | null = null;
   const effectiveMasterKey =
     config.masterKey?.trim() ||
@@ -282,6 +429,7 @@ export async function startLuyPageNodeServer(
               conn.id,
               effectiveMasterKey,
               nodeHttpsConnectorTransport,
+              config.previousMasterKey,
             ).catch(() => undefined);
           }
         }
@@ -294,6 +442,10 @@ export async function startLuyPageNodeServer(
   }
 
   const close = async () => {
+    if (backupTimer) {
+      clearInterval(backupTimer);
+      backupTimer = null;
+    }
     if (connectorTimer) {
       clearInterval(connectorTimer);
       connectorTimer = null;
@@ -330,6 +482,8 @@ export function loadConfigFromEnv(env: NodeJS.ProcessEnv = process.env): LuyPage
   const appOrigin = env.APP_ORIGIN ?? (authMode === 'local' ? `http://${host}:${port}` : '');
   const ownerDisplayName = env.LUYPAGE_OWNER_NAME ?? '运阳';
   const masterKey = env.LUYPAGE_MASTER_KEY;
+  const previousMasterKey = env.LUYPAGE_PREVIOUS_MASTER_KEY;
+  const directConnectOrigins = parseApprovedDirectOrigins(env.LUYPAGE_DIRECT_CONNECT_ORIGINS);
 
   if (authMode === 'local') {
     return {
@@ -339,6 +493,8 @@ export function loadConfigFromEnv(env: NodeJS.ProcessEnv = process.env): LuyPage
       appOrigin,
       ownerDisplayName,
       masterKey,
+      previousMasterKey,
+      directConnectOrigins,
       dbPath,
       migrationsDir,
       staticDir,
@@ -348,6 +504,11 @@ export function loadConfigFromEnv(env: NodeJS.ProcessEnv = process.env): LuyPage
   if (!appOrigin) {
     throw new Error('APP_ORIGIN (e.g. https://page.int.lyuy.top) is required when LUYPAGE_AUTH_MODE=mtls');
   }
+  if (!masterKey || !masterKey.trim()) {
+    throw new Error('LUYPAGE_MASTER_KEY (at least 32 random bytes) is required when LUYPAGE_AUTH_MODE=mtls');
+  }
+  assertStrongMasterKey(masterKey, false);
+
   const certPath = env.LUYPAGE_TLS_CERT_PATH;
   const keyPath = env.LUYPAGE_TLS_KEY_PATH;
   const identityCaPath = env.LUYPAGE_IDENTITY_CA_PATH;
@@ -361,10 +522,12 @@ export function loadConfigFromEnv(env: NodeJS.ProcessEnv = process.env): LuyPage
   return {
     host,
     port,
-    authMode: 'mtls',
+    authMode,
     appOrigin,
     ownerDisplayName,
     masterKey,
+    previousMasterKey,
+    directConnectOrigins,
     dbPath,
     migrationsDir,
     staticDir,

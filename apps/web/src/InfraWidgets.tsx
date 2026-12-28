@@ -13,7 +13,9 @@ import type {
   LuycaSnapshot,
   NekopsNodeSnapshot,
   NekopsSnapshot,
+  ServiceConnection,
 } from '@luypage/contracts';
+import { computeSnapshotStaleNotice } from './data';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 
@@ -60,15 +62,18 @@ function UnconfiguredServiceState({
 
 export function LuycaOverviewCard({
   snapshot,
+  connection,
   editing,
   onOpenHub,
   onConfigure,
 }: {
   snapshot: LuycaSnapshot | null;
+  connection?: ServiceConnection;
   editing: boolean;
   onOpenHub: (tab?: 'ssh' | 'certs' | 'identities') => void;
   onConfigure: () => void;
 }) {
+  const staleNotice = computeSnapshotStaleNotice(snapshot?.fetchedAt, connection);
   const minCaDays =
     snapshot && snapshot.cas.length > 0
       ? Math.min(...snapshot.cas.map(c => c.daysRemaining))
@@ -82,6 +87,11 @@ export function LuycaOverviewCard({
           <h2>LuyCA 证书与身份</h2>
           {snapshot && (
             <span className="home-memo-count tabular-nums">v{snapshot.revocationVersion}</span>
+          )}
+          {staleNotice && (
+            <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
+              {staleNotice}
+            </span>
           )}
         </div>
         <button type="button" disabled={editing} onClick={() => onOpenHub('certs')}>
@@ -164,16 +174,19 @@ export function LuycaOverviewCard({
 
 export function NekopsOverviewCard({
   snapshot,
+  connection,
   editing,
   onOpenHub,
   onConfigure,
 }: {
   snapshot: NekopsSnapshot | null;
+  connection?: ServiceConnection;
   editing: boolean;
   onOpenHub: () => void;
   onConfigure: () => void;
 }) {
   const ov = snapshot?.overview;
+  const staleNotice = computeSnapshotStaleNotice(snapshot?.fetchedAt, connection);
   const hasOffline = (ov?.nodes.offline ?? 0) > 0 || (ov?.nodes.critical ?? 0) > 0;
 
   return (
@@ -188,6 +201,11 @@ export function NekopsOverviewCard({
           {ov && (
             <span className="home-memo-count tabular-nums">
               {ov.nodes.online}/{ov.nodes.total} 在线
+            </span>
+          )}
+          {staleNotice && (
+            <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
+              {staleNotice}
             </span>
           )}
         </div>

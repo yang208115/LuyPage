@@ -153,12 +153,14 @@ export function WorkspaceBar({
 export function WorkspaceManagerModal({
   initialMode = 'manage',
   workspaces,
+  baseRevision,
   onSelectWorkspace,
   onNotify,
   onClose,
 }: {
   initialMode?: 'create' | 'manage';
   workspaces: WorkspaceSummary[];
+  baseRevision: number;
   onSelectWorkspace: (slug: string) => void;
   onNotify: (msg: string) => void;
   onClose: () => void;
@@ -247,7 +249,10 @@ export function WorkspaceManagerModal({
     const currentId = ids[index]!;
     ids[index] = ids[target]!;
     ids[target] = currentId;
-    await cmd.execute('/api/workspaces/reorder', 'POST', { workspaceIds: ids });
+    await cmd.execute('/api/workspaces/reorder', 'POST', {
+      baseRevision,
+      workspaceIds: ids,
+    });
     await invalidateWorkspaces();
   }
 

@@ -13,6 +13,7 @@ import type {
   LayoutIndex,
   MemoPage,
   MemoQuery,
+  ServiceConnection,
   TodoPage,
   TodoQuery,
   TodoWidgetFilter,
@@ -63,6 +64,7 @@ export function useBookmarks(filters: BookmarkQuery, trash = false, enabled = tr
     queryFn: async ({ pageParam, signal }) => {
       const params = new URLSearchParams();
       if (filters.homepageDevice) params.set('homepageDevice', filters.homepageDevice);
+      if (filters.workspaceId) params.set('workspaceId', filters.workspaceId);
       if (filters.q) params.set('q', filters.q);
       if (filters.groupId) params.set('groupId', filters.groupId);
       if (filters.tagIds?.length) params.set('tagIds', filters.tagIds.join(','));
@@ -184,9 +186,28 @@ export function useGlobalSearch(q: string, enabled: boolean) {
   });
 }
 
+export function computeSnapshotStaleNotice(
+  fetchedAt: string | null | undefined,
+  connection?: ServiceConnection,
+): string | null {
+  if (!fetchedAt) return null;
+  const fetchedMs = Date.parse(fetchedAt);
+  if (Number.isNaN(fetchedMs)) return null;
+  const ageSec = Math.max(0, Math.floor((Date.now() - fetchedMs) / 1000));
+  const thresholdSec = Math.max(180, (connection?.pollIntervalSec ?? 120) * 2.5);
+  const mins = Math.max(1, Math.round(ageSec / 60));
+  if (connection?.lastStatus === 'error') {
+    return `缓存于 ${mins} 分钟前 · 上游暂不可达`;
+  }
+  if (ageSec > thresholdSec) {
+    return `缓存于 ${mins} 分钟前`;
+  }
+  return null;
+}
+
 export function useIntegrationsOverview(enabled = true) {
   const { session, send, expired } = useSession();
-  return useQuery({
+  const query = useQuery({
     queryKey: ['private', session.user.id, 'integrations', 'overview'],
     queryFn: ({ signal }) => {
       const params = new URLSearchParams({ today: localTodayIso() });
@@ -194,20 +215,44 @@ export function useIntegrationsOverview(enabled = true) {
     },
     enabled: enabled && !expired,
     refetchOnWindowFocus: 'always',
+    refetchInterval: 60_000,
+    refetchIntervalInBackground: false,
   });
+  const { refetch } = query;
+  useEffect(() => {
+    if (!enabled || expired) return;
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') void refetch();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, [enabled, expired, refetch]);
+  return query;
 }
 
-export function useInbox(query: InboxQuery = {}, enabled = true) {
+export function useInbox(queryInput: InboxQuery = {}, enabled = true) {
   const { session, send, expired } = useSession();
-  return useQuery({
-    queryKey: ['private', session.user.id, 'inbox', query],
+  const query = useQuery({
+    queryKey: ['private', session.user.id, 'inbox', queryInput],
     queryFn: ({ signal }) => {
       const params = new URLSearchParams({ today: localTodayIso() });
-      if (query.filter) params.set('filter', query.filter);
-      if (query.source) params.set('source', query.source);
+      if (queryInput.filter) params.set('filter', queryInput.filter);
+      if (queryInput.source) params.set('source', queryInput.source);
       return send<InboxPage>(`/api/inbox?${params}`, { signal });
     },
     enabled: enabled && !expired,
     refetchOnWindowFocus: 'always',
+    refetchInterval: 60_000,
+    refetchIntervalInBackground: false,
   });
+  const { refetch } = query;
+  useEffect(() => {
+    if (!enabled || expired) return;
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') void refetch();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, [enabled, expired, refetch]);
+  return query;
 }

@@ -183,18 +183,28 @@ export function useWorkspaceLayout(
       attempt.current = null;
       client.setQueriesData<WorkspaceBootstrap>(
         { queryKey: ['private', session.user.id, 'workspace-bootstrap'] },
-        previous =>
-          previous && previous.activeWorkspace.id === state.workspaceId
+        previous => {
+          if (!previous) return previous;
+          const nextWorkspaces = previous.workspaces.map(ws =>
+            ws.id === state.workspaceId ? { ...ws, version: ws.version + 1 } : ws,
+          );
+          return previous.activeWorkspace.id === state.workspaceId
             ? {
                 ...previous,
                 revision: result.revision,
+                workspaces: nextWorkspaces,
                 activeWorkspace: {
                   ...previous.activeWorkspace,
                   layout: result.data,
                   version: previous.activeWorkspace.version + 1,
                 },
               }
-            : previous,
+            : {
+                ...previous,
+                revision: result.revision,
+                workspaces: nextWorkspaces,
+              };
+        },
       );
       setEditing(previous =>
         previous && {
@@ -303,18 +313,28 @@ export function useWorkspaceLayout(
     );
     client.setQueriesData<WorkspaceBootstrap>(
       { queryKey: ['private', session.user.id, 'workspace-bootstrap'] },
-      previous =>
-        previous && previous.activeWorkspace.id === data.activeWorkspace.id
+      previous => {
+        if (!previous) return previous;
+        const nextWorkspaces = previous.workspaces.map(ws =>
+          ws.id === data.activeWorkspace.id ? { ...ws, version: ws.version + 1 } : ws,
+        );
+        return previous.activeWorkspace.id === data.activeWorkspace.id
           ? {
               ...previous,
               revision: result.revision,
+              workspaces: nextWorkspaces,
               activeWorkspace: {
                 ...previous.activeWorkspace,
                 layout: result.data,
                 version: previous.activeWorkspace.version + 1,
               },
             }
-          : previous,
+          : {
+              ...previous,
+              revision: result.revision,
+              workspaces: nextWorkspaces,
+            };
+      },
     );
   }
 

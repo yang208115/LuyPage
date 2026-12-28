@@ -15,16 +15,50 @@ const forecast = z.object({
   daily: z.object({ temperature_2m_min: z.array(z.number()).length(1), temperature_2m_max: z.array(z.number()).length(1) }),
 });
 
+const MAX_NODE_WEATHER_CACHE_ENTRIES = 256;
+const nodeWeatherMemoryCache = new Map<string, { expiresAt: number; value: unknown }>();
+
+function readNodeWeatherCache(key: string): unknown | undefined {
+  const hit = nodeWeatherMemoryCache.get(key);
+  if (!hit) return undefined;
+  if (Date.now() > hit.expiresAt) {
+    nodeWeatherMemoryCache.delete(key);
+    return undefined;
+  }
+  return hit.value;
+}
+
+function writeNodeWeatherCache(key: string, value: unknown, ttlSec: number): void {
+  const now = Date.now();
+  if (nodeWeatherMemoryCache.size >= MAX_NODE_WEATHER_CACHE_ENTRIES) {
+    for (const [k, entry] of nodeWeatherMemoryCache) {
+      if (now > entry.expiresAt) nodeWeatherMemoryCache.delete(k);
+    }
+    if (nodeWeatherMemoryCache.size >= MAX_NODE_WEATHER_CACHE_ENTRIES) {
+      const oldestKey = nodeWeatherMemoryCache.keys().next().value;
+      if (oldestKey) nodeWeatherMemoryCache.delete(oldestKey);
+    }
+  }
+  nodeWeatherMemoryCache.set(key, { expiresAt: now + ttlSec * 1000, value });
+}
+
 // Only fixed Open-Meteo hosts are called. No cookies, identity or request headers are forwarded.
 async function meteo<T>(url: URL, schema: z.ZodType<T>, ttl: number): Promise<T> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 6000);
   let stage = 'cache'; let upstreamStatus: number | undefined;
+  const hasWorkersCache = typeof caches !== 'undefined' && typeof caches.open === 'function';
+  const urlKey = url.toString();
   try {
-    const cache = await caches.open('luypage-weather-v1');
-    const key = new Request(url);
-    const cached = await cache.match(key).catch(() => undefined);
-    if (cached) return schema.parse(await cached.json());
+    let workersCache: Cache | null = null;
+    if (hasWorkersCache) {
+      workersCache = await caches.open('luypage-weather-v1');
+      const cached = await workersCache.match(new Request(url)).catch(() => undefined);
+      if (cached) return schema.parse(await cached.json());
+    } else {
+      const memHit = readNodeWeatherCache(urlKey);
+      if (memHit !== undefined) return schema.parse(memHit);
+    }
     stage = 'fetch';
     const response = await fetch(url, { signal: controller.signal, redirect: 'manual', headers: { Accept: 'application/json' } });
     upstreamStatus = response.status;
@@ -44,7 +78,11 @@ async function meteo<T>(url: URL, schema: z.ZodType<T>, ttl: number): Promise<T>
     for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
     stage = 'validate';
     const result = schema.parse(JSON.parse(new TextDecoder().decode(bytes)));
-    await cache.put(key, Response.json(result, { headers: { 'Cache-Control': `public, max-age=${ttl}` } })).catch(() => undefined);
+    if (workersCache) {
+      await workersCache.put(new Request(url), Response.json(result, { headers: { 'Cache-Control': `public, max-age=${ttl}` } })).catch(() => undefined);
+    } else {
+      writeNodeWeatherCache(urlKey, result, ttl);
+    }
     return result;
   } catch (cause) {
     console.warn(JSON.stringify({ event: 'weather_unavailable', stage, upstreamStatus, type: cause instanceof Error ? cause.name : 'unknown',

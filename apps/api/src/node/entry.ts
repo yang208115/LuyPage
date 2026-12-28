@@ -1,6 +1,18 @@
 import { loadConfigFromEnv, startLuyPageNodeServer } from './server';
 
+export function assertSupportedNodeVersion(version = process.versions.node): void {
+  const [majStr = '0', minStr = '0'] = version.split('.');
+  const major = Number(majStr);
+  const minor = Number(minStr);
+  if (major < 22 || (major === 22 && minor < 16)) {
+    throw new Error(
+      `LuyPage VPS Node host requires Node.js >= 22.16.0 (for node:sqlite statement.columns()), found v${version}`,
+    );
+  }
+}
+
 async function main() {
+  assertSupportedNodeVersion();
   const config = loadConfigFromEnv();
   const running = await startLuyPageNodeServer(config);
   const proto = config.authMode === 'mtls' ? 'https' : 'http';

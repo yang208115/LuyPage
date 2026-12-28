@@ -1,18 +1,20 @@
 import { useEffect, useRef, useState } from 'react';
 import type { BookmarkQuery, Sort } from '@luypage/contracts';
 
+export type WorkspaceView =
+  | 'home'
+  | 'library'
+  | 'trash'
+  | 'memos'
+  | 'todos'
+  | 'inbox'
+  | 'hub-ca'
+  | 'hub-ops'
+  | 'hub-ai'
+  | 'hub-dev';
+
 export interface NavigationState {
-  view:
-    | 'home'
-    | 'library'
-    | 'trash'
-    | 'memos'
-    | 'todos'
-    | 'inbox'
-    | 'hub-ca'
-    | 'hub-ops'
-    | 'hub-ai'
-    | 'hub-dev';
+  view: WorkspaceView;
   workspace: string;
   q: string;
   groupId: string;
@@ -31,67 +33,144 @@ export const emptyNavigation: NavigationState = {
   sort: 'manual',
 };
 
-export function parseNavigation(search: string): NavigationState {
-  const params = new URLSearchParams(search);
+const WORKSPACE_SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
+
+const PATH_TO_VIEW: Record<string, WorkspaceView> = {
+  '/bookmarks': 'library',
+  '/bookmarks/trash': 'trash',
+  '/trash': 'trash',
+  '/memos': 'memos',
+  '/todos': 'todos',
+  '/inbox': 'inbox',
+  '/hub/ca': 'hub-ca',
+  '/hub/ops': 'hub-ops',
+  '/hub/ai': 'hub-ai',
+  '/hub/dev': 'hub-dev',
+};
+
+const VIEW_TO_PATH: Record<WorkspaceView, string> = {
+  home: '/',
+  library: '/bookmarks',
+  trash: '/bookmarks/trash',
+  memos: '/memos',
+  todos: '/todos',
+  inbox: '/inbox',
+  'hub-ca': '/hub/ca',
+  'hub-ops': '/hub/ops',
+  'hub-ai': '/hub/ai',
+  'hub-dev': '/hub/dev',
+};
+
+function parseQueryView(viewParam: string | null): WorkspaceView | null {
+  switch (viewParam) {
+    case 'home':
+    case 'library':
+    case 'trash':
+    case 'memos':
+    case 'todos':
+    case 'inbox':
+    case 'hub-ca':
+    case 'hub-ops':
+    case 'hub-ai':
+    case 'hub-dev':
+      return viewParam;
+    default:
+      return null;
+  }
+}
+
+export function parseNavigation(search: string, pathname = '/'): NavigationState {
+  const normalizedSearch = search.startsWith('?') || search === '' ? search : `?${search}`;
+  const params = new URLSearchParams(normalizedSearch);
   const sort = params.get('sort');
   const legacyFilters = ['q', 'groupId', 'tagIds', 'pinned', 'sort'].some(key => params.has(key));
-  const view = params.get('view');
-  const workspaceParam = (params.get('workspace') ?? '').trim();
-  const workspace = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/.test(workspaceParam) ? workspaceParam : '';
+
+  const cleanPath = pathname.replace(/\/+$/, '') || '/';
+  let pathView: WorkspaceView | null = PATH_TO_VIEW[cleanPath] ?? null;
+  let pathWorkspace = '';
+
+  const wsMatch = cleanPath.match(/^\/w\/([a-z0-9-]+)$/);
+  if (wsMatch && wsMatch[1] && WORKSPACE_SLUG_RE.test(wsMatch[1])) {
+    pathView = 'home';
+    pathWorkspace = wsMatch[1];
+  }
+
+  const queryView = parseQueryView(params.get('view'));
+  const queryWorkspaceRaw = (params.get('workspace') ?? '').trim();
+  const queryWorkspace = WORKSPACE_SLUG_RE.test(queryWorkspaceRaw) ? queryWorkspaceRaw : '';
+
+  let resolvedView: WorkspaceView;
+  if (pathView && pathView !== 'home') {
+    resolvedView = pathView;
+  } else if (queryView) {
+    resolvedView = queryView === 'home' && legacyFilters ? 'library' : queryView;
+  } else if (pathView === 'home') {
+    resolvedView = 'home';
+  } else if (legacyFilters) {
+    resolvedView = 'library';
+  } else {
+    resolvedView = 'home';
+  }
+
+  const workspace =
+    resolvedView === 'home' ? pathWorkspace || queryWorkspace : '';
 
   return {
-    view:
-      view === 'trash'
-        ? 'trash'
-        : view === 'memos'
-          ? 'memos'
-          : view === 'todos'
-            ? 'todos'
-            : view === 'inbox'
-              ? 'inbox'
-              : view === 'hub-ca'
-                ? 'hub-ca'
-                : view === 'hub-ops'
-                  ? 'hub-ops'
-                  : view === 'hub-ai'
-                    ? 'hub-ai'
-                    : view === 'hub-dev'
-                      ? 'hub-dev'
-                      : view === 'library' || legacyFilters
-                        ? 'library'
-                        : 'home',
+    view: resolvedView,
     workspace,
     q: (params.get('q') ?? '').slice(0, 2000),
     groupId: params.get('groupId') ?? '',
     tagIds: [...new Set((params.get('tagIds') ?? '').split(',').filter(Boolean))].slice(0, 20),
-    pinned: params.get('pinned') === 'true' ? true : params.get('pinned') === 'false' ? false : undefined,
+    pinned:
+      params.get('pinned') === 'true'
+        ? true
+        : params.get('pinned') === 'false'
+          ? false
+          : undefined,
     sort: sort === 'created' || sort === 'updated' || sort === 'title' ? sort : 'manual',
   };
 }
 
-export function navigationUrl(state: NavigationState, pathname = '/'): string {
+export function navigationUrl(state: NavigationState): string {
+  const basePath =
+    state.view === 'home'
+      ? state.workspace && WORKSPACE_SLUG_RE.test(state.workspace)
+        ? `/w/${state.workspace}`
+        : '/'
+      : VIEW_TO_PATH[state.view];
+
   const params = new URLSearchParams();
-  if (state.view !== 'home') params.set('view', state.view);
-  if (state.view === 'home' && state.workspace) params.set('workspace', state.workspace);
   if (state.q) params.set('q', state.q);
   if (state.groupId) params.set('groupId', state.groupId);
   if (state.tagIds.length) params.set('tagIds', state.tagIds.join(','));
   if (state.pinned !== undefined) params.set('pinned', String(state.pinned));
   if (state.sort !== 'manual') params.set('sort', state.sort);
-  return `${pathname}${params.size ? `?${params}` : ''}`;
+  return `${basePath}${params.size ? `?${params}` : ''}`;
 }
 
 export function useNavigation(guard: () => boolean) {
-  const [state, setState] = useState(() => parseNavigation(window.location.search));
+  const [state, setState] = useState(() =>
+    parseNavigation(window.location.search, window.location.pathname),
+  );
   const current = useRef(state);
   current.current = state;
   const latestGuard = useRef(guard);
   latestGuard.current = guard;
 
   useEffect(() => {
+    // Normalize legacy ?view=... URLs into clean canonical paths without adding a history entry
+    const canonical = navigationUrl(current.current);
+    const actual = `${window.location.pathname}${window.location.search}`;
+    if (canonical !== actual) {
+      window.history.replaceState(null, '', canonical);
+    }
+
     const listener = () => {
-      if (latestGuard.current()) setState(parseNavigation(window.location.search));
-      else window.history.pushState(null, '', navigationUrl(current.current, window.location.pathname));
+      if (latestGuard.current()) {
+        setState(parseNavigation(window.location.search, window.location.pathname));
+      } else {
+        window.history.pushState(null, '', navigationUrl(current.current));
+      }
     };
     window.addEventListener('popstate', listener);
     return () => window.removeEventListener('popstate', listener);
@@ -100,7 +179,7 @@ export function useNavigation(guard: () => boolean) {
   function navigate(patch: Partial<NavigationState>, replace = false) {
     if (!latestGuard.current()) return false;
     const next = { ...current.current, ...patch };
-    window.history[replace ? 'replaceState' : 'pushState'](null, '', navigationUrl(next, window.location.pathname));
+    window.history[replace ? 'replaceState' : 'pushState'](null, '', navigationUrl(next));
     current.current = next;
     setState(next);
     return true;
@@ -120,4 +199,10 @@ export function asQuery(state: NavigationState): BookmarkQuery {
 }
 
 export const hasFilters = (state: NavigationState) =>
-  !!(state.q || state.groupId || state.tagIds.length || state.pinned !== undefined || state.sort !== 'manual');
+  !!(
+    state.q ||
+    state.groupId ||
+    state.tagIds.length ||
+    state.pinned !== undefined ||
+    state.sort !== 'manual'
+  );

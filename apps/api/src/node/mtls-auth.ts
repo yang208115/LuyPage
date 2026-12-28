@@ -13,6 +13,8 @@ import {
 import { nodeHttpsConnectorTransport } from './mtls-transport';
 import { ensureSingleOwner } from './sqlite-d1';
 
+const MAX_REVOCATION_WEBHOOK_BYTES = 512 * 1024; // 512 KiB streaming cap before JSON/Ed25519 verify
+
 export interface NodeAuthOptions {
   mode: 'mtls' | 'local';
   ownerDisplayName?: string;
@@ -20,6 +22,7 @@ export interface NodeAuthOptions {
   luycaGuard?: RevocationGuard;
   webhookToken?: string;
   masterKey?: string;
+  previousMasterKey?: string;
 }
 
 function verifyBearerSecret(authHeader: string | undefined, expectedToken: string): boolean {
@@ -30,6 +33,41 @@ function verifyBearerSecret(authHeader: string | undefined, expectedToken: strin
   const b = Buffer.from(expectedToken, 'utf8');
   if (a.length !== b.length) return false;
   return timingSafeEqual(a, b);
+}
+
+async function readBoundedText(rawReq: Request, maxBytes: number): Promise<string> {
+  const declaredLen = rawReq.headers.get('content-length');
+  if (declaredLen !== null) {
+    const parsedLen = Number(declaredLen);
+    if (!Number.isFinite(parsedLen) || parsedLen > maxBytes) {
+      throw new AppError('PAYLOAD_TOO_LARGE', '吊销快照推送体积超过安全上限。', 413);
+    }
+  }
+  if (!rawReq.body) return '';
+  const reader = rawReq.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new AppError('PAYLOAD_TOO_LARGE', '吊销快照推送体积超过安全上限。', 413);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
 }
 
 function checkAuthorizedTlsSocket(incoming: IncomingMessage | undefined): {
@@ -74,25 +112,33 @@ export function registerNodePublicRoutes(
   options: Pick<NodeAuthOptions, 'mode' | 'luycaGuard' | 'webhookToken'>,
 ): void {
   app.get('/api/health', c => {
-    const snap = options.luycaGuard?.getSnapshot();
+    const status = options.luycaGuard?.getStatus();
     return c.json({
-      ok: true,
+      ok: options.mode === 'local' ? true : Boolean(status?.ready),
       authMode: options.mode,
-      revocationVersion: snap?.version ?? null,
+      revocationReady: options.mode === 'local' ? true : Boolean(status?.ready),
+      revocationVersion: status?.memoryVersion ?? null,
+      persistedVersion: status?.persistedVersion ?? null,
+      revocationStale: status?.stale ?? false,
+      snapshotAgeSec: status?.snapshotAgeSec ?? null,
     });
   });
 
   app.get('/api/luyca/revocations', c => {
     if (!options.luycaGuard) {
-      return c.json({ enabled: false, version: null, issuedAt: null });
+      return c.json({ enabled: false, ready: false, version: null, issuedAt: null });
     }
-    const snap = options.luycaGuard.getSnapshot();
+    const status = options.luycaGuard.getStatus();
     return c.json({
       enabled: true,
-      version: snap?.version ?? 0,
-      issuedAt: snap?.issuedAt ?? null,
-      retiredIdentitiesCount: snap?.retiredIdentities.length ?? 0,
-      revokedSerialsCount: snap?.revokedSerials.length ?? 0,
+      ready: status.ready,
+      version: status.memoryVersion ?? 0,
+      persistedVersion: status.persistedVersion,
+      issuedAt: status.issuedAt,
+      stale: status.stale,
+      snapshotAgeSec: status.snapshotAgeSec,
+      retiredIdentitiesCount: status.retiredIdentitiesCount,
+      revokedSerialsCount: status.revokedSerialsCount,
     });
   });
 
@@ -100,15 +146,19 @@ export function registerNodePublicRoutes(
     if (!options.luycaGuard) {
       throw new AppError('LUYCA_NOT_CONFIGURED', '未配置 LuyCA 吊销签名校验器。', 503);
     }
-    if (options.webhookToken && !verifyBearerSecret(c.req.header('Authorization'), options.webhookToken)) {
+    if (!options.webhookToken?.trim()) {
+      throw new AppError('WEBHOOK_DISABLED', '服务端未配置 LUYCA_WEBHOOK_TOKEN，已拒绝公开推送。', 403);
+    }
+    if (!verifyBearerSecret(c.req.header('Authorization'), options.webhookToken.trim())) {
       throw new AppError('UNAUTHENTICATED', 'Webhook 凭据无效。', 401);
     }
-    const rawBody = await c.req.text();
+    const rawBody = await readBoundedText(c.req.raw, MAX_REVOCATION_WEBHOOK_BYTES);
     try {
       const snap = await options.luycaGuard.ingestEnvelope(rawBody);
       return c.json({
         accepted: true,
         version: snap.version,
+        persistedVersion: options.luycaGuard.getPersistedVersion(),
         issuedAt: snap.issuedAt,
       });
     } catch (err) {
@@ -138,6 +188,9 @@ export function createNodeAuthMiddleware(
     c.set('connectorTransport', nodeHttpsConnectorTransport);
     if (options.masterKey) {
       c.set('masterKey', options.masterKey);
+    }
+    if (options.previousMasterKey) {
+      c.set('previousMasterKey', options.previousMasterKey);
     }
 
     if (isPublicNodeEndpoint(c.req.method, c.req.path)) {
@@ -183,6 +236,13 @@ export function createNodeAuthMiddleware(
       c.set('role', identity.role);
     } catch (err) {
       if (err instanceof LuycaVerificationError) {
+        if (err.code === 'REVOCATION_UNINITIALIZED') {
+          throw new AppError(
+            'REVOCATION_UNINITIALIZED',
+            '服务端尚未完成首次 LuyCA 签名吊销列表同步，暂不可建立会话，请稍后重试。',
+            503,
+          );
+        }
         throw new AppError(err.code, `LuyCA 身份校验未通过：${err.message}`, 403);
       }
       throw err;

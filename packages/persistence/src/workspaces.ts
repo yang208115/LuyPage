@@ -68,10 +68,48 @@ export function workspaceSummaryDto(row: WorkspaceRow): WorkspaceSummary {
   };
 }
 
+export function parseWorkspaceLayoutLossless(rawJson: string): WorkspaceLayout {
+  let rawObj: unknown;
+  try {
+    rawObj = JSON.parse(rawJson);
+  } catch {
+    return { version: 2, desktop: null, mobile: null };
+  }
+  const parsed = workspaceLayoutSchema.safeParse(rawObj);
+  if (parsed.success) {
+    return parsed.data;
+  }
+  // Self-healing fallback for legacy / oversized persisted records without discarding valid widgets
+  const rec = (rawObj && typeof rawObj === 'object' ? rawObj : {}) as Record<string, unknown>;
+  const healProfile = (p: unknown) => {
+    if (!p || typeof p !== 'object') return null;
+    const prof = p as Record<string, unknown>;
+    const rawItems = Array.isArray(prof.items) ? prof.items : [];
+    const seenIds = new Set<string>();
+    const validItems = [];
+    for (const candidate of rawItems) {
+      const res = workspaceLayoutSchema.shape.desktop.unwrap().shape.items.element.safeParse(candidate);
+      if (res.success && !seenIds.has(res.data.id)) {
+        seenIds.add(res.data.id);
+        validItems.push(res.data);
+      }
+    }
+    const pinnedOrder = Array.isArray(prof.pinnedOrder)
+      ? prof.pinnedOrder.filter((x): x is string => typeof x === 'string')
+      : [];
+    return { items: validItems, pinnedOrder };
+  };
+  return {
+    version: 2,
+    desktop: healProfile(rec.desktop),
+    mobile: healProfile(rec.mobile),
+  };
+}
+
 export function workspaceDto(row: WorkspaceRow): Workspace {
   return {
     ...workspaceSummaryDto(row),
-    layout: workspaceLayoutSchema.parse(JSON.parse(row.layout_json)),
+    layout: parseWorkspaceLayoutLossless(row.layout_json),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -94,7 +132,7 @@ export async function ensureDefaultWorkspace(db: D1Database, ownerId: string): P
 
   const prefs = homepagePreferencesSchema.parse(JSON.parse(state.homepage_preferences));
   const v1Layout = homepageLayoutSchema.parse(JSON.parse(state.homepage_layout));
-  const upgradedLayout = upgradeV1LayoutToV2(v1Layout, prefs);
+  const upgradedLayout = workspaceLayoutSchema.parse(upgradeV1LayoutToV2(v1Layout, prefs));
   const now = new Date().toISOString();
 
   await statement(
@@ -279,7 +317,14 @@ export async function createWorkspace(
 
     const stmts: D1PreparedStatement[] = [];
     if (isDefault) {
-      stmts.push(statement(db, 'UPDATE workspaces SET is_default = 0 WHERE owner_id = ?', ownerId));
+      stmts.push(
+        statement(
+          db,
+          'UPDATE workspaces SET is_default = 0, updated_at = ?, version = version + 1 WHERE owner_id = ? AND is_default = 1',
+          now,
+          ownerId,
+        ),
+      );
     }
     stmts.push(
       statement(
@@ -360,7 +405,14 @@ export async function updateWorkspace(
 
     const stmts: D1PreparedStatement[] = [];
     if (input.isDefault === true && !row.is_default) {
-      stmts.push(statement(db, 'UPDATE workspaces SET is_default = 0 WHERE owner_id = ?', ownerId));
+      stmts.push(
+        statement(
+          db,
+          'UPDATE workspaces SET is_default = 0, updated_at = ?, version = version + 1 WHERE owner_id = ? AND is_default = 1',
+          now,
+          ownerId,
+        ),
+      );
     }
     stmts.push(
       statement(
@@ -402,41 +454,51 @@ export async function reorderWorkspaces(
   input: ReorderWorkspacesInput,
 ): Promise<MutationResult<WorkspaceSummary[]>> {
   await ensureDefaultWorkspace(db, ownerId);
-  return mutate(db, ownerId, input.operationId, ['workspace.reorder', input], async state => {
-    const rowsRes = await statement(
-      db,
-      'SELECT * FROM workspaces WHERE owner_id = ? ORDER BY position ASC, id ASC',
-      ownerId,
-    ).all<WorkspaceRow>();
-    const byId = new Map(rowsRes.results.map(r => [r.id, r]));
-    if (byId.size !== input.workspaceIds.length || input.workspaceIds.some(id => !byId.has(id))) {
-      throw new AppError('INVALID_WORKSPACE_LIST', '工作空间列表已变化，请刷新后重试。', 409);
-    }
+  return mutate(
+    db,
+    ownerId,
+    input.operationId,
+    ['workspace.reorder', input],
+    async state => {
+      const rowsRes = await statement(
+        db,
+        'SELECT * FROM workspaces WHERE owner_id = ? ORDER BY position ASC, id ASC',
+        ownerId,
+      ).all<WorkspaceRow>();
+      const byId = new Map(rowsRes.results.map(r => [r.id, r]));
+      if (byId.size !== input.workspaceIds.length || input.workspaceIds.some(id => !byId.has(id))) {
+        throw new AppError('INVALID_WORKSPACE_LIST', '工作空间列表已变化，请刷新后重试。', 409);
+      }
 
-    const now = new Date().toISOString();
-    const stmts: D1PreparedStatement[] = [];
-    const summaries: WorkspaceSummary[] = [];
-    input.workspaceIds.forEach((id, index) => {
-      const row = byId.get(id)!;
-      const position = (index + 1) * 1024;
-      stmts.push(
-        statement(
-          db,
-          'UPDATE workspaces SET position = ?, updated_at = ? WHERE owner_id = ? AND id = ?',
-          position,
-          now,
-          ownerId,
-          id,
-        ),
-      );
-      summaries.push({ ...workspaceSummaryDto(row), position });
-    });
+      const now = new Date().toISOString();
+      const stmts: D1PreparedStatement[] = [];
+      const summaries: WorkspaceSummary[] = [];
+      input.workspaceIds.forEach((id, index) => {
+        const row = byId.get(id)!;
+        const position = (index + 1) * 1024;
+        const nextVersion = row.position !== position ? row.version + 1 : row.version;
+        if (row.position !== position) {
+          stmts.push(
+            statement(
+              db,
+              'UPDATE workspaces SET position = ?, updated_at = ?, version = version + 1 WHERE owner_id = ? AND id = ?',
+              position,
+              now,
+              ownerId,
+              id,
+            ),
+          );
+        }
+        summaries.push({ ...workspaceSummaryDto(row), position, version: nextVersion });
+      });
 
-    return {
-      statements: stmts,
-      result: { data: summaries, revision: state.data_revision + 1 },
-    };
-  });
+      return {
+        statements: stmts,
+        result: { data: summaries, revision: state.data_revision + 1 },
+      };
+    },
+    input.baseRevision,
+  );
 }
 
 export async function saveWorkspaceLayout(
@@ -485,7 +547,7 @@ export async function saveWorkspaceLayout(
         }
       }
 
-      const currentLayout = workspaceLayoutSchema.parse(JSON.parse(row.layout_json));
+      const currentLayout = parseWorkspaceLayoutLossless(row.layout_json);
       const existingDeviceProfile = currentLayout[input.device];
       let nextProfile =
         input.profile.pinnedSlots === undefined &&
@@ -559,7 +621,7 @@ export async function deleteWorkspace(
       stmts.push(
         statement(
           db,
-          'UPDATE workspaces SET is_default = 1, updated_at = ? WHERE owner_id = ? AND id = ?',
+          'UPDATE workspaces SET is_default = 1, updated_at = ?, version = version + 1 WHERE owner_id = ? AND id = ?',
           new Date().toISOString(),
           ownerId,
           fallbackDefault.id,
@@ -703,12 +765,12 @@ function mapSearchRows(results: D1Result<unknown>[]): GlobalSearchResult {
   }[];
   const resourceRows = (results[3]?.results ?? []) as {
     id: string;
-    source: 'luyca' | 'nekops';
+    source: IndexedResourceItem['source'];
     resource_type: IndexedResourceItem['resourceType'];
     title: string;
     subtitle: string;
     target_url: string | null;
-    target_view: 'hub-ca' | 'hub-ops';
+    target_view: IndexedResourceItem['targetView'];
   }[];
 
   return {

@@ -296,11 +296,13 @@ export const workspaceWidgetItemSchema = z.strictObject({
   config: workspaceWidgetConfigSchema.optional(),
 });
 
+export const MAX_WORKSPACE_WIDGET_ITEMS = 5_200;
+
 export const workspaceLayoutProfileSchema = z
   .strictObject({
     items: z
       .array(workspaceWidgetItemSchema)
-      .max(200)
+      .max(MAX_WORKSPACE_WIDGET_ITEMS)
       .refine(items => new Set(items.map(item => item.id)).size === items.length, '组件实例 ID 不能重复')
       .refine(items => {
         const seenSingletons = new Set<WidgetType>();
@@ -390,6 +392,7 @@ export type UpdateWorkspaceInput = z.infer<typeof updateWorkspaceSchema>;
 
 export const reorderWorkspacesSchema = z.strictObject({
   operationId: operationIdSchema,
+  baseRevision: z.number().int().nonnegative(),
   workspaceIds: z
     .array(idSchema)
     .min(1)

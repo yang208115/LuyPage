@@ -24,7 +24,7 @@ function buildTestApp(transport: ConnectorTransport) {
       c.set('ownerId', c.req.header('X-Test-Owner')!);
       c.set('displayName', 'Phase3测试');
       c.set('isLocal', false);
-      c.set('masterKey', 'phase3-master-secret-key-32bytes!!');
+      c.set('masterKey', '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef');
       c.set('connectorTransport', transport);
       await next();
     }),
@@ -79,16 +79,29 @@ describe('Phase 3 integrations: Metapi, GitHub, Cloudflare, Custom HTTP, SSRF & 
       'http://metadata.google.internal/computeMetadata/v1',
       'http://0.0.0.0:4000',
       'https://user:pass@api.github.com',
+      'https://api.github.com?access_token=ghp_leaked',
+      'http://example.com/public-insecure',
     ]) {
       const res = await send('/integrations/connections', 'PUT', {
         operationId: crypto.randomUUID(),
         provider: 'custom_http',
-        name: 'Bad SSRF',
+        name: 'Bad SSRF or Insecure Creds',
         baseUrl: badUrl,
-        authMode: 'none',
+        authMode: badUrl.includes('example.com') ? 'bearer' : 'none',
+        ...(badUrl.includes('example.com') ? { credentials: { bearerToken: 'tok_over_http' } } : {}),
       });
       expect(res.status, `Expected 422 for ${badUrl}`).toBe(422);
     }
+
+    // Public-only providers (github / cloudflare) reject loopback/LAN endpoints
+    const ghLoopback = await send('/integrations/connections', 'PUT', {
+      operationId: crypto.randomUUID(),
+      provider: 'github',
+      name: 'GitHub Loopback',
+      baseUrl: 'https://127.0.0.1:8443',
+      authMode: 'bearer',
+    });
+    expect(ghLoopback.status).toBe(422);
 
     // Verify workspace layout rejects javascript: URLs in custom.shortcut-group
     const bootRes = await app.fetch(
@@ -280,7 +293,20 @@ describe('Phase 3 integrations: Metapi, GitHub, Cloudflare, Custom HTTP, SSRF & 
             }),
           };
         }
-        if (req.url.endsWith('/repos/yunyang/LuyPage/actions/runs?per_page=1')) {
+        if (req.url === 'https://api.github.com/repos/yunyang/LuyPage') {
+          return {
+            status: 200,
+            ok: true,
+            text: JSON.stringify({
+              full_name: 'yunyang/LuyPage',
+              html_url: 'https://github.com/yunyang/LuyPage',
+              default_branch: 'main',
+              open_issues_count: 1,
+              pushed_at: '2026-12-28T00:00:00Z',
+            }),
+          };
+        }
+        if (req.url.includes('/repos/yunyang/LuyPage/actions/runs')) {
           return {
             status: 200,
             ok: true,
@@ -288,6 +314,7 @@ describe('Phase 3 integrations: Metapi, GitHub, Cloudflare, Custom HTTP, SSRF & 
               workflow_runs: [
                 {
                   name: 'CI',
+                  head_branch: 'main',
                   status: 'completed',
                   conclusion: githubCiConclusion,
                   html_url: 'https://github.com/yunyang/LuyPage/actions/runs/999',
@@ -511,10 +538,16 @@ describe('Phase 3 integrations: Metapi, GitHub, Cloudflare, Custom HTTP, SSRF & 
       expect.arrayContaining(['metapi', 'github']),
     );
 
-    // Execute Metapi L3 actions: clear cooldown + refresh account balance + refresh health
-    await callJson('/integrations/metapi/routes/7/clear-cooldown', 'POST', {});
-    await callJson('/integrations/metapi/accounts/3/balance', 'POST', {});
-    await callJson('/integrations/metapi/accounts/refresh-health', 'POST', {});
+    // Execute Metapi L3 actions WITH operationId (matching frontend useCommand wrapper, verifying P1-04!)
+    await callJson('/integrations/metapi/routes/7/clear-cooldown', 'POST', {
+      operationId: crypto.randomUUID(),
+    });
+    await callJson('/integrations/metapi/accounts/3/balance', 'POST', {
+      operationId: crypto.randomUUID(),
+    });
+    await callJson('/integrations/metapi/accounts/refresh-health', 'POST', {
+      operationId: crypto.randomUUID(),
+    });
 
     // Turn GitHub CI green and close review request, test Cloudflare degraded GraphQL
     githubCiConclusion = 'success';

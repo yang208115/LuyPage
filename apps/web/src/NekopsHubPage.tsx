@@ -14,6 +14,7 @@ import type { NekopsAssetSnapshot, NekopsNodeSnapshot } from '@luypage/contracts
 import { useQueryClient } from '@tanstack/react-query';
 import { useCommand } from './api';
 import { useIntegrationsOverview } from './data';
+import { useDirectUpstreamAction } from './lib/direct-upstream';
 import { useSession } from './session';
 import { ErrorNotice, safeWebsite } from './ui';
 import { Badge } from '@/components/ui/badge';
@@ -39,7 +40,7 @@ export function NekopsHubPage({
   const { send, session } = useSession();
   const client = useQueryClient();
   const syncCmd = useCommand(send);
-  const actionCmd = useCommand(send);
+  const directCmd = useDirectUpstreamAction();
   const overview = useIntegrationsOverview();
   const snapshot = overview.data?.nekops ?? null;
 
@@ -64,27 +65,34 @@ export function NekopsHubPage({
   }
 
   async function handleRunInspect(node: NekopsNodeSnapshot, kind = inspectKind) {
-    if (actionCmd.pending) return;
+    if (!snapshot || directCmd.pending) return;
     setInspectNode(node);
     setInspectKind(kind);
-    const res = await actionCmd.execute<Record<string, unknown>>(
-      `/api/integrations/nekops/nodes/${node.id}/inspect`,
-      'POST',
-      { kind, lines: 80 },
+    const res = await directCmd.execute<Record<string, unknown>>(
+      snapshot.browserUrl,
+      `/api/v1/ops/nodes/${node.id}/inspect`,
+      {
+        method: 'POST',
+        body: { kind, lines: 80 },
+      },
     );
     setInspectResult(res);
   }
 
   async function handleQuickRenew(asset: NekopsAssetSnapshot, months: number) {
-    if (actionCmd.pending) return;
+    if (!snapshot || directCmd.pending) return;
     const baseMs = Math.max(Date.now(), asset.expiresAt);
     const baseDate = new Date(baseMs);
     baseDate.setMonth(baseDate.getMonth() + months);
-    await actionCmd.execute(`/api/integrations/nekops/assets/${asset.id}`, 'PATCH', {
-      expiresAt: baseDate.getTime(),
+    await directCmd.execute(snapshot.browserUrl, `/api/v1/assets/${asset.id}`, {
+      method: 'PATCH',
+      body: { expiresAt: baseDate.getTime() },
     });
+    await syncCmd
+      .execute('/api/integrations/connections/nekops/sync', 'POST', {})
+      .catch(() => undefined);
     invalidateAll();
-    onNotify(`已将「${asset.name}」到期时间顺延 ${months === 12 ? '1 年' : `${months} 个月`}`);
+    onNotify(`已通过浏览器直连将「${asset.name}」到期时间顺延 ${months === 12 ? '1 年' : `${months} 个月`}`);
   }
 
   if (!snapshot) {
@@ -170,7 +178,7 @@ export function NekopsHubPage({
             role="tab"
             aria-selected={tab === item.id}
             onClick={() => {
-              actionCmd.clearError();
+              directCmd.clearError();
               setTab(item.id);
             }}
             className={cn(
@@ -185,7 +193,7 @@ export function NekopsHubPage({
         ))}
       </div>
 
-      <ErrorNotice error={syncCmd.error ?? actionCmd.error} />
+      <ErrorNotice error={syncCmd.error ?? directCmd.error} />
 
       {tab === 'nodes' && (
         <div className="flex flex-col gap-4">
@@ -215,8 +223,8 @@ export function NekopsHubPage({
                     <Button
                       size="sm"
                       variant="outline"
-                      disabled={!node.canInspect || actionCmd.pending}
-                      title={node.canInspect ? '向节点 Agent 请求实时诊断快照' : '该节点未连接 Agent Inspect'}
+                      disabled={!node.canInspect || directCmd.pending}
+                      title={node.canInspect ? '浏览器直连向节点 Agent 请求实时诊断快照' : '该节点未连接 Agent Inspect'}
                       onClick={() => void handleRunInspect(node)}
                     >
                       <Stethoscope className="size-3.5" />
@@ -285,8 +293,8 @@ export function NekopsHubPage({
                 </div>
               </div>
               <pre className="max-h-80 overflow-auto rounded-xl bg-background/80 p-3 font-mono text-[11px] leading-relaxed">
-                {actionCmd.pending
-                  ? '正在向节点 Agent 请求实时巡检数据…'
+                {directCmd.pending
+                  ? '正在通过浏览器直连向节点 Agent 请求实时巡检数据…'
                   : JSON.stringify(inspectResult, null, 2)}
               </pre>
             </Card>
@@ -384,7 +392,7 @@ export function NekopsHubPage({
                   <Button
                     size="sm"
                     variant="outline"
-                    disabled={actionCmd.pending}
+                    disabled={directCmd.pending}
                     onClick={() => void handleQuickRenew(asset, 1)}
                   >
                     <CalendarPlus className="size-3" />
@@ -393,7 +401,7 @@ export function NekopsHubPage({
                   <Button
                     size="sm"
                     variant="outline"
-                    disabled={actionCmd.pending}
+                    disabled={directCmd.pending}
                     onClick={() => void handleQuickRenew(asset, 12)}
                   >
                     +1年

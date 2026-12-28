@@ -3,7 +3,9 @@ import { createMiddleware } from 'hono/factory';
 import { describe, expect, it } from 'vitest';
 import type {
   Bookmark,
+  BookmarkPage,
   GlobalSearchResult,
+  Group,
   Memo,
   MutationResult,
   Todo,
@@ -156,22 +158,105 @@ describe('multi-workspaces, dynamic widgets, todos, and global search D1 API', (
     );
     expect(savedLayout.data.desktop?.items).toHaveLength(3);
 
-    // Reorder workspaces so Ops comes first
+    // Reorder workspaces so Ops comes first (requires baseRevision optimistic concurrency check!)
+    const staleReorder = await request(user, '/workspaces/reorder', 'POST', {
+      operationId: crypto.randomUUID(),
+      baseRevision: 0,
+      workspaceIds: [opsCreated.data.id, boot.activeWorkspace.id],
+    });
+    expect(staleReorder.status).toBe(409);
+
     const reordered = await json<MutationResult<WorkspaceSummary[]>>(user, '/workspaces/reorder', 'POST', {
       operationId: crypto.randomUUID(),
+      baseRevision: savedLayout.revision,
       workspaceIds: [opsCreated.data.id, boot.activeWorkspace.id],
     });
     expect(reordered.data.map(w => w.id)).toEqual([opsCreated.data.id, boot.activeWorkspace.id]);
 
-    // Deleting current default workspace automatically promotes remaining workspace to default
+    // Deleting current default workspace automatically promotes remaining workspace to default & bumps its version
     await json(user, `/workspaces/${opsCreated.data.id}`, 'DELETE', {
       operationId: crypto.randomUUID(),
-      version: 2, // layout save incremented workspace version 1 -> 2
+      version: reordered.data[0]!.version,
     });
     const afterDelete = await json<WorkspaceBootstrap>(user, '/workspaces/bootstrap');
     expect(afterDelete.workspaces).toHaveLength(1);
     expect(afterDelete.activeWorkspace.id).toBe(boot.activeWorkspace.id);
     expect(afterDelete.activeWorkspace.isDefault).toBe(true);
+    expect(afterDelete.activeWorkspace.version).toBeGreaterThan(boot.activeWorkspace.version);
+  });
+
+  it('upgrades large V1 layouts (>200 folder tiles) without blocking bootstrap (P1-12) and sorts 21+ pinned bookmarks by V2 workspace layout (P2-17)', async () => {
+    const user = await owner();
+
+    // Create 202 groups and place all 202 folder tiles in V1 homepage layout
+    const groupIds: string[] = [];
+    for (let i = 0; i < 202; i++) {
+      const g = await json<MutationResult<Group>>(user, '/groups', 'POST', {
+        operationId: crypto.randomUUID(),
+        name: `分组-${i}`,
+      });
+      groupIds.push(g.data.id);
+    }
+
+    const v1Items = [
+      { id: 'search', x: 3, y: 0, w: 6, h: 1 },
+      { id: 'clock', x: 0, y: 2, w: 5, h: 3 },
+      { id: 'calendar', x: 5, y: 2, w: 4, h: 3 },
+      { id: 'weather', x: 9, y: 2, w: 3, h: 3 },
+      { id: 'memo', x: 0, y: 5, w: 6, h: 4 },
+      { id: 'favorites', x: 6, y: 5, w: 6, h: 5 },
+      ...groupIds.map((gid, idx) => ({
+        id: `folder:${gid}`,
+        x: (idx % 4) * 3,
+        y: 10 + Math.floor(idx / 4) * 3,
+        w: 3,
+        h: 3,
+      })),
+    ];
+    const bootBefore = await json<{ revision: number }>(user, '/bootstrap');
+    await json(user, '/homepage/layout', 'PUT', {
+      operationId: crypto.randomUUID(),
+      baseRevision: bootBefore.revision,
+      device: 'desktop',
+      profile: { items: v1Items, pinnedOrder: [] },
+    });
+
+    // V1 -> V2 materialization with 208 items (>200) MUST succeed losslessly!
+    const wsBoot = await json<WorkspaceBootstrap>(user, '/workspaces/bootstrap');
+    expect(wsBoot.activeWorkspace.layout.desktop?.items).toHaveLength(208);
+
+    // P2-17: Create 21 pinned bookmarks, move the 21st bookmark to index 0 in V2 workspace layout, and verify page-1 limit=20 returns it first!
+    const pinIds: string[] = [];
+    for (let i = 1; i <= 21; i++) {
+      const bm = await json<MutationResult<Bookmark>>(user, '/bookmarks', 'POST', {
+        operationId: crypto.randomUUID(),
+        url: `https://pin-${i}.example.com`,
+        title: `常用-${i}`,
+        note: '',
+        pinned: true,
+      });
+      pinIds.push(bm.data.id);
+    }
+
+    const latestBoot = await json<WorkspaceBootstrap>(user, '/workspaces/bootstrap');
+    const twentyFirstId = pinIds[20]!;
+    const reorderedPins = [twentyFirstId, ...pinIds.slice(0, 20)];
+
+    await json(user, `/workspaces/${latestBoot.activeWorkspace.id}/layout`, 'PUT', {
+      operationId: crypto.randomUUID(),
+      baseRevision: latestBoot.revision,
+      device: 'desktop',
+      profile: {
+        items: [{ id: 'favorites', type: 'bookmarks.favorites', x: 0, y: 0, w: 8, h: 5 }],
+        pinnedOrder: reorderedPins,
+      },
+    });
+
+    const page1 = await json<BookmarkPage>(
+      user,
+      `/bookmarks?pinned=true&sort=manual&limit=20&homepageDevice=desktop&workspaceId=${latestBoot.activeWorkspace.id}`,
+    );
+    expect(page1.items[0]?.id).toBe(twentyFirstId);
   });
 
   it('supports todos lifecycle, due-date calendar aggregation, and cross-entity global search', async () => {

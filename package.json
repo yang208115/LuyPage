@@ -4,7 +4,7 @@
   "type": "module",
   "packageManager": "pnpm@11.5.2",
   "engines": {
-    "node": ">=22.12.0"
+    "node": ">=22.16.0"
   },
   "scripts": {
     "dev": "pnpm db:migrate && concurrently -k -n api,web 'pnpm dev:api' 'pnpm dev:web'",

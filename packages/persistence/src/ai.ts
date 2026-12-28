@@ -13,6 +13,7 @@ import {
 } from '@luypage/contracts';
 import type { AiOrganizeContext } from '@luypage/domain';
 import { appendPosition } from './bookmarks';
+import { decryptSecretText, encryptSecretText, isEncryptedSecretText } from './crypto-vault';
 import { conflict, missing, mutate, statement, type SqlValue } from './database';
 import { bookmarkColumns, groupDto, groupsQuery, tagDto, tagsQuery, type BookmarkRow, type GroupRow, type TagRow } from './queries';
 
@@ -28,23 +29,51 @@ function isLoopbackUrl(url: URL): boolean {
   return host === 'localhost' || host.endsWith('.localhost') || host === '[::1]' || /^127(?:\.[0-9]{1,3}){3}$/.test(host);
 }
 
-export async function getAiCredentials(db: D1Database, ownerId: string): Promise<AiCredentials | null> {
+export async function getAiCredentials(
+  db: D1Database,
+  ownerId: string,
+  masterSecret?: string,
+  previousMasterSecret?: string,
+): Promise<AiCredentials | null> {
   const row = await statement(
     db,
     'SELECT base_url, api_key, model, updated_at FROM ai_settings WHERE owner_id = ?',
     ownerId,
   ).first<{ base_url: string; api_key: string; model: string; updated_at: string }>();
   if (!row) return null;
+  const decryptedKey = await decryptSecretText(
+    row.api_key,
+    masterSecret,
+    previousMasterSecret,
+  );
+  // Opportunistically upgrade legacy plaintext api_key to AES-256-GCM ciphertext when masterSecret is present
+  if (row.api_key && !isEncryptedSecretText(row.api_key) && masterSecret?.trim()) {
+    const encrypted = await encryptSecretText(decryptedKey, masterSecret);
+    await statement(
+      db,
+      'UPDATE ai_settings SET api_key = ? WHERE owner_id = ? AND api_key = ?',
+      encrypted,
+      ownerId,
+      row.api_key,
+    )
+      .run()
+      .catch(() => undefined);
+  }
   return {
     baseUrl: row.base_url,
-    apiKey: row.api_key,
+    apiKey: decryptedKey,
     model: row.model,
     updatedAt: row.updated_at,
   };
 }
 
-export async function getAiSettings(db: D1Database, ownerId: string): Promise<AiSettings> {
-  const credentials = await getAiCredentials(db, ownerId);
+export async function getAiSettings(
+  db: D1Database,
+  ownerId: string,
+  masterSecret?: string,
+  previousMasterSecret?: string,
+): Promise<AiSettings> {
+  const credentials = await getAiCredentials(db, ownerId, masterSecret, previousMasterSecret);
   if (!credentials) {
     return {
       configured: false,
@@ -70,9 +99,11 @@ export async function saveAiSettings(
   ownerId: string,
   input: AiSettingsInput,
   allowLocal: boolean,
+  masterSecret?: string,
+  previousMasterSecret?: string,
 ): Promise<AiSettings> {
   const parsedUrl = assertSafeAiBaseUrl(input.baseUrl, allowLocal);
-  const existing = await getAiCredentials(db, ownerId);
+  const existing = await getAiCredentials(db, ownerId, masterSecret, previousMasterSecret);
   const apiKey = input.clearApiKey
     ? ''
     : input.apiKey && input.apiKey.length > 0
@@ -82,6 +113,9 @@ export async function saveAiSettings(
   if (!apiKey && !(allowLocal && isLoopbackUrl(parsedUrl))) {
     throw new AppError('VALIDATION_ERROR', '请填写 API Key。', 422);
   }
+
+  const storedApiKey =
+    apiKey && masterSecret?.trim() ? await encryptSecretText(apiKey, masterSecret) : apiKey;
 
   const baseUrl = input.baseUrl.trim();
   const model = input.model.trim();
@@ -98,7 +132,7 @@ export async function saveAiSettings(
        updated_at = excluded.updated_at`,
     ownerId,
     baseUrl,
-    apiKey,
+    storedApiKey,
     model,
     now,
   ).run();

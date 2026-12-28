@@ -51,7 +51,7 @@ const SINGLETON_PROVIDER_META: Record<
     defaultBrowserUrl: 'https://ca.int.lyuy.top',
     defaultAuthMode: 'none',
     description:
-      '支持公开信任页免凭据聚合，或配置只读 workload / 个人 mTLS 证书开启 SSH 签发与证书列表同步。私钥由 LUYPAGE_MASTER_KEY 经 AES-256-GCM 加密存储。',
+      '支持公开信任页免凭据聚合，或配置专用只读 workload 证书同步统计摘要（严禁向服务端上传 admin/personal 私钥；SSH 与证书签发走浏览器原生 mTLS 直连）。',
     icon: ShieldCheck,
   },
   nekops: {
@@ -61,7 +61,7 @@ const SINGLETON_PROVIDER_META: Record<
     defaultBrowserUrl: 'https://ops.int.lyuy.top',
     defaultAuthMode: 'mtls_cert',
     description:
-      '同步服务器节点负载、站点 HTTPS 探测及 VPS/域名/订阅续费台账，支持在工作台一键触发 Agent 实时巡检。',
+      '服务端仅配置只读 workload 证书拉取节点、监控与续费台账摘要；节点 Agent 实时巡检与资产续期由浏览器携带个人管理员 mTLS 证书直连。',
     icon: Server,
   },
   metapi: {
@@ -333,7 +333,7 @@ function ProviderConnectorForm({
               <option value="none">无客户端凭据（公开接口）</option>
               <option value="bearer">Bearer Token</option>
               <option value="header">自定义请求头 (API Key)</option>
-              <option value="mtls_cert">LuyCA mTLS 客户端证书 (PEM)</option>
+              <option value="mtls_cert">LuyCA 只读 workload 证书 (PEM，禁传 admin/personal)</option>
             </NativeSelect>
           </div>
           <div className="flex flex-col gap-1">

@@ -7,9 +7,24 @@ export { saveLayout, getDefaultLayoutIndex } from './layout';
 export { getHomepage, saveHomepagePreferences } from './homepage';
 export { importBookmarks, exportBookmarks } from './transfers';
 export { saveHomepageLayout } from './homepage-layout';
-export { getAiSettings, getAiCredentials, saveAiSettings, deleteAiSettings, loadAiOrganizeContext, applyAiOrganization } from './ai';
+export {
+  getAiSettings,
+  getAiCredentials,
+  saveAiSettings,
+  deleteAiSettings,
+  loadAiOrganizeContext,
+  applyAiOrganization,
+} from './ai';
 export { listMemos, findMemo, memoDto, createMemo, updateMemo, deleteMemo } from './memos';
-export { listTodos, findTodo, todoDto, createTodo, updateTodo, deleteTodo, clearCompletedTodos } from './todos';
+export {
+  listTodos,
+  findTodo,
+  todoDto,
+  createTodo,
+  updateTodo,
+  deleteTodo,
+  clearCompletedTodos,
+} from './todos';
 export {
   ensureDefaultWorkspace,
   listWorkspaces,
@@ -22,18 +37,20 @@ export {
   searchGlobalWorkspace,
 } from './workspaces';
 export {
+  assertStrongMasterKey,
+  encryptCredentials,
+  decryptCredentials,
+  encryptSecretText,
+  decryptSecretText,
+  isEncryptedSecretText,
+  sanitizeUpstreamError,
+} from './crypto-vault';
+export {
   fetchConnectorTransport,
   getIntegrationsOverview,
   saveServiceConnection,
   deleteServiceConnection,
   syncServiceConnection,
-  luycaSignSshUserAction,
-  luycaIssueCertAction,
-  luycaCreateIdentityAction,
-  luycaCreateEnrollTokenAction,
-  luycaRevokeIdentityAction,
-  nekopsInspectNodeAction,
-  nekopsRenewAssetAction,
   metapiRefreshHealthAction,
   metapiRefreshAccountBalanceAction,
   metapiClearRouteCooldownAction,

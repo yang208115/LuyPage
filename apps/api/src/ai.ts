@@ -26,6 +26,7 @@ import {
   saveAiSettings,
 } from '@luypage/persistence';
 import type { AppEnv } from './context';
+import { resolveOptionalMasterKeys } from './integrations';
 
 const contentPartSchema = z.object({
   type: z.string().optional(),
@@ -209,12 +210,23 @@ function isLoopbackUrl(url: URL): boolean {
 
 export function registerAiRoutes(app: Hono<AppEnv>): void {
   app.get('/api/ai/settings', async c => {
-    return c.json(await getAiSettings(c.env.DB, c.get('ownerId')));
+    const { masterKey, previousMasterKey } = resolveOptionalMasterKeys(c);
+    return c.json(await getAiSettings(c.env.DB, c.get('ownerId'), masterKey, previousMasterKey));
   });
 
   app.put('/api/ai/settings', async c => {
     const input = aiSettingsInputSchema.parse(await c.req.json());
-    return c.json(await saveAiSettings(c.env.DB, c.get('ownerId'), input, c.get('isLocal')));
+    const { masterKey, previousMasterKey } = resolveOptionalMasterKeys(c);
+    return c.json(
+      await saveAiSettings(
+        c.env.DB,
+        c.get('ownerId'),
+        input,
+        c.get('isLocal'),
+        masterKey,
+        previousMasterKey,
+      ),
+    );
   });
 
   app.delete('/api/ai/settings', async c => {
@@ -224,7 +236,8 @@ export function registerAiRoutes(app: Hono<AppEnv>): void {
 
   app.post('/api/ai/test', async c => {
     const input = aiTestInputSchema.parse(await c.req.json());
-    const saved = await getAiCredentials(c.env.DB, c.get('ownerId'));
+    const { masterKey, previousMasterKey } = resolveOptionalMasterKeys(c);
+    const saved = await getAiCredentials(c.env.DB, c.get('ownerId'), masterKey, previousMasterKey);
     const baseUrl = input.baseUrl || saved?.baseUrl || '';
     const model = input.model || saved?.model || '';
     const apiKey = input.apiKey || saved?.apiKey || '';
@@ -258,7 +271,13 @@ export function registerAiRoutes(app: Hono<AppEnv>): void {
 
   app.post('/api/ai/organize/plan', async c => {
     const input = aiOrganizePlanInputSchema.parse(await c.req.json());
-    const credentials = await getAiCredentials(c.env.DB, c.get('ownerId'));
+    const { masterKey, previousMasterKey } = resolveOptionalMasterKeys(c);
+    const credentials = await getAiCredentials(
+      c.env.DB,
+      c.get('ownerId'),
+      masterKey,
+      previousMasterKey,
+    );
     if (!credentials) {
       throw new AppError('AI_NOT_CONFIGURED', '尚未配置 AI 模型，请先在设置中填写接口信息。', 422);
     }

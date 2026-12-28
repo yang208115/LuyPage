@@ -2,11 +2,13 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { directUpstreamRequest } from '../../apps/web/src/lib/direct-upstream';
 import {
   generateBrowserEcdsaP256Csr,
   generateBrowserSshEd25519Keypair,
   validateLuycaDnsFence,
+  validateLuycaIpFence,
 } from '../../apps/web/src/lib/webcrypto-pki';
 
 describe('Browser WebCrypto zero-disk-touch PKI & SSH generators', () => {
@@ -49,11 +51,42 @@ describe('Browser WebCrypto zero-disk-touch PKI & SSH generators', () => {
     }
   });
 
-  it('enforces LuyCA Name Constraints DNS fence before submitting CSRs', () => {
+  it('enforces LuyCA Name Constraints DNS and IP CIDR fences and sends clean direct-mTLS payloads without operationId', async () => {
     const fence = ['int.lyuy.top', 'gz.internal'];
     expect(validateLuycaDnsFence(['page.int.lyuy.top', '*.gz.internal'], fence)).toBeNull();
     expect(validateLuycaDnsFence(['page.int.lyuy.top', 'public.example.com'], fence)).toContain(
       'public.example.com',
     );
+
+    const ipRanges = ['192.168.123.0/24', '100.64.0.0/10'];
+    expect(validateLuycaIpFence(['192.168.123.10', '100.88.1.5'], ipRanges)).toBeNull();
+    expect(validateLuycaIpFence(['8.8.8.8'], ipRanges)).toContain('8.8.8.8');
+
+    let capturedInit: RequestInit | undefined;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      capturedInit = init;
+      return new Response(JSON.stringify({ certAuthorized: 'ssh-ed25519-cert-v01@openssh.com OK' }), {
+        status: 201,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    try {
+      const res = await directUpstreamRequest<{ certAuthorized: string }>(
+        'https://ca.int.lyuy.top',
+        '/api/v1/ssh/sign-user',
+        {
+          method: 'POST',
+          headers: { 'X-LuyCA-Request': '1' },
+          body: { publicKey: 'ssh-ed25519 AAAATEST', principals: ['yang'], ttlHours: 12 },
+        },
+      );
+      expect(res.certAuthorized).toContain('OK');
+      expect(capturedInit?.credentials).toBe('include');
+      const sentBody = JSON.parse(String(capturedInit?.body ?? '{}')) as Record<string, unknown>;
+      expect('operationId' in sentBody).toBe(false);
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });

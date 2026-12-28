@@ -194,6 +194,51 @@ export async function generateBrowserEcdsaP256Csr(commonName: string): Promise<B
   };
 }
 
+function parseIpv4ForFence(ip: string): number | null {
+  const parts = ip.trim().split('.');
+  if (parts.length !== 4) return null;
+  let acc = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const n = Number(part);
+    if (n < 0 || n > 255) return null;
+    acc = ((acc << 8) | n) >>> 0;
+  }
+  return acc >>> 0;
+}
+
+function ipInIpv4Cidr(ipNum: number, cidr: string): boolean {
+  const [netStr, prefixStr] = cidr.trim().split('/');
+  if (!netStr || !prefixStr) return false;
+  const netNum = parseIpv4ForFence(netStr);
+  const prefix = Number(prefixStr);
+  if (netNum === null || !Number.isInteger(prefix) || prefix < 0 || prefix > 32) return false;
+  if (prefix === 0) return true;
+  const mask = (0xffffffff << (32 - prefix)) >>> 0;
+  return (ipNum & mask) >>> 0 === (netNum & mask) >>> 0;
+}
+
+export function validateLuycaIpFence(
+  ipAddresses: string[],
+  permittedIpRanges: string[],
+): string | null {
+  for (const raw of ipAddresses) {
+    const ip = raw.trim();
+    if (!ip) continue;
+    const v4 = parseIpv4ForFence(ip);
+    if (v4 === null) {
+      return `IP SAN "${raw}" 不是有效的 IPv4 地址`;
+    }
+    if (permittedIpRanges.length > 0) {
+      const ipv4Cidrs = permittedIpRanges.filter(r => r.includes('.'));
+      if (ipv4Cidrs.length > 0 && !ipv4Cidrs.some(cidr => ipInIpv4Cidr(v4, cidr))) {
+        return `IP "${raw}" 超出 LuyCA Name Constraints 允许网段（仅允许 ${ipv4Cidrs.join(' / ')}）`;
+      }
+    }
+  }
+  return null;
+}
+
 export function validateLuycaDnsFence(
   dnsNames: string[],
   permittedDomains: string[],

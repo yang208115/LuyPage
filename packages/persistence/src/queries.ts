@@ -88,26 +88,36 @@ export async function listBookmarks(db: D1Database, ownerId: string, query: Book
   const words = searchKey(query.q ?? '').trim().split(/\s+/u).filter(Boolean);
   if (words.length > 50 || (query.q?.length ?? 0) > 2000 || (query.tagIds?.length ?? 0) > 20) throw new AppError('VALIDATION_ERROR', '筛选条件过长。');
   const tagIds = [...new Set(query.tagIds ?? [])].sort();
-  const fingerprint = JSON.stringify([ownerId, trash, words, query.groupId ?? null, tagIds, query.pinned ?? null, sort, query.homepageDevice ?? null]);
+  const fingerprint = JSON.stringify([ownerId, trash, words, query.groupId ?? null, tagIds, query.pinned ?? null, sort, query.homepageDevice ?? null, query.workspaceId ?? null]);
   const cursor = query.cursor ? decodeCursor(query.cursor) : null;
   if (cursor && cursor.query !== fingerprint) throw new AppError('INVALID_CURSOR', '筛选条件已变化，请重新加载列表。', 422);
   const where = ['b.owner_id = ?', `b.deleted_at IS ${trash ? 'NOT ' : ''}NULL`];
-  const args: SqlValue[] = [ownerId];
-  if (query.groupId !== undefined) { where.push('b.group_id IS ?'); args.push(query.groupId === 'ungrouped' ? null : query.groupId); }
-  if (query.pinned !== undefined) { where.push('b.pinned = ?'); args.push(Number(query.pinned)); }
+  const countArgs: SqlValue[] = [ownerId];
+  if (query.groupId !== undefined) { where.push('b.group_id IS ?'); countArgs.push(query.groupId === 'ungrouped' ? null : query.groupId); }
+  if (query.pinned !== undefined) { where.push('b.pinned = ?'); countArgs.push(Number(query.pinned)); }
   if (tagIds.length) {
     where.push(`NOT EXISTS (SELECT 1 FROM json_each(?) wanted WHERE NOT EXISTS
       (SELECT 1 FROM bookmark_tags bt WHERE bt.owner_id = b.owner_id AND bt.bookmark_id = b.id AND bt.tag_id = wanted.value))`);
-    args.push(JSON.stringify(tagIds));
+    countArgs.push(JSON.stringify(tagIds));
   }
   if (words.length) {
     where.push(`NOT EXISTS (SELECT 1 FROM json_each(?) word WHERE instr(b.search_key, word.value) = 0 AND NOT EXISTS
       (SELECT 1 FROM bookmark_tags bt JOIN tags t ON t.owner_id = bt.owner_id AND t.id = bt.tag_id
        WHERE bt.owner_id = b.owner_id AND bt.bookmark_id = b.id AND instr(t.name_key, word.value) > 0))`);
-    args.push(JSON.stringify(words));
+    countArgs.push(JSON.stringify(words));
   }
   const pinnedOrder = sort === 'manual' && query.pinned === true;
-  const homeRank = query.homepageDevice ? `(SELECT CAST(p.key AS INTEGER) FROM workspace_state ws, json_each(ws.homepage_layout, '$.${query.homepageDevice}.pinnedOrder') p WHERE ws.owner_id = b.owner_id AND p.value = b.id)` : null;
+  const rankArgs: SqlValue[] = [];
+  let homeRank: string | null = null;
+  if (query.homepageDevice) {
+    if (query.workspaceId) {
+      homeRank = `(SELECT CAST(p.key AS INTEGER) FROM workspaces w, json_each(CASE WHEN json_type(w.layout_json, '$.${query.homepageDevice}.pinnedOrder') = 'array' THEN json_extract(w.layout_json, '$.${query.homepageDevice}.pinnedOrder') ELSE '[]' END) p WHERE w.owner_id = b.owner_id AND w.id = ? AND p.value = b.id)`;
+      // Bound twice because homeRank is interpolated in both k1 and k2
+      rankArgs.push(query.workspaceId, query.workspaceId);
+    } else {
+      homeRank = `(SELECT CAST(p.key AS INTEGER) FROM workspace_state ws, json_each(CASE WHEN json_type(ws.homepage_layout, '$.${query.homepageDevice}.pinnedOrder') = 'array' THEN json_extract(ws.homepage_layout, '$.${query.homepageDevice}.pinnedOrder') ELSE '[]' END) p WHERE ws.owner_id = b.owner_id AND p.value = b.id)`;
+    }
+  }
   const k1 = homeRank ? `(${homeRank} IS NULL)` : sort === 'manual' && !pinnedOrder ? '(b.group_id IS NULL)' : '0';
   const k2 = homeRank ? `coalesce(${homeRank}, b.pinned_position)` : pinnedOrder ? 'b.pinned_position' : sort === 'manual' ? 'coalesce(g.position, 0)' : sort === 'title' ? 'b.title_key' : sort === 'created' ? '-julianday(b.created_at)' : '-julianday(b.updated_at)';
   const k3 = sort === 'manual' && !pinnedOrder ? 'b.position' : '0';
@@ -115,9 +125,9 @@ export async function listBookmarks(db: D1Database, ownerId: string, query: Book
     FROM bookmarks b LEFT JOIN groups g ON g.owner_id = b.owner_id AND g.id = b.group_id WHERE ${where.join(' AND ')})`;
   const results = await db.batch([
     statement(db, 'SELECT data_revision FROM workspace_state WHERE owner_id = ?', ownerId),
-    statement(db, `SELECT count(*) AS total FROM bookmarks b WHERE ${where.join(' AND ')}`, ...args),
+    statement(db, `SELECT count(*) AS total FROM bookmarks b WHERE ${where.join(' AND ')}`, ...countArgs),
     statement(db, `${cte} SELECT * FROM filtered ${cursor ? 'WHERE (k0, k1, k2, k3, id) > (?, ?, ?, ?, ?)' : ''}
-      ORDER BY k0, k1, k2, k3, id LIMIT ?`, ...args, ...(cursor?.key ?? []), limit + 1),
+      ORDER BY k0, k1, k2, k3, id LIMIT ?`, ...rankArgs, ...countArgs, ...(cursor?.key ?? []), limit + 1),
   ]);
   const revision = (results[0]!.results[0] as { data_revision: number }).data_revision;
   if (cursor && cursor.revision !== revision) throw new AppError('CURSOR_STALE', '列表已更新，请从第一页重新加载。', 409, { revision });

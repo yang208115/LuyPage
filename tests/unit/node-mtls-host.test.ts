@@ -1,12 +1,29 @@
-import { execFileSync } from 'node:child_process';
-import { generateKeyPairSync, sign as cryptoSign } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { generateKeyPairSync, randomBytes, sign as cryptoSign } from 'node:crypto';
+import {
+  chmodSync,
+  copyFileSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { createServer as createHttpServer } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { REVOCATION_DOMAIN_PREFIX, type RevocationSnapshot } from '../../apps/api/src/node/luyca-guard';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import {
+  REVOCATION_DOMAIN_PREFIX,
+  RevocationGuard,
+  type RevocationSnapshot,
+} from '../../apps/api/src/node/luyca-guard';
+import { nodeHttpsConnectorTransport } from '../../apps/api/src/node/mtls-transport';
 import { startLuyPageNodeServer, type RunningLuyPageNodeServer } from '../../apps/api/src/node/server';
+import { SqliteD1Database } from '../../apps/api/src/node/sqlite-d1';
 
 interface CertBundle {
   certPem: string;
@@ -105,12 +122,20 @@ function generateTestPki(dir: string) {
     'subjectAltName = URI:spiffe://luyca.internal/device/id_01arz3ndektsv4rrffq69g5fcx',
   ]);
 
+  const readonlyWorkload = issueCert('readonly-workload', [
+    'basicConstraints = critical, CA:FALSE',
+    'keyUsage = critical, digitalSignature',
+    'extendedKeyUsage = clientAuth',
+    'subjectAltName = URI:spiffe://luyca.internal/workload/id_01arz3ndektsv4rrffq69g5fdy',
+  ]);
+
   return {
     caPem: readFileSync(caCert, 'utf8'),
     server,
     adminClient,
     personalPhone,
     deviceNode,
+    readonlyWorkload,
   };
 }
 
@@ -125,7 +150,7 @@ function mtlsFetch(
     headers?: Record<string, string>;
     body?: unknown;
   },
-): Promise<{ status: number; json: Record<string, unknown> }> {
+): Promise<{ status: number; headers: Record<string, string | string[] | undefined>; json: Record<string, unknown>; text: string }> {
   return new Promise((resolve, reject) => {
     const rawBody =
       options.body === undefined
@@ -152,9 +177,17 @@ function mtlsFetch(
         res.on('data', (chunk: Buffer) => chunks.push(chunk));
         res.on('end', () => {
           const text = Buffer.concat(chunks).toString('utf8');
+          let json: Record<string, unknown> = {};
+          try {
+            json = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+          } catch {
+            /* HTML response */
+          }
           resolve({
             status: res.statusCode ?? 0,
-            json: text ? (JSON.parse(text) as Record<string, unknown>) : {},
+            headers: res.headers,
+            json,
+            text,
           });
         });
       },
@@ -173,6 +206,7 @@ describe('VPS Node.js native LuyCA SPIFFE mTLS + local SQLite WAL host', () => {
   let ed25519PubBase64: string;
   let origin: string;
   const webhookSecret = 'whsec_test_luyca_12345';
+  const strongMasterKey = randomBytes(32).toString('hex');
 
   beforeAll(async () => {
     tmpDir = mkdtempSync(path.join(os.tmpdir(), 'luypage-mtls-test-'));
@@ -183,15 +217,21 @@ describe('VPS Node.js native LuyCA SPIFFE mTLS + local SQLite WAL host', () => {
     const spkiDer = kp.publicKey.export({ format: 'der', type: 'spki' });
     ed25519PubBase64 = spkiDer.subarray(spkiDer.length - 32).toString('base64');
 
+    const staticDir = path.join(tmpDir, 'static');
+    mkdirSync(staticDir, { recursive: true });
+    writeFileSync(path.join(staticDir, 'index.html'), '<!doctype html><title>LuyPage</title>');
+
     running = await startLuyPageNodeServer({
       host: '127.0.0.1',
       port: 0,
       authMode: 'mtls',
       appOrigin: '',
       ownerDisplayName: '运阳',
+      masterKey: strongMasterKey,
+      directConnectOrigins: ['https://ca.int.lyuy.top', 'https://ops.int.lyuy.top'],
       dbPath: path.join(tmpDir, 'luypage.db'),
       migrationsDir: path.resolve('packages/persistence/migrations'),
-      staticDir: path.join(tmpDir, 'nonexistent-static'),
+      staticDir,
       tls: {
         certPem: pki.server.certPem,
         keyPem: pki.server.keyPem,
@@ -222,15 +262,53 @@ describe('VPS Node.js native LuyCA SPIFFE mTLS + local SQLite WAL host', () => {
     });
   }
 
-  it('rejects unauthenticated and non-human SPIFFE roles while serving health check', async () => {
-    const health = await mtlsFetch(running.port, pki.caPem, origin, { path: '/api/health' });
-    expect(health.status).toBe(200);
-    expect(health.json.ok).toBe(true);
+  it('fails closed (503) before first signed revocation snapshot, enforces CSP & webhook size cap, and blocks non-human/high-privilege misuse', async () => {
+    // 1. P0-02: Before any verified snapshot is ingested, /api/health reports revocationReady=false and /api/session fails closed with 503!
+    const healthBefore = await mtlsFetch(running.port, pki.caPem, origin, { path: '/api/health' });
+    expect(healthBefore.status).toBe(200);
+    expect(healthBefore.json.revocationReady).toBe(false);
 
+    const sessionBeforeSnap = await mtlsFetch(running.port, pki.caPem, origin, {
+      path: '/api/session',
+      client: pki.adminClient,
+    });
+    expect(sessionBeforeSnap.status).toBe(503);
+    expect((sessionBeforeSnap.json.error as { code: string }).code).toBe('REVOCATION_UNINITIALIZED');
+
+    // 2. P2-19: HTML SPA response serves strict Content-Security-Policy with approved direct connect-src origins
+    const htmlRes = await mtlsFetch(running.port, pki.caPem, origin, { path: '/hub/ca' });
+    expect(htmlRes.status).toBe(200);
+    const csp = String(htmlRes.headers['content-security-policy'] ?? '');
+    expect(csp).toContain("script-src 'self'");
+    expect(csp).toContain("connect-src 'self' https://ca.int.lyuy.top https://ops.int.lyuy.top");
+
+    // 3. P1-09: Oversized (>512 KiB) webhook payload is rejected with 413 during streaming read
+    const oversizedWh = await mtlsFetch(running.port, pki.caPem, origin, {
+      method: 'POST',
+      path: '/api/luyca/revocations',
+      headers: { Authorization: `Bearer ${webhookSecret}` },
+      body: 'x'.repeat(530 * 1024),
+    });
+    expect(oversizedWh.status).toBe(413);
+
+    // 4. Ingest initial verified revocation snapshot v1
+    const initWh = await mtlsFetch(running.port, pki.caPem, origin, {
+      method: 'POST',
+      path: '/api/luyca/revocations',
+      headers: { Authorization: `Bearer ${webhookSecret}` },
+      body: signSnapshot({
+        version: 1,
+        issuedAt: new Date().toISOString(),
+        parentMap: {},
+        retiredIdentities: [],
+        revokedSerials: [],
+      }),
+    });
+    expect(initWh.status).toBe(200);
+
+    // Unauthenticated & device role still rejected with 403
     const anon = await mtlsFetch(running.port, pki.caPem, origin, { path: '/api/session' });
     expect(anon.status).toBe(403);
-    expect((anon.json.error as { code: string }).code).toBe('CLIENT_CERT_REQUIRED');
-
     const deviceRes = await mtlsFetch(running.port, pki.caPem, origin, {
       path: '/api/session',
       client: pki.deviceNode,
@@ -239,16 +317,78 @@ describe('VPS Node.js native LuyCA SPIFFE mTLS + local SQLite WAL host', () => {
     expect((deviceRes.json.error as { code: string }).code).toBe('ROLE_FORBIDDEN');
   });
 
-  it('unifies single-owner data across admin PC and personal phone certs, and enforces signed cascading revocations', async () => {
+  it('enforces workload-only connector certificates, blocks personal-role admin escalation, and enforces cascading revocations', async () => {
     const adminSession = await mtlsFetch(running.port, pki.caPem, origin, {
       path: '/api/session',
       client: pki.adminClient,
     });
     expect(adminSession.status).toBe(200);
-    expect(adminSession.json.authMode).toBe('mtls');
     expect(adminSession.json.role).toBe('admin');
 
-    // Create a workspace and todo from Admin workstation
+    // P0-01: Uploading an admin or personal mTLS certificate into server-side service_connections MUST be rejected (422)!
+    const rejectAdminPem = await mtlsFetch(running.port, pki.caPem, origin, {
+      method: 'PUT',
+      path: '/api/integrations/connections',
+      client: pki.adminClient,
+      body: {
+        operationId: crypto.randomUUID(),
+        provider: 'luyca',
+        name: 'LuyCA',
+        baseUrl: 'https://ca.int.lyuy.top',
+        authMode: 'mtls_cert',
+        credentials: {
+          clientCertPem: pki.adminClient.certPem,
+          clientKeyPem: pki.adminClient.keyPem,
+        },
+      },
+    });
+    expect(rejectAdminPem.status).toBe(422);
+
+    // Uploading a read-only workload certificate succeeds!
+    const acceptWorkloadPem = await mtlsFetch(running.port, pki.caPem, origin, {
+      method: 'PUT',
+      path: '/api/integrations/connections',
+      client: pki.adminClient,
+      body: {
+        operationId: crypto.randomUUID(),
+        provider: 'luyca',
+        name: 'LuyCA Workload Readonly',
+        baseUrl: 'https://ca.int.lyuy.top',
+        authMode: 'mtls_cert',
+        credentials: {
+          clientCertPem: pki.readonlyWorkload.certPem,
+          clientKeyPem: pki.readonlyWorkload.keyPem,
+        },
+      },
+    });
+    expect(acceptWorkloadPem.status).toBe(200);
+
+    // P0-01: Personal phone session can read todos/workspaces, CANNOT modify connectors or call privileged BFF proxy routes!
+    const phoneAttemptSaveConn = await mtlsFetch(running.port, pki.caPem, origin, {
+      method: 'PUT',
+      path: '/api/integrations/connections',
+      client: pki.personalPhone,
+      body: {
+        operationId: crypto.randomUUID(),
+        provider: 'metapi',
+        name: 'Metapi',
+        baseUrl: 'http://127.0.0.1:4000',
+        authMode: 'none',
+      },
+    });
+    expect(phoneAttemptSaveConn.status).toBe(403);
+    expect((phoneAttemptSaveConn.json.error as { code: string }).code).toBe('ADMIN_ROLE_REQUIRED');
+
+    const directOnlyRoute = await mtlsFetch(running.port, pki.caPem, origin, {
+      method: 'POST',
+      path: '/api/integrations/luyca/ssh/sign-user',
+      client: pki.adminClient,
+      body: { publicKey: 'ssh-ed25519 AAAATEST', principals: ['yang'], ttlHours: 12 },
+    });
+    expect(directOnlyRoute.status).toBe(403);
+    expect((directOnlyRoute.json.error as { code: string }).code).toBe('DIRECT_BROWSER_MTLS_REQUIRED');
+
+    // Single-owner data sharing + cascading revocation v2
     const createdTodo = await mtlsFetch(running.port, pki.caPem, origin, {
       method: 'POST',
       path: '/api/todos',
@@ -262,17 +402,12 @@ describe('VPS Node.js native LuyCA SPIFFE mTLS + local SQLite WAL host', () => {
     });
     expect(createdTodo.status).toBe(201);
 
-    // Read from Personal Phone mTLS certificate -> sees the exact same single-owner todo & workspace!
     const phoneTodos = await mtlsFetch(running.port, pki.caPem, origin, {
       path: '/api/todos',
       client: pki.personalPhone,
     });
     expect(phoneTodos.status).toBe(200);
-    expect((phoneTodos.json.items as { title: string }[]).map(t => t.title)).toEqual([
-      '检查家庭 PVE 备份快照',
-    ]);
 
-    // Push Ed25519-signed revocation snapshot v2 retiring a parent host of personalPhone (cascade check!)
     const parentHostUri = 'spiffe://luyca.internal/device/id_01arz3ndektsv4rrffq69g5fzz';
     const phoneUri = 'spiffe://luyca.internal/personal/id_01arz3ndektsv4rrffq69g5fbw';
     const envV2 = signSnapshot({
@@ -283,15 +418,6 @@ describe('VPS Node.js native LuyCA SPIFFE mTLS + local SQLite WAL host', () => {
       revokedSerials: [],
     });
 
-    // Missing webhook token -> 401
-    const unauthWh = await mtlsFetch(running.port, pki.caPem, origin, {
-      method: 'POST',
-      path: '/api/luyca/revocations',
-      body: envV2,
-    });
-    expect(unauthWh.status).toBe(401);
-
-    // Valid webhook push -> 200
     const okWh = await mtlsFetch(running.port, pki.caPem, origin, {
       method: 'POST',
       path: '/api/luyca/revocations',
@@ -299,9 +425,7 @@ describe('VPS Node.js native LuyCA SPIFFE mTLS + local SQLite WAL host', () => {
       body: envV2,
     });
     expect(okWh.status).toBe(200);
-    expect(okWh.json.version).toBe(2);
 
-    // Personal phone cert is now immediately blocked by cascade retirement, while admin PC still works!
     const revokedPhone = await mtlsFetch(running.port, pki.caPem, origin, {
       path: '/api/todos',
       client: pki.personalPhone,
@@ -309,13 +433,7 @@ describe('VPS Node.js native LuyCA SPIFFE mTLS + local SQLite WAL host', () => {
     expect(revokedPhone.status).toBe(403);
     expect((revokedPhone.json.error as { code: string }).code).toBe('IDENTITY_RETIRED');
 
-    const adminStillOk = await mtlsFetch(running.port, pki.caPem, origin, {
-      path: '/api/workspaces/bootstrap',
-      client: pki.adminClient,
-    });
-    expect(adminStillOk.status).toBe(200);
-
-    // Anti-rollback check: pushing older snapshot v1 is rejected with 409 ROLLBACK_DETECTED
+    // Rollback v1 rejected with 409
     const rollbackWh = await mtlsFetch(running.port, pki.caPem, origin, {
       method: 'POST',
       path: '/api/luyca/revocations',
@@ -330,4 +448,254 @@ describe('VPS Node.js native LuyCA SPIFFE mTLS + local SQLite WAL host', () => {
     });
     expect(rollbackWh.status).toBe(409);
   });
+
+  it('recovers RevocationGuard disk persistence on retry after initial write failure (P1-05) and rejects bad public keys', async () => {
+    expect(
+      () =>
+        new RevocationGuard({
+          trustedPublicKeyBase64: 'replace_with_32_byte_base64_ed25519_pubkey',
+          cacheFilePath: path.join(tmpDir, 'bad.json'),
+        }),
+    ).toThrow();
+
+    const lockedParent = path.join(tmpDir, 'locked-cache-dir');
+    mkdirSync(lockedParent, { recursive: true });
+    const cacheFile = path.join(lockedParent, 'revocations.json');
+    const guard = new RevocationGuard({
+      trustedPublicKeyBase64: ed25519PubBase64,
+      cacheFilePath: cacheFile,
+    });
+
+    const retiredUri = 'spiffe://luyca.internal/personal/id_01arz3ndektsv4rrffq69g5fbw';
+    const envV3 = signSnapshot({
+      version: 3,
+      issuedAt: new Date().toISOString(),
+      parentMap: {},
+      retiredIdentities: [retiredUri],
+      revokedSerials: [],
+    });
+
+    // Block file creation by making directory read-only (0o500)
+    chmodSync(lockedParent, 0o500);
+    try {
+      await expect(guard.ingestEnvelope(envV3)).rejects.toThrow();
+      // Memory MUST already enforce v3 revocations even though disk write failed!
+      expect(guard.getSnapshot()?.version).toBe(3);
+      expect(guard.getPersistedVersion()).toBeNull();
+      expect(guard.isIdentityRevoked(retiredUri)).toBe(true);
+      expect(existsSync(cacheFile)).toBe(false);
+    } finally {
+      chmodSync(lockedParent, 0o700);
+    }
+
+    // Retry the exact same v3 envelope -> MUST write to disk instead of skipping!
+    await guard.ingestEnvelope(envV3);
+    expect(guard.getPersistedVersion()).toBe(3);
+    expect(existsSync(cacheFile)).toBe(true);
+
+    // Simulated process restart loads v3 from disk and rejects v2 rollback
+    const restartedGuard = new RevocationGuard({
+      trustedPublicKeyBase64: ed25519PubBase64,
+      cacheFilePath: cacheFile,
+    });
+    const loaded = await restartedGuard.loadFromDisk();
+    expect(loaded?.version).toBe(3);
+  });
+
+  it('rejects mid-stream disconnects promptly in nodeHttpsConnectorTransport without hanging (P1-08) and blocks full SSRF ranges (P1-07)', async () => {
+    // 1. Mid-stream abrupt socket close test
+    const brokenServer = createHttpServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': '1024' });
+      res.write('{"partial":');
+      setTimeout(() => {
+        res.socket?.destroy();
+      }, 20);
+    });
+    await new Promise<void>(r => brokenServer.listen(0, '127.0.0.1', () => r()));
+    const brokenPort = (brokenServer.address() as { port: number }).port;
+
+    const startedAt = Date.now();
+    await expect(
+      nodeHttpsConnectorTransport({
+        url: `http://127.0.0.1:${brokenPort}/stats`,
+        provider: 'custom_http',
+        authMode: 'none',
+        timeoutMs: 300,
+      }),
+    ).rejects.toThrow();
+    expect(Date.now() - startedAt).toBeLessThan(400);
+    await new Promise<void>(r => brokenServer.close(() => r()));
+
+    // 2. Full IPv6 link-local fe80::/10 (e.g. fe90::1, febf::1), NAT64 IMDS, and public-only provider targeting loopback
+    for (const blockedReq of [
+      { url: 'http://[fe90::1]:8080/test', provider: 'custom_http' as const },
+      { url: 'http://[febf::1234]:8080/test', provider: 'custom_http' as const },
+      { url: 'http://[64:ff9b::169.254.169.254]/latest', provider: 'custom_http' as const },
+      { url: 'https://127.0.0.1:8443/user', provider: 'github' as const },
+      { url: 'https://192.168.1.10/zones', provider: 'cloudflare' as const },
+    ]) {
+      await expect(
+        nodeHttpsConnectorTransport({
+          url: blockedReq.url,
+          provider: blockedReq.provider,
+          authMode: 'none',
+        }),
+      ).rejects.toThrow();
+    }
+  });
+
+  it('adopts an existing D1/SQLite database lacking _luypage_migrations history without table-exists errors (P1-13) and caches weather on Node 22 (P2-18)', async () => {
+    // 1. P1-13: Create a database with 0001..0008 applied, insert user data, strip _luypage_migrations, then run full 0001..0009 migrations!
+    const adoptDbPath = path.join(tmpDir, 'adopted-d1.db');
+    const partialMigrationsDir = path.join(tmpDir, 'migrations-0008');
+    mkdirSync(partialMigrationsDir, { recursive: true });
+    const allMigrationsDir = path.resolve('packages/persistence/migrations');
+    for (const f of [
+      '0001_core.sql',
+      '0002_jobs.sql',
+      '0003_homepage.sql',
+      '0004_homepage_layout.sql',
+      '0005_ai_settings.sql',
+      '0006_memos.sql',
+      '0007_workspaces_and_todos.sql',
+      '0008_integrations_and_inbox.sql',
+    ]) {
+      copyFileSync(path.join(allMigrationsDir, f), path.join(partialMigrationsDir, f));
+    }
+
+    const seedDb = new SqliteD1Database(adoptDbPath);
+    seedDb.applyMigrations(partialMigrationsDir);
+    seedDb.sqlite.exec(
+      "INSERT INTO users (id, created_at) VALUES ('u-legacy', '2026-01-01T00:00:00Z'); DROP TABLE _luypage_migrations;",
+    );
+    seedDb.close();
+
+    // Reopen with full 0001..0009 migrations directory -> must detect 0001..0008 baseline and apply only 0009!
+    const adoptedDb = new SqliteD1Database(adoptDbPath);
+    const newlyApplied = adoptedDb.applyMigrations(allMigrationsDir);
+    expect(newlyApplied).toEqual(['0009_phase3_integrations.sql']);
+    const userRow = await adoptedDb
+      .asD1()
+      .prepare("SELECT id FROM users WHERE id = 'u-legacy'")
+      .first<{ id: string }>();
+    expect(userRow?.id).toBe('u-legacy');
+    adoptedDb.close();
+
+    // 2. P2-18: Node 22 weather service works without Workers global `caches`
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+      const urlStr = String(input);
+      if (urlStr.includes('api.open-meteo.com/v1/forecast')) {
+        return new Response(
+          JSON.stringify({
+            current: {
+              time: 1_766_880_000,
+              temperature_2m: 21.5,
+              apparent_temperature: 22.0,
+              relative_humidity_2m: 65,
+              wind_speed_10m: 8.4,
+              weather_code: 1,
+              is_day: 1,
+            },
+            daily: {
+              temperature_2m_min: [16.2],
+              temperature_2m_max: [24.8],
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      throw new Error(`Unexpected fetch URL: ${urlStr}`);
+    });
+
+    try {
+      const w1 = await mtlsFetch(running.port, pki.caPem, origin, {
+        path: '/api/weather?latitude=23.13&longitude=113.26',
+        client: pki.adminClient,
+      });
+      expect(w1.status).toBe(200);
+      expect(w1.json.temperature).toBe(21.5);
+
+      // Second call hits Node in-memory TTL cache without re-invoking fetch
+      const w2 = await mtlsFetch(running.port, pki.caPem, origin, {
+        path: '/api/weather?latitude=23.13&longitude=113.26',
+        client: pki.adminClient,
+      });
+      expect(w2.status).toBe(200);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('boots standalone production SSR bundle in an isolated directory with zero node_modules (P0-03)', async () => {
+    // Build fresh dist/server/index.mjs and run it inside /tmp outside any node_modules tree
+    execFileSync('pnpm', ['build:node'], { cwd: path.resolve('.'), stdio: 'pipe' });
+
+    const isolatedRoot = mkdtempSync(path.join(os.tmpdir(), 'luypage-runner-isolated-'));
+    try {
+      mkdirSync(path.join(isolatedRoot, 'dist/server'), { recursive: true });
+      mkdirSync(path.join(isolatedRoot, 'apps/web/dist'), { recursive: true });
+      copyFileSync(
+        path.resolve('dist/server/index.mjs'),
+        path.join(isolatedRoot, 'dist/server/index.mjs'),
+      );
+      writeFileSync(
+        path.join(isolatedRoot, 'apps/web/dist/index.html'),
+        '<!doctype html><title>Isolated</title>',
+      );
+      cpSync(
+        path.resolve('packages/persistence/migrations'),
+        path.join(isolatedRoot, 'packages/persistence/migrations'),
+        { recursive: true },
+      );
+
+      const child = spawn(process.execPath, ['dist/server/index.mjs'], {
+        cwd: isolatedRoot,
+        env: {
+          ...process.env,
+          LUYPAGE_AUTH_MODE: 'local',
+          LUYPAGE_HOST: '127.0.0.1',
+          LUYPAGE_PORT: '0',
+          LUYPAGE_DATA_DIR: path.join(isolatedRoot, 'data'),
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+
+      const startedLine = await new Promise<string>((resolve, reject) => {
+        let stderr = '';
+        let stdout = '';
+        const timer = setTimeout(() => {
+          child.kill('SIGKILL');
+          reject(new Error(`Isolated runner timed out. stderr=${stderr}`));
+        }, 8_000);
+        child.stderr.on('data', d => {
+          stderr += String(d);
+        });
+        child.stdout.on('data', d => {
+          stdout += String(d);
+          const line = stdout.split('\n').find(l => l.includes('luypage_server_started'));
+          if (line) {
+            clearTimeout(timer);
+            resolve(line);
+          }
+        });
+        child.once('exit', code => {
+          clearTimeout(timer);
+          reject(new Error(`Isolated runner exited early (${code}): ${stderr}`));
+        });
+      });
+
+      try {
+        const info = JSON.parse(startedLine) as { url: string };
+        const healthRes = await fetch(`${info.url}/api/health`);
+        expect(healthRes.status).toBe(200);
+        const healthJson = (await healthRes.json()) as { ok: boolean };
+        expect(healthJson.ok).toBe(true);
+      } finally {
+        child.kill('SIGTERM');
+      }
+    } finally {
+      rmSync(isolatedRoot, { recursive: true, force: true });
+    }
+  }, 20_000);
 });

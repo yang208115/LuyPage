@@ -98,6 +98,122 @@ class SqlitePreparedStatement {
   }
 }
 
+function detectPreExistingMigrations(sqlite: DatabaseSync, migrationFiles: string[]): string[] {
+  const tableRows = sqlite
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+    .all() as { name: string }[];
+  const tables = new Set(tableRows.map(r => r.name));
+
+  // If `users` does not exist, confirm no stray business tables exist on a fresh database
+  if (!tables.has('users')) {
+    const stray = ['workspace_state', 'bookmarks', 'workspaces', 'service_connections'].find(t =>
+      tables.has(t),
+    );
+    if (stray) {
+      throw new Error(
+        `SQLite schema integrity failure: found "${stray}" without core "users" table`,
+      );
+    }
+    return [];
+  }
+
+  // 1. Prefer Wrangler / Cloudflare D1 `d1_migrations` history table when present
+  if (tables.has('d1_migrations')) {
+    const d1Rows = sqlite
+      .prepare('SELECT name FROM d1_migrations ORDER BY id ASC')
+      .all() as { name: string }[];
+    const d1Names = new Set(d1Rows.map(r => r.name));
+    const matched = migrationFiles.filter(f => d1Names.has(f));
+    if (matched.length > 0) {
+      return matched;
+    }
+  }
+
+  // 2. Structural schema inspection for raw D1/SQLite dumps missing migration metadata tables
+  const hasColumn = (table: string, col: string): boolean => {
+    if (!tables.has(table)) return false;
+    const cols = sqlite.prepare(`PRAGMA table_info("${table}")`).all() as { name: string }[];
+    return cols.some(c => c.name === col);
+  };
+
+  const checks: { prefix: string; present: () => boolean }[] = [
+    {
+      prefix: '0001_',
+      present: () =>
+        tables.has('users') &&
+        tables.has('auth_identities') &&
+        tables.has('workspace_state') &&
+        tables.has('groups') &&
+        tables.has('tags') &&
+        tables.has('bookmarks') &&
+        tables.has('mutation_receipts'),
+    },
+    {
+      prefix: '0002_',
+      present: () => tables.has('background_control') && tables.has('background_jobs'),
+    },
+    {
+      prefix: '0003_',
+      present: () => hasColumn('workspace_state', 'homepage_preferences'),
+    },
+    {
+      prefix: '0004_',
+      present: () => hasColumn('workspace_state', 'homepage_layout'),
+    },
+    {
+      prefix: '0005_',
+      present: () => tables.has('ai_settings'),
+    },
+    {
+      prefix: '0006_',
+      present: () => tables.has('memos'),
+    },
+    {
+      prefix: '0007_',
+      present: () => tables.has('workspaces') && tables.has('todos'),
+    },
+    {
+      prefix: '0008_',
+      present: () =>
+        tables.has('service_connections') &&
+        tables.has('service_snapshots') &&
+        tables.has('inbox_items') &&
+        tables.has('resource_index'),
+    },
+    {
+      prefix: '0009_',
+      present: () => hasColumn('service_connections', 'config_json'),
+    },
+  ];
+
+  const detected: string[] = [];
+  let stopped = false;
+
+  for (const file of migrationFiles) {
+    const rule = checks.find(c => file.startsWith(c.prefix));
+    if (!rule) continue;
+    const isPresent = rule.present();
+    if (!stopped && isPresent) {
+      detected.push(file);
+    } else if (!isPresent) {
+      stopped = true;
+    } else {
+      // Later migration table exists while an earlier migration is missing!
+      throw new Error(
+        `SQLite schema integrity failure: migration "${file}" artifacts exist while an earlier migration is missing`,
+      );
+    }
+  }
+
+  // Verify foreign key consistency before adopting an external database
+  const fkErrors = sqlite.prepare('PRAGMA foreign_key_check').all();
+  if (fkErrors.length > 0) {
+    throw new Error(`Refusing to adopt SQLite database with ${fkErrors.length} foreign key violation(s)`);
+  }
+
+  return detected;
+}
+
 export class SqliteD1Database {
   public readonly sqlite: DatabaseSync;
   private inTransaction = false;
@@ -123,14 +239,36 @@ export class SqliteD1Database {
       );
     `);
 
+    const files = readdirSync(migrationsDir)
+      .filter(f => f.endsWith('.sql'))
+      .sort((a, b) => a.localeCompare(b));
+
     const appliedRows = this.sqlite
       .prepare('SELECT name FROM _luypage_migrations')
       .all() as { name: string }[];
     const applied = new Set(appliedRows.map(r => r.name));
 
-    const files = readdirSync(migrationsDir)
-      .filter(f => f.endsWith('.sql'))
-      .sort((a, b) => a.localeCompare(b));
+    // Safely adopt existing D1 / SQLite databases that lack _luypage_migrations history
+    if (applied.size === 0) {
+      const preExisting = detectPreExistingMigrations(this.sqlite, files);
+      if (preExisting.length > 0) {
+        const now = new Date().toISOString();
+        this.sqlite.exec('BEGIN IMMEDIATE');
+        try {
+          const insertStmt = this.sqlite.prepare(
+            'INSERT INTO _luypage_migrations (name, applied_at) VALUES (?, ?)',
+          );
+          for (const file of preExisting) {
+            insertStmt.run(file, now);
+            applied.add(file);
+          }
+          this.sqlite.exec('COMMIT');
+        } catch (err) {
+          this.sqlite.exec('ROLLBACK');
+          throw err;
+        }
+      }
+    }
 
     const newlyApplied: string[] = [];
     for (const file of files) {

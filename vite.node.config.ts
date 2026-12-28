@@ -16,6 +16,11 @@ export default defineConfig({
       '@luypage/storage': path.resolve(import.meta.dirname, 'packages/storage/src/index.ts'),
     },
   },
+  ssr: {
+    // Bundle all runtime npm dependencies (@hono/node-server, hono, zod, drizzle-orm, etc.)
+    // directly into dist/server/index.mjs so the slim runner image needs zero node_modules.
+    noExternal: true,
+  },
   build: {
     ssr: path.resolve(import.meta.dirname, 'apps/api/src/node/entry.ts'),
     outDir: 'dist/server',

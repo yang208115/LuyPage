@@ -16,11 +16,13 @@ import {
 import { useQueryClient } from '@tanstack/react-query';
 import { useCommand } from './api';
 import { useIntegrationsOverview } from './data';
+import { useDirectUpstreamAction } from './lib/direct-upstream';
 import {
   downloadTextFile,
   generateBrowserEcdsaP256Csr,
   generateBrowserSshEd25519Keypair,
   validateLuycaDnsFence,
+  validateLuycaIpFence,
 } from './lib/webcrypto-pki';
 import { useSession } from './session';
 import { ErrorNotice, safeWebsite } from './ui';
@@ -49,7 +51,7 @@ export function LuycaHubPage({
   const { send, session } = useSession();
   const client = useQueryClient();
   const syncCmd = useCommand(send);
-  const actionCmd = useCommand(send);
+  const directCmd = useDirectUpstreamAction();
   const overview = useIntegrationsOverview();
   const snapshot = overview.data?.luyca ?? null;
 
@@ -110,9 +112,16 @@ export function LuycaHubPage({
     onNotify('已同步 LuyCA 最新状态');
   }
 
+  async function refreshSnapshotQuietly() {
+    await syncCmd
+      .execute('/api/integrations/connections/luyca/sync', 'POST', {})
+      .catch(() => undefined);
+    invalidateAll();
+  }
+
   async function handleSignSsh(e: FormEvent) {
     e.preventDefault();
-    if (sshGenerating || actionCmd.pending) return;
+    if (!snapshot || sshGenerating || directCmd.pending) return;
     const principals = sshPrincipals
       .split(',')
       .map(s => s.trim())
@@ -120,7 +129,7 @@ export function LuycaHubPage({
     if (principals.length === 0) return;
 
     setSshGenerating(true);
-    actionCmd.clearError();
+    directCmd.clearError();
     try {
       let pubKey = sshCustomPubKey.trim();
       let privPem: string | undefined;
@@ -131,13 +140,18 @@ export function LuycaHubPage({
       }
       if (!pubKey) return;
 
-      const res = await actionCmd.execute<{ certAuthorized: string }>(
-        '/api/integrations/luyca/ssh/sign-user',
-        'POST',
+      const targetBase = snapshot.serverExternalUrl || snapshot.browserUrl;
+      const res = await directCmd.execute<{ certAuthorized: string }>(
+        targetBase,
+        '/api/v1/ssh/sign-user',
         {
-          publicKey: pubKey,
-          principals,
-          ttlHours: sshTtlHours,
+          method: 'POST',
+          headers: { 'X-LuyCA-Request': '1' },
+          body: {
+            publicKey: pubKey,
+            principals,
+            ttlHours: sshTtlHours,
+          },
         },
       );
       setSshResult({
@@ -145,7 +159,7 @@ export function LuycaHubPage({
         privateKeyPem: privPem,
         publicKeyAuthorized: pubKey,
       });
-      onNotify(`已签发 ${sshTtlHours} 小时临时 SSH 登录证书（私钥仅保存在当前浏览器内存）`);
+      onNotify(`已通过浏览器 mTLS 直连签发 ${sshTtlHours} 小时临时 SSH 证书`);
     } finally {
       setSshGenerating(false);
     }
@@ -153,7 +167,7 @@ export function LuycaHubPage({
 
   async function handleIssueCert(e: FormEvent) {
     e.preventDefault();
-    if (!snapshot || certGenerating || actionCmd.pending) return;
+    if (!snapshot || certGenerating || directCmd.pending) return;
 
     const dnsNames = certDnsInput
       .split(',')
@@ -164,7 +178,9 @@ export function LuycaHubPage({
       .map(s => s.trim())
       .filter(Boolean);
 
-    const fenceErr = validateLuycaDnsFence(dnsNames, snapshot.fence.permittedDnsDomains);
+    const fenceErr =
+      validateLuycaDnsFence(dnsNames, snapshot.fence.permittedDnsDomains) ??
+      validateLuycaIpFence(ipAddresses, snapshot.fence.permittedIpRanges);
     if (fenceErr) {
       setCertFenceError(fenceErr);
       return;
@@ -178,27 +194,32 @@ export function LuycaHubPage({
       'server_tls';
 
     setCertGenerating(true);
-    actionCmd.clearError();
+    directCmd.clearError();
     try {
       const csrBundle = await generateBrowserEcdsaP256Csr(
         certCommonName.trim() || dnsNames[0] || 'luypage-cert',
       );
-      // Always expose the local CSR + private key in memory even if upstream signing requires native admin session
+      // Always expose the local CSR + private key in memory even if direct upstream requires admin mTLS
       setCertResult({
         privateKeyPem: csrBundle.privateKeyPem,
         csrPem: csrBundle.csrPem,
       });
 
-      const res = await actionCmd.execute<{
+      const targetBase = snapshot.serverExternalUrl || snapshot.browserUrl;
+      const res = await directCmd.execute<{
         certificate?: { certPem?: string; fullChainPem?: string };
         certificatePem?: string;
         fullChainPem?: string;
-      }>('/api/integrations/luyca/certificates/issue', 'POST', {
-        templateId: effectiveTemplate,
-        csrPem: csrBundle.csrPem,
-        dnsNames,
-        ipAddresses,
-        label: certLabel.trim(),
+      }>(targetBase, '/api/v1/admin/certificates/issue', {
+        method: 'POST',
+        headers: { 'X-LuyCA-Request': '1' },
+        body: {
+          templateId: effectiveTemplate,
+          csrPem: csrBundle.csrPem,
+          dnsNames,
+          ipAddresses,
+          label: certLabel.trim(),
+        },
       });
 
       const certPem = res.certificatePem ?? res.certificate?.certPem;
@@ -209,8 +230,8 @@ export function LuycaHubPage({
         certificatePem: certPem,
         fullChainPem: chainPem,
       });
-      invalidateAll();
-      onNotify('证书已在浏览器内存完成零落盘签发');
+      await refreshSnapshotQuietly();
+      onNotify('证书已通过浏览器原生 mTLS 直连完成零落盘签发');
     } finally {
       setCertGenerating(false);
     }
@@ -218,24 +239,34 @@ export function LuycaHubPage({
 
   async function handleCreateIdentity(e: FormEvent) {
     e.preventDefault();
-    if (!idName.trim() || actionCmd.pending) return;
-    await actionCmd.execute('/api/integrations/luyca/identities', 'POST', {
-      role: idRole,
-      name: idName.trim(),
-      description: idDesc.trim(),
+    if (!snapshot || !idName.trim() || directCmd.pending) return;
+    const targetBase = snapshot.serverExternalUrl || snapshot.browserUrl;
+    await directCmd.execute(targetBase, '/api/v1/admin/identities', {
+      method: 'POST',
+      headers: { 'X-LuyCA-Request': '1' },
+      body: {
+        role: idRole,
+        name: idName.trim(),
+        description: idDesc.trim(),
+      },
     });
     setIdName('');
     setIdDesc('');
-    invalidateAll();
-    onNotify('已创建 SPIFFE 身份');
+    await refreshSnapshotQuietly();
+    onNotify('已通过浏览器 mTLS 直连创建 SPIFFE 身份');
   }
 
   async function handleEnrollToken(identityId: string, identityName: string) {
-    if (actionCmd.pending) return;
-    const res = await actionCmd.execute<{ token: string; enrollCommand: string }>(
-      `/api/integrations/luyca/identities/${encodeURIComponent(identityId)}/enroll-token`,
-      'POST',
-      { ttlMinutes: 30 },
+    if (!snapshot || directCmd.pending) return;
+    const targetBase = snapshot.serverExternalUrl || snapshot.browserUrl;
+    const res = await directCmd.execute<{ token: string; enrollCommand: string }>(
+      targetBase,
+      `/api/v1/admin/identities/${encodeURIComponent(identityId)}/enroll-token`,
+      {
+        method: 'POST',
+        headers: { 'X-LuyCA-Request': '1' },
+        body: { ttlMinutes: 30 },
+      },
     );
     setEnrollResult({
       identityName,
@@ -246,7 +277,7 @@ export function LuycaHubPage({
   }
 
   async function handleRevokeIdentity(identityId: string, identityName: string) {
-    if (actionCmd.pending) return;
+    if (!snapshot || directCmd.pending) return;
     if (
       !window.confirm(
         `确定级联注销身份「${identityName}」吗？名下子服务与有效证书将被立即拉入 Ed25519 签名黑名单并推送到全网节点！`,
@@ -254,12 +285,17 @@ export function LuycaHubPage({
     ) {
       return;
     }
-    await actionCmd.execute(
-      `/api/integrations/luyca/identities/${encodeURIComponent(identityId)}/revoke`,
-      'POST',
-      { reason: '从 LuyPage 工作台手动执行级联注销' },
+    const targetBase = snapshot.serverExternalUrl || snapshot.browserUrl;
+    await directCmd.execute(
+      targetBase,
+      `/api/v1/admin/identities/${encodeURIComponent(identityId)}/revoke`,
+      {
+        method: 'POST',
+        headers: { 'X-LuyCA-Request': '1' },
+        body: { reason: '从 LuyPage 工作台浏览器直连手动执行级联注销' },
+      },
     );
-    invalidateAll();
+    await refreshSnapshotQuietly();
     onNotify(`已级联注销 ${identityName} 并更新签名黑名单`);
   }
 
@@ -347,7 +383,7 @@ export function LuycaHubPage({
             role="tab"
             aria-selected={tab === item.id}
             onClick={() => {
-              actionCmd.clearError();
+              directCmd.clearError();
               setTab(item.id);
             }}
             className={cn(
@@ -362,7 +398,7 @@ export function LuycaHubPage({
         ))}
       </div>
 
-      <ErrorNotice error={syncCmd.error ?? actionCmd.error} />
+      <ErrorNotice error={syncCmd.error ?? directCmd.error} />
 
       {tab === 'ssh' && (
         <div className="grid gap-4 lg:grid-cols-2">
@@ -436,9 +472,9 @@ export function LuycaHubPage({
                   <Terminal className="size-3.5" />
                   复制 CLI 命令
                 </Button>
-                <Button type="submit" disabled={sshGenerating || actionCmd.pending}>
+                <Button type="submit" disabled={sshGenerating || directCmd.pending}>
                   <KeyRound className="size-4" />
-                  {sshGenerating || actionCmd.pending ? '正在签发…' : `立即签发 ${sshTtlHours}h 证书`}
+                  {sshGenerating || directCmd.pending ? '正在直连签发…' : `立即签发 ${sshTtlHours}h 证书`}
                 </Button>
               </div>
             </form>
@@ -560,7 +596,7 @@ export function LuycaHubPage({
                     onChange={e => setCertIpInput(e.target.value)}
                     placeholder="192.168.123.10"
                   />
-                  <Button type="submit" disabled={certGenerating || actionCmd.pending}>
+                  <Button type="submit" disabled={certGenerating || directCmd.pending}>
                     {certGenerating ? '生成中…' : '签发'}
                   </Button>
                 </div>
@@ -682,7 +718,7 @@ export function LuycaHubPage({
                 onChange={e => setIdDesc(e.target.value)}
                 placeholder="用途备注（可选）"
               />
-              <Button type="submit" disabled={!idName.trim() || actionCmd.pending}>
+              <Button type="submit" disabled={!idName.trim() || directCmd.pending}>
                 <Plus className="size-4" />
                 创建身份
               </Button>
@@ -743,7 +779,7 @@ export function LuycaHubPage({
                         <Button
                           size="sm"
                           variant="outline"
-                          disabled={actionCmd.pending}
+                          disabled={directCmd.pending}
                           onClick={() => void handleEnrollToken(ident.id, ident.name)}
                         >
                           注册令牌
@@ -751,7 +787,7 @@ export function LuycaHubPage({
                         <Button
                           size="sm"
                           variant="ghost"
-                          disabled={actionCmd.pending}
+                          disabled={directCmd.pending}
                           onClick={() => void handleRevokeIdentity(ident.id, ident.name)}
                           className="text-destructive hover:text-destructive"
                         >

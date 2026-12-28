@@ -63,7 +63,7 @@ export interface UpdateBookmarkInput extends CreateBookmarkInput { version: numb
 export interface VersionInput { operationId: Id; version: number }
 export interface NameInput { operationId: Id; name: string; version?: number }
 export type Sort = 'manual' | 'created' | 'updated' | 'title';
-export interface BookmarkQuery { homepageDevice?: HomepageDevice; q?: string; groupId?: string; tagIds?: string[]; pinned?: boolean; sort?: Sort; cursor?: string; limit?: number }
+export interface BookmarkQuery { homepageDevice?: HomepageDevice; workspaceId?: Id; q?: string; groupId?: string; tagIds?: string[]; pinned?: boolean; sort?: Sort; cursor?: string; limit?: number }
 export interface BookmarkPage { items: Bookmark[]; total: number; nextCursor: string | null; revision: number }
 export interface Bootstrap {
   revision: number; groups: Group[]; tags: Tag[]; preferences: LayoutPreferences;
