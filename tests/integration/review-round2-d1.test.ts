@@ -2026,6 +2026,59 @@ describe('Round 2 D1 Integration Regressions: Atomic Sync Fences, Partial/Malfor
     expect(await keysFor(uConfirmedOld11)).toEqual(['id:100']);
     expect(await keysFor(uResolvedOld11)).toEqual([]);
 
+    // 0. Round-7 P1: First sync on `uResolvedOld11` (stale `failure` snapshot + `resolved` inbox item + empty failures table)
+    //    when only `Docs` succeeds & detail 500 returns 404 MUST keep `resolved` and empty failures,
+    //    while a subsequent genuine new failure (run 505) MUST reopen `warning`!
+    expect(await getSeverity(uResolvedOld11)).toBe('resolved');
+    listRuns = [
+      {
+        id: 501,
+        workflow_id: 101,
+        name: 'Docs',
+        head_branch: 'main',
+        status: 'completed',
+        conclusion: 'success',
+      },
+    ];
+    detail500Payload = null;
+    const firstResolvedD1Sync = await callOwnerJson<{ connection: ServiceConnection }>(
+      uResolvedOld11,
+      '/integrations/connections/github/sync',
+      'POST',
+      {},
+    );
+    expect(firstResolvedD1Sync.connection.lastStatus).toBe('ok');
+    expect(await getSeverity(uResolvedOld11)).toBe('resolved');
+    expect(await keysFor(uResolvedOld11)).toEqual([]);
+
+    listRuns = [
+      {
+        id: 505,
+        workflow_id: 100,
+        name: 'CI',
+        head_branch: 'main',
+        status: 'completed',
+        conclusion: 'failure',
+      },
+    ];
+    await callOwnerJson(uResolvedOld11, '/integrations/connections/github/sync', 'POST', {});
+    expect(await getSeverity(uResolvedOld11)).toBe('warning');
+    expect(await keysFor(uResolvedOld11)).toEqual(['id:100']);
+
+    listRuns = [
+      {
+        id: 506,
+        workflow_id: 100,
+        name: 'CI',
+        head_branch: 'main',
+        status: 'completed',
+        conclusion: 'success',
+      },
+    ];
+    await callOwnerJson(uResolvedOld11, '/integrations/connections/github/sync', 'POST', {});
+    expect(await getSeverity(uResolvedOld11)).toBe('resolved');
+    expect(await keysFor(uResolvedOld11)).toEqual([]);
+
     // 1. Old-0011 paused inbox-only -> 0012 -> re-enable -> only B green -> stays `warning`!
     await callOwnerJson<MutationResult<ServiceConnection>>(
       uPausedOld11,

@@ -1829,13 +1829,27 @@ export async function syncServiceConnection(
 
     if (row.provider === 'github') {
       const prev = previousPayloadJson ? (JSON.parse(previousPayloadJson) as GithubSnapshot) : null;
-      const existingFailuresRes = await statement(
-        db,
-        `SELECT repo_full_name, branch, workflow_key, workflow_name, failed_run_id, failed_at, html_url
-         FROM github_workflow_failures
-         WHERE owner_id = ?`,
-        ownerId,
-      ).all<StoredGithubWorkflowFailure>();
+      const [existingFailuresRes, resolvedCiRes] = await Promise.all([
+        statement(
+          db,
+          `SELECT repo_full_name, branch, workflow_key, workflow_name, failed_run_id, failed_at, html_url
+           FROM github_workflow_failures
+           WHERE owner_id = ?`,
+          ownerId,
+        ).all<StoredGithubWorkflowFailure>(),
+        statement(
+          db,
+          `SELECT trim(substr(dedup_key, 18)) AS repo_full_name
+           FROM inbox_items
+           WHERE owner_id = ?
+             AND source = 'github'
+             AND dedup_key LIKE 'github:ci_failed:%'
+             AND severity = 'resolved'
+             AND length(trim(substr(dedup_key, 18))) > 0`,
+          ownerId,
+        ).all<{ repo_full_name: string }>(),
+      ]);
+      const resolvedCiRepos = new Set(resolvedCiRes.results.map(r => r.repo_full_name));
       const {
         snapshot,
         status,
@@ -1853,6 +1867,7 @@ export async function syncServiceConnection(
         scopedTransport,
         prev,
         existingFailuresRes.results,
+        resolvedCiRepos,
         nowIso,
       );
       const reconcileStmts = await reconcileSourceInboxAndIndex(
@@ -3096,8 +3111,9 @@ async function pullGithubSnapshot(
   credentials: ServiceCredentialsInput,
   config: ServiceConnectionConfig,
   transport: ConnectorTransport,
-  prev: GithubSnapshot | null,
+  rawPrev: GithubSnapshot | null,
   existingFailures: readonly StoredGithubWorkflowFailure[],
+  resolvedCiRepos: ReadonlySet<string>,
   nowIso: string,
 ): Promise<{
   snapshot: GithubSnapshot;
@@ -3108,6 +3124,21 @@ async function pullGithubSnapshot(
   scope: ReconcileScope;
   workflowFailureStmts: D1PreparedStatement[];
 }> {
+  // Never resurrect an already-resolved `github:ci_failed:<repo>` alert from a stale pre-migration
+  // snapshot when `github_workflow_failures` has no unrecovered entries (including on 503 fallbacks).
+  const prev: GithubSnapshot | null = rawPrev
+    ? {
+        ...rawPrev,
+        repos: rawPrev.repos.map(r =>
+          r.ciStatus === 'failure' &&
+          resolvedCiRepos.has(r.fullName) &&
+          !existingFailures.some(f => f.repo_full_name === r.fullName)
+            ? { ...r, ciStatus: 'unknown', ciWorkflowName: null, ciUrl: null }
+            : r,
+        ),
+      }
+    : null;
+
   const ghHeaders = {
     Accept: 'application/vnd.github+json',
     'X-GitHub-Api-Version': '2022-11-28',
@@ -3387,8 +3418,11 @@ async function pullGithubSnapshot(
         const unrecovered = new Map<string, StoredGithubWorkflowFailure>(initialDbEntries);
 
         // Runtime safety net if a pre-0011 snapshot existed without any row yet in `github_workflow_failures`
+        // and the repository's CI alert is NOT already resolved in `inbox_items`.
         if (
           unrecovered.size === 0 &&
+          !existingFailures.some(f => f.repo_full_name === repo.fullName) &&
+          !resolvedCiRepos.has(repo.fullName) &&
           prevRepo?.ciStatus === 'failure' &&
           prevRepo.defaultBranch === repo.defaultBranch
         ) {

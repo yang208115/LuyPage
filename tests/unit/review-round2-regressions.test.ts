@@ -1988,6 +1988,7 @@ CREATE INDEX github_workflow_failures_repo
       const d1 = upgradedDb.asD1();
       let listRuns: Record<string, unknown>[] = [];
       let detail500Payload: Record<string, unknown> | null = null;
+      let actionsList503 = false;
 
       const transport: ConnectorTransport = async req => {
         if (req.url === 'https://api.github.com/user') {
@@ -2006,6 +2007,9 @@ CREATE INDEX github_workflow_failures_repo
           return { status: 200, ok: true, text: JSON.stringify(detail500Payload) };
         }
         if (req.url.startsWith('https://api.github.com/repos/yunyang/core/actions/runs?')) {
+          if (actionsList503) {
+            return { status: 503, ok: false, text: '{"message":"Service Unavailable"}' };
+          }
           return { status: 200, ok: true, text: JSON.stringify({ workflow_runs: listRuns }) };
         }
         return { status: 404, ok: false, text: '{}' };
@@ -2015,6 +2019,58 @@ CREATE INDEX github_workflow_failures_repo
         const page = await listInbox(d1, uid, { filter: 'all' });
         return page.items.find(i => i.dedupKey === 'github:ci_failed:yunyang/core')?.severity;
       };
+
+      // Round-7 P1: Resolved account with stale `failure` snapshot MUST stay `resolved` & empty
+      // on first post-migration sync (both on upstream 503 AND when Docs succeeds + detail 500 is 404),
+      // preserving read/archive state, yet MUST re-alert normally when a genuine new failure arrives!
+      upgradedDb.sqlite
+        .prepare(
+          "UPDATE inbox_items SET read_at = ?, archived_at = ?, archived_reason = 'manual' WHERE owner_id = 'u-old11-resolved'",
+        )
+        .run(fetchedAt, fetchedAt);
+      expect(await readSeverity('u-old11-resolved')).toBe('resolved');
+
+      actionsList503 = true;
+      await syncServiceConnection(d1, 'u-old11-resolved', 'github', masterKey, transport);
+      expect(await readSeverity('u-old11-resolved')).toBe('resolved');
+      expect(keysFor('u-old11-resolved')).toEqual([]);
+      actionsList503 = false;
+
+      listRuns = [
+        { id: 501, workflow_id: 101, name: 'Docs', head_branch: 'main', status: 'completed', conclusion: 'success' },
+      ];
+      detail500Payload = null;
+      const firstResolvedSync = await syncServiceConnection(
+        d1,
+        'u-old11-resolved',
+        'github',
+        masterKey,
+        transport,
+      );
+      expect(firstResolvedSync.connection.lastStatus).toBe('ok');
+      expect(await readSeverity('u-old11-resolved')).toBe('resolved');
+      expect(keysFor('u-old11-resolved')).toEqual([]);
+      const resolvedPageAfterFirstSync = await listInbox(d1, 'u-old11-resolved', { filter: 'all' });
+      expect(
+        resolvedPageAfterFirstSync.items.find(i => i.dedupKey === 'github:ci_failed:yunyang/core')
+          ?.read,
+      ).toBe(true);
+
+      // Genuine newer failure on workflow A (id:100, run 505) MUST open a fresh `warning` alert!
+      listRuns = [
+        { id: 505, workflow_id: 100, name: 'CI', head_branch: 'main', status: 'completed', conclusion: 'failure' },
+      ];
+      await syncServiceConnection(d1, 'u-old11-resolved', 'github', masterKey, transport);
+      expect(await readSeverity('u-old11-resolved')).toBe('warning');
+      expect(keysFor('u-old11-resolved')).toEqual(['id:100']);
+
+      // Subsequent green run 506 on workflow A resolves it cleanly again!
+      listRuns = [
+        { id: 506, workflow_id: 100, name: 'CI', head_branch: 'main', status: 'completed', conclusion: 'success' },
+      ];
+      await syncServiceConnection(d1, 'u-old11-resolved', 'github', masterKey, transport);
+      expect(await readSeverity('u-old11-resolved')).toBe('resolved');
+      expect(keysFor('u-old11-resolved')).toEqual([]);
 
       // Negative 1 (Old-0011 paused inbox-only -> 0012 -> re-enable -> only B succeeds -> stays `warning`!)
       await saveServiceConnection(
