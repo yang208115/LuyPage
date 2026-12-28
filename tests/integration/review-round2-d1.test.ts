@@ -1592,7 +1592,9 @@ describe('Round 2 D1 Integration Regressions: Atomic Sync Fences, Partial/Malfor
   it('Round-5 P1-#10 D1 0010 -> 0011 migration: backfills pre-upgrade active CI failures across all 6 D1 upgrade scenarios and blocks incomparable success runs', async () => {
     // Rewind 0011 on local D1, seed 6 authentic 0010 accounts while `github_workflow_failures` does NOT exist,
     // then apply `0011_github_workflow_failures.sql` via `applyD1Migrations` and run all 6 scenarios!
-    await env.DB.prepare("DELETE FROM d1_migrations WHERE name LIKE '0011_%'").run();
+    await env.DB.prepare(
+      "DELETE FROM d1_migrations WHERE name LIKE '0011_%' OR name LIKE '0012_%'",
+    ).run();
     await env.DB.prepare('DROP TABLE IF EXISTS github_workflow_failures').run();
 
     const checkBefore = await env.DB.prepare(
@@ -1845,5 +1847,291 @@ describe('Round 2 D1 Integration Regressions: Atomic Sync Fences, Partial/Malfor
     );
     expect(resolvedRes.connection.lastStatus).toBe('ok');
     expect(await getSeverity(owners[5]!.id)).toBe('resolved');
+  });
+
+  it('Round-6 P1-#10 D1: preserves recorded old-0011 history while applying 0012 inbox/snapshot backfill, and enforces run id + branch consistency across all 3 mapping negatives plus same-run rerun recovery', async () => {
+    // Remove ONLY `0012_%` from `d1_migrations` while keeping `0011_github_workflow_failures.sql` recorded,
+    // simulating a D1 database that already applied c5409a7's empty-table `0011` migration!
+    await env.DB.prepare("DELETE FROM d1_migrations WHERE name LIKE '0012_%'").run();
+
+    const oldRecorded = await env.DB.prepare(
+      "SELECT name FROM d1_migrations WHERE name = '0011_github_workflow_failures.sql'",
+    ).first<{ name: string }>();
+    expect(oldRecorded?.name).toBe('0011_github_workflow_failures.sql');
+
+    let listRuns: Record<string, unknown>[] = [];
+    let detail500Payload: Record<string, unknown> | null = null;
+
+    const transport: ConnectorTransport = async req => {
+      if (req.url === 'https://api.github.com/user') {
+        return { status: 200, ok: true, text: '{"login":"yunyang"}' };
+      }
+      if (req.url.includes('/search/issues')) {
+        return { status: 200, ok: true, text: '{"total_count":0,"items":[]}' };
+      }
+      if (req.url === 'https://api.github.com/repos/yunyang/core') {
+        return {
+          status: 200,
+          ok: true,
+          text: '{"full_name":"yunyang/core","default_branch":"main"}',
+        };
+      }
+      if (req.url === 'https://api.github.com/repos/yunyang/core/actions/runs/500') {
+        if (!detail500Payload) {
+          return { status: 404, ok: false, text: '{"message":"Not Found"}' };
+        }
+        return { status: 200, ok: true, text: JSON.stringify(detail500Payload) };
+      }
+      if (req.url.startsWith('https://api.github.com/repos/yunyang/core/actions/runs?')) {
+        return { status: 200, ok: true, text: JSON.stringify({ workflow_runs: listRuns }) };
+      }
+      return { status: 404, ok: false, text: '{}' };
+    };
+
+    const app = buildApp(transport);
+    const callOwnerJson = async <T>(
+      owner: string,
+      path: string,
+      method = 'GET',
+      body?: unknown,
+    ): Promise<T> => {
+      const r = await app.fetch(
+        new Request(`http://localhost/api${path}`, {
+          method,
+          headers: {
+            'X-Test-Owner': owner,
+            Origin: env.APP_ORIGIN,
+            'Content-Type': 'application/json',
+          },
+          ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        }),
+        env,
+      );
+      expect(r.ok, await r.clone().text()).toBe(true);
+      return r.json() as Promise<T>;
+    };
+
+    const fetchedAt = '2026-12-28T03:30:00.000Z';
+    const uPausedOld11 = await createOwner();
+    const uConfirmedOld11 = await createOwner();
+    const uResolvedOld11 = await createOwner();
+    const uNegNoId = await createOwner();
+    const uNegBranchDetail = await createOwner();
+    const uNegBranchList = await createOwner();
+    const uPosRerun = await createOwner();
+
+    let pausedVersion = 1;
+    try {
+      for (const uid of [
+        uPausedOld11,
+        uConfirmedOld11,
+        uResolvedOld11,
+        uNegNoId,
+        uNegBranchDetail,
+        uNegBranchList,
+        uPosRerun,
+      ]) {
+        const isPaused = uid === uPausedOld11;
+        const saved = await callOwnerJson<MutationResult<ServiceConnection>>(
+          uid,
+          '/integrations/connections',
+          'PUT',
+          {
+            operationId: crypto.randomUUID(),
+            provider: 'github',
+            name: 'GitHub',
+            baseUrl: 'https://api.github.com',
+            authMode: 'bearer',
+            config: { repos: ['yunyang/core'] },
+            credentials: { bearerToken: 'ghp_d1_round6' },
+            enabled: !isPaused,
+          },
+        );
+        if (isPaused) pausedVersion = saved.data.version;
+
+        if (!isPaused) {
+          const snapJson = JSON.stringify({
+            connectionId: saved.data.id,
+            connectionName: 'GitHub',
+            browserUrl: 'https://github.com/yunyang',
+            fetchedAt,
+            subsetStates: { repos: 'complete' },
+            subsetFetchedAt: { repos: fetchedAt },
+            username: 'yunyang',
+            reviewRequestedPrs: [],
+            authoredPrs: [],
+            assignedIssues: [],
+            repos: [
+              {
+                fullName: 'yunyang/core',
+                htmlUrl: 'https://github.com/yunyang/core',
+                defaultBranch: 'main',
+                openIssuesCount: 0,
+                pushedAt: fetchedAt,
+                ciStatus: 'failure',
+                ciWorkflowName: 'CI',
+                ciUrl: 'https://github.com/yunyang/core/actions/runs/500',
+              },
+            ],
+          });
+          await env.DB.prepare(
+            `INSERT INTO service_snapshots (owner_id, connection_id, provider, payload_json, fetched_at)
+             VALUES (?, ?, 'github', ?, ?)`,
+          )
+            .bind(uid, saved.data.id, snapJson, fetchedAt)
+            .run();
+        }
+
+        const sev = uid === uResolvedOld11 ? 'resolved' : 'warning';
+        await env.DB.prepare(
+          `INSERT INTO inbox_items (
+            owner_id, id, source, dedup_key, severity, title, summary, target_url, target_view,
+            first_seen_at, last_seen_at
+          ) VALUES (?, ?, 'github', 'github:ci_failed:yunyang/core', ?,
+            'GitHub Actions 构建失败：yunyang/core',
+            '默认分支 main 工作流 CI 最近一次已完成运行未通过',
+            'https://github.com/yunyang/core/actions/runs/500',
+            'hub-dev', ?, ?)`,
+        )
+          .bind(uid, crypto.randomUUID(), sev, fetchedAt, fetchedAt)
+          .run();
+      }
+
+      await env.DB.prepare(
+        `INSERT INTO github_workflow_failures (
+          owner_id, repo_full_name, branch, workflow_key, workflow_name, failed_run_id, failed_at, html_url, updated_at
+        ) VALUES (?, 'yunyang/core', 'main', 'id:100', 'CI', 500, NULL, 'https://github.com/yunyang/core/actions/runs/500', ?)`,
+      )
+        .bind(uConfirmedOld11, fetchedAt)
+        .run();
+    } finally {
+      // Apply pending `0012_backfill_legacy_github_ci_failures.sql` while `0011` stays recorded!
+      await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
+    }
+
+    const keysFor = async (uid: string) => {
+      const res = await env.DB.prepare(
+        'SELECT workflow_key FROM github_workflow_failures WHERE owner_id = ? ORDER BY workflow_key ASC',
+      )
+        .bind(uid)
+        .all<{ workflow_key: string }>();
+      return res.results.map(r => r.workflow_key);
+    };
+    const getSeverity = async (uid: string) => {
+      const page = await callOwnerJson<InboxPage>(uid, '/inbox?filter=all');
+      return page.items.find(i => i.dedupKey === 'github:ci_failed:yunyang/core')?.severity;
+    };
+
+    expect(await keysFor(uPausedOld11)).toEqual(['legacy:run:500']);
+    expect(await keysFor(uConfirmedOld11)).toEqual(['id:100']);
+    expect(await keysFor(uResolvedOld11)).toEqual([]);
+
+    // 1. Old-0011 paused inbox-only -> 0012 -> re-enable -> only B green -> stays `warning`!
+    await callOwnerJson<MutationResult<ServiceConnection>>(
+      uPausedOld11,
+      '/integrations/connections',
+      'PUT',
+      {
+        operationId: crypto.randomUUID(),
+        provider: 'github',
+        name: 'GitHub',
+        baseUrl: 'https://api.github.com',
+        authMode: 'bearer',
+        config: { repos: ['yunyang/core'] },
+        enabled: true,
+        version: pausedVersion,
+      },
+    );
+    listRuns = [
+      { id: 501, workflow_id: 101, name: 'Docs', head_branch: 'main', status: 'completed', conclusion: 'success' },
+    ];
+    detail500Payload = {
+      id: 500,
+      workflow_id: 100,
+      name: 'CI',
+      head_branch: 'main',
+      status: 'completed',
+      conclusion: 'failure',
+    };
+    await callOwnerJson(uPausedOld11, '/integrations/connections/github/sync', 'POST', {});
+    expect(await getSeverity(uPausedOld11)).toBe('warning');
+    expect(await keysFor(uPausedOld11)).toEqual(['id:100']);
+
+    // 2. Detail 500 returns A green WITHOUT `id` and timestamp -> `legacy:run:500` retained, `warning`, `degraded`!
+    detail500Payload = {
+      workflow_id: 100,
+      name: 'CI',
+      head_branch: 'main',
+      status: 'completed',
+      conclusion: 'success',
+    };
+    const rNoId = await callOwnerJson<{ connection: ServiceConnection }>(
+      uNegNoId,
+      '/integrations/connections/github/sync',
+      'POST',
+      {},
+    );
+    expect(rNoId.connection.lastStatus).toBe('degraded');
+    expect(await getSeverity(uNegNoId)).toBe('warning');
+    expect(await keysFor(uNegNoId)).toEqual(['legacy:run:500']);
+
+    // 3. Detail 500 returns `feature` branch green -> `legacy:run:500` retained, `warning`, `degraded`!
+    detail500Payload = {
+      id: 500,
+      workflow_id: 100,
+      name: 'CI',
+      head_branch: 'feature',
+      status: 'completed',
+      conclusion: 'success',
+    };
+    const rBadBranch = await callOwnerJson<{ connection: ServiceConnection }>(
+      uNegBranchDetail,
+      '/integrations/connections/github/sync',
+      'POST',
+      {},
+    );
+    expect(rBadBranch.connection.lastStatus).toBe('degraded');
+    expect(await getSeverity(uNegBranchDetail)).toBe('warning');
+    expect(await keysFor(uNegBranchDetail)).toEqual(['legacy:run:500']);
+
+    // 4. List has run 500 on `feature` green, detail 500 has `main` failure -> skips list conflict, keeps `warning`!
+    listRuns = [
+      { id: 500, workflow_id: 100, name: 'CI', head_branch: 'feature', status: 'completed', conclusion: 'success' },
+      { id: 501, workflow_id: 101, name: 'Docs', head_branch: 'main', status: 'completed', conclusion: 'success' },
+    ];
+    detail500Payload = {
+      id: 500,
+      workflow_id: 100,
+      name: 'CI',
+      head_branch: 'main',
+      status: 'completed',
+      conclusion: 'failure',
+    };
+    await callOwnerJson(uNegBranchList, '/integrations/connections/github/sync', 'POST', {});
+    expect(await getSeverity(uNegBranchList)).toBe('warning');
+    expect(await keysFor(uNegBranchList)).toEqual(['id:100']);
+
+    // 5. Positive control: valid same-run (500) same-branch (`main`) rerun success -> `resolved`, `ok`, empty failures!
+    listRuns = [
+      { id: 501, workflow_id: 101, name: 'Docs', head_branch: 'main', status: 'completed', conclusion: 'success' },
+    ];
+    detail500Payload = {
+      id: 500,
+      workflow_id: 100,
+      name: 'CI',
+      head_branch: 'main',
+      status: 'completed',
+      conclusion: 'success',
+      updated_at: '2026-12-28T04:15:00.000Z',
+    };
+    const rValidRerun = await callOwnerJson<{ connection: ServiceConnection }>(
+      uPosRerun,
+      '/integrations/connections/github/sync',
+      'POST',
+      {},
+    );
+    expect(rValidRerun.connection.lastStatus).toBe('ok');
+    expect(await getSeverity(uPosRerun)).toBe('resolved');
+    expect(await keysFor(uPosRerun)).toEqual([]);
   });
 });

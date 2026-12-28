@@ -613,6 +613,7 @@ describe('VPS Node.js native LuyCA SPIFFE mTLS + local SQLite WAL host', () => {
       '0009_phase3_integrations.sql',
       '0010_sync_fences_and_archive_reason.sql',
       '0011_github_workflow_failures.sql',
+      '0012_backfill_legacy_github_ci_failures.sql',
     ]);
     const userRow = await adoptedDb
       .asD1()

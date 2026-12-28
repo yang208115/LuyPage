@@ -1178,6 +1178,7 @@ describe('Round 2 Review Regressions: Workload Pinning, TLS 1.3 4-Role Matrix, D
         '0009_phase3_integrations.sql',
         '0010_sync_fences_and_archive_reason.sql',
         '0011_github_workflow_failures.sql',
+        '0012_backfill_legacy_github_ci_failures.sql',
       ]);
       const connRow = reopen3.sqlite
         .prepare("SELECT instance_uid, sync_seq FROM service_connections WHERE id = 'conn-luyca'")
@@ -1552,7 +1553,10 @@ describe('Round 2 Review Regressions: Workload Pinning, TLS 1.3 4-Role Matrix, D
     const postDb = new SqliteD1Database(upgradeDbPath);
     try {
       const applied = postDb.applyMigrations(allMigrationsDir);
-      expect(applied).toEqual(['0011_github_workflow_failures.sql']);
+      expect(applied).toEqual([
+        '0011_github_workflow_failures.sql',
+        '0012_backfill_legacy_github_ci_failures.sql',
+      ]);
 
       const migratedCount = (
         postDb.sqlite
@@ -1809,6 +1813,329 @@ describe('Round 2 Review Regressions: Workload Pinning, TLS 1.3 4-Role Matrix, D
       expect(await readSeverity('u-up-6')).toBe('resolved');
     } finally {
       postDb.close();
+    }
+  });
+
+  it('Round-6 P1-#10: 0012 compensates databases that already recorded c5409a7 old-0011 (preserving 0011 history without overwriting confirmed or resurrecting resolved rows), and strictly verifies run id + head_branch across all 3 mapping negatives plus same-run same-branch rerun recovery', async () => {
+    const masterKey = randomBytes(32).toString('hex');
+    const allMigrationsDir = path.resolve('packages/persistence/migrations');
+    const old0011Dir = path.join(tmpDir, 'mig-c5409a7-old0011');
+    mkdirSync(old0011Dir, { recursive: true });
+    for (const f of [
+      '0001_core.sql',
+      '0002_jobs.sql',
+      '0003_homepage.sql',
+      '0004_homepage_layout.sql',
+      '0005_ai_settings.sql',
+      '0006_memos.sql',
+      '0007_workspaces_and_todos.sql',
+      '0008_integrations_and_inbox.sql',
+      '0009_phase3_integrations.sql',
+      '0010_sync_fences_and_archive_reason.sql',
+    ]) {
+      copyFileSync(path.join(allMigrationsDir, f), path.join(old0011Dir, f));
+    }
+    // Exact c5409a7 old `0011_github_workflow_failures.sql`: DDL only, NO backfill statements!
+    writeFileSync(
+      path.join(old0011Dir, '0011_github_workflow_failures.sql'),
+      `CREATE TABLE github_workflow_failures (
+  owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  repo_full_name TEXT NOT NULL,
+  branch TEXT NOT NULL,
+  workflow_key TEXT NOT NULL,
+  workflow_name TEXT NOT NULL,
+  failed_run_id INTEGER,
+  failed_at TEXT,
+  html_url TEXT,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (owner_id, repo_full_name, branch, workflow_key)
+);
+CREATE INDEX github_workflow_failures_repo
+  ON github_workflow_failures(owner_id, repo_full_name, branch);
+`,
+    );
+
+    const dbPath = path.join(tmpDir, 'c5409a7-to-0012-compensation.db');
+    const encGhCreds = await encryptCredentials({ bearerToken: 'ghp_round6_tok' }, masterKey);
+    const fetchedAt = '2026-12-28T03:00:00.000Z';
+
+    // Step 1: Seed pre-upgrade 0010 data (including paused inbox-only account, snapshot account,
+    // already-confirmed `id:100` account, and already-resolved inbox account) and apply OLD c5409a7 0011!
+    const seedOld = new SqliteD1Database(dbPath);
+    seedOld.applyMigrations(old0011Dir);
+
+    const seedAccounts = [
+      'u-old11-paused-inbox',
+      'u-old11-confirmed',
+      'u-old11-resolved',
+      'u-neg-detail-noid',
+      'u-neg-detail-branch',
+      'u-neg-list-branch',
+      'u-pos-rerun-detail',
+      'u-pos-rerun-list',
+    ];
+    const snapJson = JSON.stringify({
+      connectionId: 'conn-gh',
+      connectionName: 'GitHub',
+      browserUrl: 'https://github.com/yunyang',
+      fetchedAt,
+      subsetStates: { repos: 'complete' },
+      subsetFetchedAt: { repos: fetchedAt },
+      username: 'yunyang',
+      reviewRequestedPrs: [],
+      authoredPrs: [],
+      assignedIssues: [],
+      repos: [
+        {
+          fullName: 'yunyang/core',
+          htmlUrl: 'https://github.com/yunyang/core',
+          defaultBranch: 'main',
+          openIssuesCount: 0,
+          pushedAt: fetchedAt,
+          ciStatus: 'failure',
+          ciWorkflowName: 'CI',
+          ciUrl: 'https://github.com/yunyang/core/actions/runs/500',
+        },
+      ],
+    });
+
+    for (const uid of seedAccounts) {
+      seedOld.sqlite.prepare('INSERT INTO users (id, created_at) VALUES (?, ?)').run(uid, fetchedAt);
+      seedOld.sqlite
+        .prepare('INSERT INTO workspace_state (owner_id, data_revision) VALUES (?, 1)')
+        .run(uid);
+      const isPaused = uid === 'u-old11-paused-inbox';
+      seedOld.sqlite
+        .prepare(
+          `INSERT INTO service_connections (
+            owner_id, id, instance_uid, sync_seq, provider, name, base_url, browser_url, auth_mode,
+            config_json, encrypted_credentials, credential_flags_json, enabled, poll_interval_sec,
+            last_sync_at, last_status, created_at, updated_at, version
+          ) VALUES (?, 'conn-gh', 'inst-old11', 1, 'github', 'GitHub', 'https://api.github.com', 'https://github.com', 'bearer',
+            '{"repos":["yunyang/core"]}', ?, '{"bearerToken":true,"customHeader":false,"clientCert":false,"caCert":false}',
+            ?, 120, ?, 'ok', ?, ?, 1)`,
+        )
+        .run(uid, encGhCreds, isPaused ? 0 : 1, fetchedAt, fetchedAt, fetchedAt);
+
+      if (!isPaused) {
+        seedOld.sqlite
+          .prepare(
+            `INSERT INTO service_snapshots (owner_id, connection_id, provider, payload_json, fetched_at)
+             VALUES (?, 'conn-gh', 'github', ?, ?)`,
+          )
+          .run(uid, snapJson, fetchedAt);
+      }
+
+      const severity = uid === 'u-old11-resolved' ? 'resolved' : 'warning';
+      seedOld.sqlite
+        .prepare(
+          `INSERT INTO inbox_items (
+            owner_id, id, source, dedup_key, severity, title, summary, target_url, target_view,
+            first_seen_at, last_seen_at
+          ) VALUES (?, 'inb-1', 'github', 'github:ci_failed:yunyang/core', ?,
+            'GitHub Actions 构建失败：yunyang/core',
+            '默认分支 main 工作流 CI 最近一次已完成运行未通过',
+            'https://github.com/yunyang/core/actions/runs/500',
+            'hub-dev', ?, ?)`,
+        )
+        .run(uid, severity, fetchedAt, fetchedAt);
+    }
+
+    // Account `u-old11-confirmed` ALREADY confirmed `id:100` on 0011 -> 0012 MUST NOT add `legacy:run:500`!
+    seedOld.sqlite
+      .prepare(
+        `INSERT INTO github_workflow_failures (
+          owner_id, repo_full_name, branch, workflow_key, workflow_name, failed_run_id, failed_at, html_url, updated_at
+        ) VALUES ('u-old11-confirmed', 'yunyang/core', 'main', 'id:100', 'CI', 500, NULL, 'https://github.com/yunyang/core/actions/runs/500', ?)`,
+      )
+      .run(fetchedAt);
+
+    // Verify `u-old11-paused-inbox` currently has 0 rows in `github_workflow_failures` AND `0011` IS recorded!
+    const oldRecorded = seedOld.sqlite
+      .prepare("SELECT name FROM _luypage_migrations WHERE name = '0011_github_workflow_failures.sql'")
+      .get();
+    expect(oldRecorded).toBeDefined();
+    const beforePausedFailures = seedOld.sqlite
+      .prepare("SELECT workflow_key FROM github_workflow_failures WHERE owner_id = 'u-old11-paused-inbox'")
+      .all();
+    expect(beforePausedFailures).toEqual([]);
+    seedOld.close();
+
+    // Step 2: Reopen with full migrations directory (0001..0012) preserving `_luypage_migrations` history!
+    const upgradedDb = new SqliteD1Database(dbPath);
+    try {
+      const newlyApplied = upgradedDb.applyMigrations(allMigrationsDir);
+      expect(newlyApplied).toEqual(['0012_backfill_legacy_github_ci_failures.sql']);
+      // Re-running again is a strict idempotent no-op
+      expect(upgradedDb.applyMigrations(allMigrationsDir)).toEqual([]);
+
+      const keysFor = (uid: string) =>
+        (
+          upgradedDb.sqlite
+            .prepare(
+              'SELECT workflow_key FROM github_workflow_failures WHERE owner_id = ? ORDER BY workflow_key ASC',
+            )
+            .all(uid) as { workflow_key: string }[]
+        ).map(r => r.workflow_key);
+
+      // 1) Paused inbox-only account on old-0011 got `legacy:run:500` backfilled by `0012`!
+      expect(keysFor('u-old11-paused-inbox')).toEqual(['legacy:run:500']);
+      // 2) Confirmed `id:100` account was NOT overwritten or duplicated!
+      expect(keysFor('u-old11-confirmed')).toEqual(['id:100']);
+      // 3) Resolved account was NOT resurrected even though `service_snapshots` still had `failure`!
+      expect(keysFor('u-old11-resolved')).toEqual([]);
+
+      const d1 = upgradedDb.asD1();
+      let listRuns: Record<string, unknown>[] = [];
+      let detail500Payload: Record<string, unknown> | null = null;
+
+      const transport: ConnectorTransport = async req => {
+        if (req.url === 'https://api.github.com/user') {
+          return { status: 200, ok: true, text: '{"login":"yunyang"}' };
+        }
+        if (req.url.includes('/search/issues')) {
+          return { status: 200, ok: true, text: '{"total_count":0,"items":[]}' };
+        }
+        if (req.url === 'https://api.github.com/repos/yunyang/core') {
+          return { status: 200, ok: true, text: '{"full_name":"yunyang/core","default_branch":"main"}' };
+        }
+        if (req.url === 'https://api.github.com/repos/yunyang/core/actions/runs/500') {
+          if (!detail500Payload) {
+            return { status: 404, ok: false, text: '{"message":"Not Found"}' };
+          }
+          return { status: 200, ok: true, text: JSON.stringify(detail500Payload) };
+        }
+        if (req.url.startsWith('https://api.github.com/repos/yunyang/core/actions/runs?')) {
+          return { status: 200, ok: true, text: JSON.stringify({ workflow_runs: listRuns }) };
+        }
+        return { status: 404, ok: false, text: '{}' };
+      };
+
+      const readSeverity = async (uid: string) => {
+        const page = await listInbox(d1, uid, { filter: 'all' });
+        return page.items.find(i => i.dedupKey === 'github:ci_failed:yunyang/core')?.severity;
+      };
+
+      // Negative 1 (Old-0011 paused inbox-only -> 0012 -> re-enable -> only B succeeds -> stays `warning`!)
+      await saveServiceConnection(
+        d1,
+        'u-old11-paused-inbox',
+        {
+          operationId: crypto.randomUUID(),
+          provider: 'github',
+          name: 'GitHub',
+          baseUrl: 'https://api.github.com',
+          authMode: 'bearer',
+          config: { repos: ['yunyang/core'] },
+          enabled: true,
+          pollIntervalSec: 120,
+          version: 1,
+        },
+        masterKey,
+      );
+      listRuns = [
+        { id: 501, workflow_id: 101, name: 'Docs', head_branch: 'main', status: 'completed', conclusion: 'success' },
+      ];
+      detail500Payload = {
+        id: 500,
+        workflow_id: 100,
+        name: 'CI',
+        head_branch: 'main',
+        status: 'completed',
+        conclusion: 'failure',
+      };
+      await syncServiceConnection(d1, 'u-old11-paused-inbox', 'github', masterKey, transport);
+      expect(await readSeverity('u-old11-paused-inbox')).toBe('warning');
+      expect(keysFor('u-old11-paused-inbox')).toEqual(['id:100']);
+
+      // Negative 2: List has only B green; detail 500 returns A green WITHOUT `id` and timestamp
+      // -> retains `legacy:run:500`, `warning`, `degraded`, `partial`!
+      detail500Payload = {
+        workflow_id: 100,
+        name: 'CI',
+        head_branch: 'main',
+        status: 'completed',
+        conclusion: 'success',
+      };
+      const neg2 = await syncServiceConnection(d1, 'u-neg-detail-noid', 'github', masterKey, transport);
+      expect(neg2.connection.lastStatus).toBe('degraded');
+      expect(neg2.github?.subsetStates?.repos).toBe('partial');
+      expect(await readSeverity('u-neg-detail-noid')).toBe('warning');
+      expect(keysFor('u-neg-detail-noid')).toEqual(['legacy:run:500']);
+
+      // Negative 3: List has only B green; detail 500 has `id: 500` on `feature` branch & green
+      // -> retains `legacy:run:500`, `warning`, `degraded`, `partial`!
+      detail500Payload = {
+        id: 500,
+        workflow_id: 100,
+        name: 'CI',
+        head_branch: 'feature',
+        status: 'completed',
+        conclusion: 'success',
+      };
+      const neg3 = await syncServiceConnection(d1, 'u-neg-detail-branch', 'github', masterKey, transport);
+      expect(neg3.connection.lastStatus).toBe('degraded');
+      expect(neg3.github?.subsetStates?.repos).toBe('partial');
+      expect(await readSeverity('u-neg-detail-branch')).toBe('warning');
+      expect(keysFor('u-neg-detail-branch')).toEqual(['legacy:run:500']);
+
+      // Negative 4: List contains run 500 on `feature` branch & green alongside B green on `main`,
+      // while detail 500 reports `main` branch `failure` -> skips conflicting list item, queries detail, keeps `warning`!
+      listRuns = [
+        { id: 500, workflow_id: 100, name: 'CI', head_branch: 'feature', status: 'completed', conclusion: 'success' },
+        { id: 501, workflow_id: 101, name: 'Docs', head_branch: 'main', status: 'completed', conclusion: 'success' },
+      ];
+      detail500Payload = {
+        id: 500,
+        workflow_id: 100,
+        name: 'CI',
+        head_branch: 'main',
+        status: 'completed',
+        conclusion: 'failure',
+      };
+      await syncServiceConnection(d1, 'u-neg-list-branch', 'github', masterKey, transport);
+      expect(await readSeverity('u-neg-list-branch')).toBe('warning');
+      expect(keysFor('u-neg-list-branch')).toEqual(['id:100']);
+
+      // Positive Control A: Valid same-run (500) same-branch (`main`) in-place rerun success via detail (off-page) -> `resolved`!
+      listRuns = [
+        { id: 501, workflow_id: 101, name: 'Docs', head_branch: 'main', status: 'completed', conclusion: 'success' },
+      ];
+      detail500Payload = {
+        id: 500,
+        workflow_id: 100,
+        name: 'CI',
+        head_branch: 'main',
+        status: 'completed',
+        conclusion: 'success',
+        updated_at: '2026-12-28T04:00:00.000Z',
+      };
+      const posDetail = await syncServiceConnection(d1, 'u-pos-rerun-detail', 'github', masterKey, transport);
+      expect(posDetail.connection.lastStatus).toBe('ok');
+      expect(posDetail.github?.subsetStates?.repos).toBe('complete');
+      expect(await readSeverity('u-pos-rerun-detail')).toBe('resolved');
+      expect(keysFor('u-pos-rerun-detail')).toEqual([]);
+
+      // Positive Control B: Valid same-run (500) same-branch (`main`) in-place rerun success in list -> `resolved`!
+      listRuns = [
+        {
+          id: 500,
+          workflow_id: 100,
+          name: 'CI',
+          head_branch: 'main',
+          status: 'completed',
+          conclusion: 'success',
+          updated_at: '2026-12-28T04:00:00.000Z',
+        },
+      ];
+      detail500Payload = null;
+      const posList = await syncServiceConnection(d1, 'u-pos-rerun-list', 'github', masterKey, transport);
+      expect(posList.connection.lastStatus).toBe('ok');
+      expect(posList.github?.subsetStates?.repos).toBe('complete');
+      expect(await readSeverity('u-pos-rerun-list')).toBe('resolved');
+      expect(keysFor('u-pos-rerun-list')).toEqual([]);
+    } finally {
+      upgradedDb.close();
     }
   });
 });

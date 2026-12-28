@@ -32,18 +32,18 @@ INSERT OR IGNORE INTO github_workflow_failures (
   updated_at
 )
 SELECT
-  owner_id,
-  repo_full_name,
-  branch,
+  cand.owner_id,
+  cand.repo_full_name,
+  cand.branch,
   CASE
-    WHEN failed_run_id IS NOT NULL THEN 'legacy:run:' || CAST(failed_run_id AS TEXT)
-    ELSE 'legacy:unmapped:' || workflow_name
+    WHEN cand.failed_run_id IS NOT NULL THEN 'legacy:run:' || CAST(cand.failed_run_id AS TEXT)
+    ELSE 'legacy:unmapped:' || cand.workflow_name
   END AS workflow_key,
-  workflow_name,
-  failed_run_id,
+  cand.workflow_name,
+  cand.failed_run_id,
   NULL AS failed_at,
-  html_url,
-  updated_at
+  cand.html_url,
+  cand.updated_at
 FROM (
   SELECT
     s.owner_id AS owner_id,
@@ -88,7 +88,19 @@ FROM (
     AND typeof(json_extract(r.value, '$.fullName')) = 'text'
     AND length(trim(json_extract(r.value, '$.fullName'))) > 0
     AND EXISTS (SELECT 1 FROM users u WHERE u.id = s.owner_id)
-);
+) AS cand
+WHERE NOT EXISTS (
+    SELECT 1 FROM github_workflow_failures g
+    WHERE g.owner_id = cand.owner_id
+      AND g.repo_full_name = cand.repo_full_name
+  )
+  AND NOT EXISTS (
+    SELECT 1 FROM inbox_items i
+    WHERE i.owner_id = cand.owner_id
+      AND i.source = 'github'
+      AND i.dedup_key = 'github:ci_failed:' || cand.repo_full_name
+      AND i.severity = 'resolved'
+  );
 
 -- Also backfill any active unresolved `github:ci_failed:<repo>` inbox alerts whose snapshot
 -- was already absent prior to migration (e.g. a connection paused on 0010 before upgrading).

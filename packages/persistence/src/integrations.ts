@@ -1035,6 +1035,13 @@ export async function saveServiceConnection(
                 SELECT 1 FROM github_workflow_failures g
                 WHERE g.owner_id = cand.owner_id
                   AND g.repo_full_name = cand.repo_full_name
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM inbox_items i
+                WHERE i.owner_id = cand.owner_id
+                  AND i.source = 'github'
+                  AND i.dedup_key = 'github:ci_failed:' || cand.repo_full_name
+                  AND i.severity = 'resolved'
               )`,
               ownerId,
               id,
@@ -3505,10 +3512,12 @@ async function pullGithubSnapshot(
         }
 
         const workflowRuns = runsObj.workflow_runs as RawGithubWorkflowRun[];
+        const extraVerifiedBranchRuns: RawGithubWorkflowRun[] = [];
 
-        // Confirm workflow_id for any pre-0011 `legacy:*` failures via matching run ID in `workflowRuns`
-        // or trusted upstream `GET /repos/{fullName}/actions/runs/{run_id}`. Never guess by display name!
-        let confirmedLegacyInPlaceRecovery = false;
+        // Confirm workflow_id for any pre-0011 `legacy:*` failures via matching concrete run `id` AND `head_branch`
+        // in `workflowRuns` (skipping conflicting branch items to query detail) or trusted upstream
+        // `GET /repos/{fullName}/actions/runs/{run_id}`. Never accept omitted `id`, never accept mismatched branch,
+        // never bypass standard recovery ordering checks, and never guess by display name!
         for (const [legacyKey, legacyEntry] of [...unrecovered.entries()]) {
           if (!legacyKey.startsWith('legacy:')) continue;
 
@@ -3517,7 +3526,10 @@ async function pullGithubSnapshot(
             const inList = workflowRuns.find(
               r =>
                 typeof r.id === 'number' &&
+                Number.isFinite(r.id) &&
                 r.id === legacyEntry.failed_run_id &&
+                typeof r.head_branch === 'string' &&
+                r.head_branch.trim() === legacyEntry.branch &&
                 typeof r.workflow_id === 'number' &&
                 Number.isFinite(r.workflow_id),
             );
@@ -3535,7 +3547,11 @@ async function pullGithubSnapshot(
                 if (
                   detailObj &&
                   !Array.isArray(detailObj.workflow_runs) &&
-                  (detailObj.id === undefined || detailObj.id === legacyEntry.failed_run_id) &&
+                  typeof detailObj.id === 'number' &&
+                  Number.isFinite(detailObj.id) &&
+                  detailObj.id === legacyEntry.failed_run_id &&
+                  typeof detailObj.head_branch === 'string' &&
+                  detailObj.head_branch.trim() === legacyEntry.branch &&
                   typeof detailObj.workflow_id === 'number' &&
                   Number.isFinite(detailObj.workflow_id)
                 ) {
@@ -3549,49 +3565,65 @@ async function pullGithubSnapshot(
             const canonicalKey = `id:${matchedRun.workflow_id}`;
             unrecovered.delete(legacyKey);
 
-            if (matchedRun.status === 'completed' && matchedRun.conclusion === 'success') {
-              confirmedLegacyInPlaceRecovery = true;
-            } else {
-              const resolvedName =
-                typeof matchedRun.name === 'string' && matchedRun.name.trim().length > 0
-                  ? matchedRun.name.trim()
-                  : legacyEntry.workflow_name;
-              const resolvedTs =
-                extractGithubRunTimestamp(matchedRun).iso ?? legacyEntry.failed_at;
-              const resolvedUrl =
-                typeof matchedRun.html_url === 'string' && matchedRun.html_url.trim().length > 0
-                  ? matchedRun.html_url
-                  : legacyEntry.html_url;
-              const existingCanonical = unrecovered.get(canonicalKey);
-              if (
-                !existingCanonical ||
-                (existingCanonical.failed_run_id !== null &&
-                  legacyEntry.failed_run_id !== null &&
-                  legacyEntry.failed_run_id > existingCanonical.failed_run_id)
-              ) {
-                unrecovered.set(canonicalKey, {
-                  repo_full_name: repo.fullName,
-                  branch: repo.defaultBranch,
-                  workflow_key: canonicalKey,
-                  workflow_name: resolvedName,
-                  failed_run_id: legacyEntry.failed_run_id,
-                  failed_at: resolvedTs,
-                  html_url: resolvedUrl,
-                });
-              }
+            const resolvedName =
+              typeof matchedRun.name === 'string' && matchedRun.name.trim().length > 0
+                ? matchedRun.name.trim()
+                : legacyEntry.workflow_name;
+            const isMatchedRunFailure =
+              matchedRun.status === 'completed' &&
+              typeof matchedRun.conclusion === 'string' &&
+              FAILING_CONCLUSIONS.has(matchedRun.conclusion);
+            const resolvedFailedAt = isMatchedRunFailure
+              ? (extractGithubRunTimestamp(matchedRun).iso ?? legacyEntry.failed_at)
+              : legacyEntry.failed_at;
+            const resolvedUrl =
+              typeof matchedRun.html_url === 'string' && matchedRun.html_url.trim().length > 0
+                ? matchedRun.html_url
+                : legacyEntry.html_url;
+            const existingCanonical = unrecovered.get(canonicalKey);
+            if (
+              !existingCanonical ||
+              (existingCanonical.failed_run_id !== null &&
+                legacyEntry.failed_run_id !== null &&
+                legacyEntry.failed_run_id > existingCanonical.failed_run_id)
+            ) {
+              unrecovered.set(canonicalKey, {
+                repo_full_name: repo.fullName,
+                branch: repo.defaultBranch,
+                workflow_key: canonicalKey,
+                workflow_name: resolvedName,
+                failed_run_id: legacyEntry.failed_run_id,
+                failed_at: resolvedFailedAt,
+                html_url: resolvedUrl,
+              });
             }
+
+            extraVerifiedBranchRuns.push(matchedRun);
           } else {
             allRepoActionsHealthy = false;
             failedSubsets.push(
               `actions(${repo.fullName}) 旧版失败记录 ${legacyEntry.workflow_name}${
                 legacyEntry.failed_run_id !== null ? `#${legacyEntry.failed_run_id}` : ''
-              } 暂无法从上游确认 workflow_id`,
+              } 暂无法从上游确认一致的编号、分支与 workflow_id`,
             );
           }
         }
 
-        // Strictly accept ONLY runs whose `head_branch` explicitly matches `repo.defaultBranch`
-        const branchRuns = workflowRuns.filter(run => run.head_branch === repo.defaultBranch);
+        // Strictly accept ONLY runs whose `head_branch` explicitly matches `repo.defaultBranch`,
+        // merging any verified off-page detail runs without duplicating by run `id`.
+        const branchRuns = workflowRuns.filter(
+          run =>
+            typeof run.head_branch === 'string' && run.head_branch.trim() === repo.defaultBranch,
+        );
+        for (const extra of extraVerifiedBranchRuns) {
+          if (
+            typeof extra.head_branch === 'string' &&
+            extra.head_branch.trim() === repo.defaultBranch &&
+            !branchRuns.some(r => typeof r.id === 'number' && r.id === extra.id)
+          ) {
+            branchRuns.push(extra);
+          }
+        }
 
         interface AnnotatedRun {
           run: RawGithubWorkflowRun;
@@ -3735,12 +3767,10 @@ async function pullGithubSnapshot(
             prevRepo?.ciUrl ??
             ciUrl;
           authoritativeExactSignalKeys.push(`github:ci_failed:${repo.fullName}`);
-        } else if (passingWfs.length > 0 || confirmedLegacyInPlaceRecovery) {
-          const primaryPass = passingWfs[0];
-          if (primaryPass) {
-            ciWorkflowName = primaryPass.name;
-            ciUrl = primaryPass.decisiveUrl ?? ciUrl;
-          }
+        } else if (passingWfs.length > 0) {
+          const primaryPass = passingWfs[0]!;
+          ciWorkflowName = primaryPass.name;
+          ciUrl = primaryPass.decisiveUrl ?? ciUrl;
           ciStatus = anyInProgress ? 'in_progress' : 'success';
           authoritativeExactSignalKeys.push(`github:ci_failed:${repo.fullName}`);
         } else if (anyInProgress) {
