@@ -1,0 +1,54 @@
+services:
+  luypage:
+    image: luypage:latest
+    container_name: luypage
+    restart: unless-stopped
+    ports:
+      - "${LUYPAGE_HOST_PORT:-5890}:5890"
+    volumes:
+      - ./data:/data
+      - ./certs/server.crt:/certs/server.crt:ro
+      - ./certs/server.key:/certs/server.key:ro
+      - ./certs/luy-identity-ca.pem:/certs/luy-identity-ca.pem:ro
+      - ./certs/luy-tls-root-ca.crt:/certs/luy-tls-root-ca.crt:ro
+      - ./certs/workload.crt:/certs/workload.crt:ro
+      - ./certs/workload.key:/certs/workload.key:ro
+    extra_hosts:
+      - "ca.int.lyuy.top:192.168.123.2"
+    environment:
+      NODE_ENV: production
+      LUYPAGE_AUTH_MODE: mtls
+      LUYPAGE_HOST: 0.0.0.0
+      LUYPAGE_PORT: "5890"
+      LUYPAGE_DATA_DIR: /data
+      LUYPAGE_DB_PATH: /data/luypage.db
+      LUYPAGE_OWNER_NAME: ${LUYPAGE_OWNER_NAME:-运阳}
+      APP_ORIGIN: ${APP_ORIGIN:?APP_ORIGIN is required}
+      LUYPAGE_MASTER_KEY: ${LUYPAGE_MASTER_KEY:?LUYPAGE_MASTER_KEY is required}
+      LUYPAGE_PREVIOUS_MASTER_KEY: ${LUYPAGE_PREVIOUS_MASTER_KEY:-}
+      LUYPAGE_DIRECT_CONNECT_ORIGINS: ${LUYPAGE_DIRECT_CONNECT_ORIGINS:-https://ca.int.lyuy.top,https://8.138.213.8:5896,https://100.64.0.7:5896}
+      LUYPAGE_ALLOWED_PRIVATE_HOSTS: ${LUYPAGE_ALLOWED_PRIVATE_HOSTS:-ca.int.lyuy.top,192.168.123.2,8.138.213.8,100.64.0.7,127.0.0.1}
+      LUYPAGE_TLS_CERT_PATH: /certs/server.crt
+      LUYPAGE_TLS_KEY_PATH: /certs/server.key
+      LUYPAGE_IDENTITY_CA_PATH: /certs/luy-identity-ca.pem
+      LUYPAGE_WORKLOAD_IDENTITY_ID: ${LUYPAGE_WORKLOAD_IDENTITY_ID:?LUYPAGE_WORKLOAD_IDENTITY_ID is required}
+      LUYPAGE_WORKLOAD_CERT_PATH: /certs/workload.crt
+      LUYPAGE_WORKLOAD_KEY_PATH: /certs/workload.key
+      LUYPAGE_WORKLOAD_CA_PATH: /certs/luy-tls-root-ca.crt
+      LUYCA_TRUST_DOMAIN: ${LUYCA_TRUST_DOMAIN:-luyca.internal}
+      LUYCA_REVOCATION_PUBKEY: ${LUYCA_REVOCATION_PUBKEY:?LUYCA_REVOCATION_PUBKEY is required}
+      LUYCA_WEBHOOK_TOKEN: ${LUYCA_WEBHOOK_TOKEN:?LUYCA_WEBHOOK_TOKEN is required}
+      LUYCA_REVOCATIONS_URL: ${LUYCA_REVOCATIONS_URL:-https://ca.int.lyuy.top/api/v1/public/revocations}
+      LUYCA_TLS_ROOT_CA_PATH: /certs/luy-tls-root-ca.crt
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "const https=require('node:https');const req=https.get('https://127.0.0.1:5890/api/health',{rejectUnauthorized:false},res=>{let b='';res.on('data',c=>b+=c);res.on('end',()=>{try{process.exit(res.statusCode===200&&JSON.parse(b).ok===true?0:1)}catch{process.exit(1)}});});req.on('error',()=>process.exit(1));req.setTimeout(4000,()=>process.exit(1));",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s

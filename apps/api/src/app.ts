@@ -32,7 +32,12 @@ export function createApp(auth: MiddlewareHandler<AppEnv>, options?: CreateAppOp
   app.use('/api/*', (c, next) => bodyLimit({ maxSize: c.req.path === '/api/imports' ? MAX_TRANSFER_BYTES + 1024 : 1_048_576, onError: () => { throw new AppError('PAYLOAD_TOO_LARGE', '请求超过大小限制，请减少本次操作数量。', 413); } })(c, next));
   app.use('/api/*', async (c, next) => {
     if (!['GET', 'HEAD', 'OPTIONS'].includes(c.req.method)) {
-      if (!c.env.APP_ORIGIN || c.req.header('Origin') !== c.env.APP_ORIGIN) throw new AppError('ORIGIN_FORBIDDEN', '请求来源不受信任，请从应用页面重试。', 403);
+      const allowedOrigins = (c.env.APP_ORIGIN ?? '')
+        .split(',')
+        .map(s => s.trim())
+        .filter(Boolean);
+      const reqOrigin = c.req.header('Origin');
+      if (allowedOrigins.length === 0 || !reqOrigin || !allowedOrigins.includes(reqOrigin)) throw new AppError('ORIGIN_FORBIDDEN', '请求来源不受信任，请从应用页面重试。', 403);
       if (c.req.header('Sec-Fetch-Site') === 'cross-site') throw new AppError('ORIGIN_FORBIDDEN', '不允许跨站请求。', 403);
       if (c.req.header('Content-Type')?.split(';')[0]?.trim().toLowerCase() !== 'application/json') throw new AppError('JSON_REQUIRED', '请使用 JSON 请求。', 415);
     }
