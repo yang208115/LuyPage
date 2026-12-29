@@ -7,6 +7,7 @@ dist/
 !.env.vps.example
 !.dev.vars.example
 /data/
+*.db.icons*
 /certs/
 playwright-report/
 test-results/

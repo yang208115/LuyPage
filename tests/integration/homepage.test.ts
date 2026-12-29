@@ -28,6 +28,17 @@ async function add(ownerId: string, groupId: string | null, index: number) {
 const saveInput = (revision: number, preferences: HomepagePreferences = { ...DEFAULT_HOMEPAGE_PREFERENCES, wallpaperId: 'blue-lake' }) => ({ operationId: crypto.randomUUID(), baseRevision: revision, preferences });
 
 describe('homepage D1 API', () => {
+  it('stores the start wallpaper separately and preserves it when older clients save', async () => {
+    const user = await owner();
+    const start = { ...DEFAULT_HOMEPAGE_PREFERENCES, startWallpaperId: 'night-forest' as const };
+    await json(user, '/homepage/preferences', 'PUT', saveInput(0, start));
+    await json(user, '/homepage/preferences', 'PUT', saveInput(1));
+    const home = await json<Homepage>(user, '/homepage');
+    expect(home.preferences).toMatchObject({ startWallpaperId: 'night-forest', wallpaperId: 'blue-lake' });
+    const invalid = { ...saveInput(2), preferences: { ...start, startWallpaperId: 'https://example.org/wall.jpg' } };
+    expect((await request(user, '/homepage/preferences', 'PUT', invalid)).status).toBe(422);
+  });
+
   it('returns ordered bounded folder previews and excludes trash and private notes', async () => {
     const user = await owner();
     const group = (await json<MutationResult<{ id: string }>>(user, '/groups', 'POST', { operationId: crypto.randomUUID(), name: '书房' })).data;

@@ -9,6 +9,7 @@ export interface Session {
   logoutUrl: string;
   authMode?: 'local' | 'cloudflare-access' | 'mtls';
   spiffeId?: string;
+  certificateName?: string;
   role?: string;
 }
 export interface IconChoice { type: 'auto' | 'builtin'; key: string | null }
@@ -18,6 +19,7 @@ export const DEFAULT_SHORTCUT_ICON_SIZE = 62;
 export const MIN_SHORTCUT_ICON_SIZE = 40;
 export const MAX_SHORTCUT_ICON_SIZE = 128;
 export interface HomepagePreferences {
+  startWallpaperId?: typeof WALLPAPER_IDS[number];
   wallpaperId: typeof WALLPAPER_IDS[number];
   searchProvider: typeof SEARCH_PROVIDERS[number];
   showClock: boolean;

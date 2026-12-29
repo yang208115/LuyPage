@@ -337,7 +337,21 @@ describe('VPS Node.js native LuyCA SPIFFE mTLS + local SQLite WAL host', () => {
       client: pki.adminClient,
     });
     expect(adminSession.status).toBe(200);
-    expect(adminSession.json.role).toBe('admin');
+    expect(adminSession.json).toMatchObject({
+      role: 'admin',
+      spiffeId: 'spiffe://luyca.internal/admin/id_01arz3ndektsv4rrffq69g5fav',
+      certificateName: 'admin-client',
+    });
+    const phoneSession = await mtlsFetch(running.port, pki.caPem, origin, {
+      path: '/api/session',
+      client: pki.personalPhone,
+    });
+    expect(phoneSession.json).toMatchObject({
+      user: adminSession.json.user,
+      role: 'personal',
+      spiffeId: 'spiffe://luyca.internal/personal/id_01arz3ndektsv4rrffq69g5fbw',
+      certificateName: 'personal-phone',
+    });
 
     // P0-01: Uploading an admin or personal mTLS certificate into server-side service_connections MUST be rejected (422)!
     const rejectAdminPem = await mtlsFetch(running.port, pki.caPem, origin, {
@@ -614,6 +628,7 @@ describe('VPS Node.js native LuyCA SPIFFE mTLS + local SQLite WAL host', () => {
       '0010_sync_fences_and_archive_reason.sql',
       '0011_github_workflow_failures.sql',
       '0012_backfill_legacy_github_ci_failures.sql',
+      '0013_sub2api.sql',
     ]);
     const userRow = await adoptedDb
       .asD1()

@@ -6,7 +6,7 @@ import { AppError, MAX_TRANSFER_BYTES, type Session } from '@luypage/contracts';
 import type { AppEnv } from './context';
 import { registerRoutes } from './routes';
 import { registerTransferRoutes } from './transfers';
-import { registerIconRoutes } from './icons';
+import { registerIconRoutes, type IconCache, type IconRegion } from './icons';
 import { registerWeatherRoutes } from './weather';
 import { registerAiRoutes } from './ai';
 import { registerMemoRoutes } from './memos';
@@ -15,6 +15,8 @@ import { registerWorkspaceRoutes } from './workspaces';
 import { registerIntegrationRoutes } from './integrations';
 
 export interface CreateAppOptions {
+  iconRegion?: IconRegion;
+  iconCache?: IconCache;
   registerPublicRoutes?: (app: Hono<AppEnv>) => void;
 }
 
@@ -29,7 +31,10 @@ export function createApp(auth: MiddlewareHandler<AppEnv>, options?: CreateAppOp
   });
   options?.registerPublicRoutes?.(app);
   app.use('/api/*', auth);
-  app.use('/api/*', (c, next) => bodyLimit({ maxSize: c.req.path === '/api/imports' ? MAX_TRANSFER_BYTES + 1024 : 1_048_576, onError: () => { throw new AppError('PAYLOAD_TOO_LARGE', '请求超过大小限制，请减少本次操作数量。', 413); } })(c, next));
+  app.use('/api/*', (c, next) => bodyLimit({
+    maxSize: ['/api/imports', '/api/icon-cache/seed'].includes(c.req.path) ? MAX_TRANSFER_BYTES + 1024 : 1_048_576,
+    onError: () => { throw new AppError('PAYLOAD_TOO_LARGE', '请求超过大小限制，请减少本次操作数量。', 413); },
+  })(c, next));
   app.use('/api/*', async (c, next) => {
     if (!['GET', 'HEAD', 'OPTIONS'].includes(c.req.method)) {
       const allowedOrigins = (c.env.APP_ORIGIN ?? '')
@@ -46,6 +51,7 @@ export function createApp(auth: MiddlewareHandler<AppEnv>, options?: CreateAppOp
   app.get('/api/session', c => {
     const authMode = c.get('authMode');
     const spiffeId = c.get('spiffeId');
+    const certificateName = c.get('certificateName');
     const role = c.get('role');
     return c.json({
       user: { id: c.get('ownerId'), displayName: c.get('displayName') },
@@ -54,11 +60,12 @@ export function createApp(auth: MiddlewareHandler<AppEnv>, options?: CreateAppOp
       logoutUrl: c.get('isLocal') || authMode === 'mtls' ? '/' : '/cdn-cgi/access/logout',
       ...(authMode ? { authMode } : {}),
       ...(spiffeId ? { spiffeId } : {}),
+      ...(certificateName ? { certificateName } : {}),
       ...(role ? { role } : {}),
     } satisfies Session);
   });
   registerRoutes(app);
-  registerIconRoutes(app);
+  registerIconRoutes(app, options?.iconRegion, options?.iconCache);
   registerWeatherRoutes(app);
   registerAiRoutes(app);
   registerMemoRoutes(app);

@@ -355,7 +355,7 @@ export function CommandPalette({
           type="text"
           value={query}
           onChange={event => setQuery(event.target.value)}
-          placeholder="搜索空间、节点、证书、收藏…（> 命令 · @ 基础设施 · # 分组 · m: 笔记 · t: 待办）"
+          placeholder="搜索收藏、节点、证书…（> 命令 · @ 基础设施 · # 分组 · m: 笔记 · t: 待办）"
           aria-label="命令面板搜索"
           className="h-7 min-w-0 flex-1 bg-transparent text-base text-foreground placeholder:text-muted-foreground focus:outline-none"
         />

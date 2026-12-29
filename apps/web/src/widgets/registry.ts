@@ -163,8 +163,8 @@ export const WIDGET_CATALOG: readonly WidgetCatalogEntry[] = [
   {
     type: 'github.activity',
     category: '研发与 AI',
-    title: 'GitHub 研发动态',
-    description: '聚合待我审查的 PR、名下活跃 Issue 与重点仓库 GitHub Actions 构建状态',
+    title: 'GitHub 收件箱',
+    description: '查看 GitHub 未读通知与可选的仓库 CI 告警',
     icon: GitPullRequest,
     singleton: true,
   },
@@ -223,7 +223,7 @@ export const WORKSPACE_TEMPLATE_OPTIONS: readonly {
     value: 'dev',
     name: '开发',
     icon: 'code',
-    description: 'GitHub 研发动态与 CI、开发任务清单、技术草稿备忘与常用研发站点',
+    description: 'GitHub 收件箱与 CI、开发任务清单、技术草稿备忘与常用研发站点',
   },
   {
     value: 'ai',

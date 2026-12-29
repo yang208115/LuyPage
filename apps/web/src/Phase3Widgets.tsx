@@ -205,18 +205,18 @@ export function GithubActivityCard({
     : 0;
 
   return (
-    <section className="home-memo home-tile glass-surface flex flex-col" aria-label="GitHub 研发动态">
+    <section className="home-memo home-tile glass-surface flex flex-col" aria-label="GitHub 收件箱">
       <header>
         <div className="home-memo-title">
           <GitPullRequest
             size={15}
             className={cn('shrink-0', failedCiCount > 0 ? 'text-rose-500' : 'text-indigo-500')}
           />
-          <h2>GitHub 研发动态</h2>
+          <h2>GitHub 收件箱</h2>
           {snapshot && <span className="home-memo-count">@{snapshot.username}</span>}
         </div>
         <button type="button" disabled={editing} onClick={onOpenHub}>
-          研发台
+          打开
           <ArrowUpRight size={14} />
         </button>
       </header>
@@ -224,10 +224,15 @@ export function GithubActivityCard({
       {!snapshot ? (
         <UnconfiguredServiceCardState
           title="GitHub"
-          description="接入 GitHub PAT，聚合待审 PR、名下 Issue 与重点仓库 Actions CI 状态"
+          description="使用经典令牌同步未读通知，可选监控仓库 CI"
           editing={editing}
           onConfigure={onConfigure}
         />
+      ) : snapshot.notifications ? (
+        <div className="grid gap-2 text-xs">
+          <strong>{snapshot.subsetStates?.notifications === 'failed' ? '通知同步失败' : snapshot.notifications.length + ' 条未读'}</strong>
+          {snapshot.notifications.slice(0,3).map(n=><button key={n.id} disabled={editing} className="truncate text-left" onClick={onOpenHub}>{n.repository} · {n.title}</button>)}
+        </div>
       ) : (
         <div className="flex min-h-0 flex-1 flex-col justify-between gap-2.5">
           <div className="grid grid-cols-3 gap-2">
@@ -325,10 +330,12 @@ export function GithubActivityCard({
 }
 
 export function CloudflareOverviewCard({
+  onOpenHub,
   snapshot,
   editing,
   onConfigure,
 }: {
+  onOpenHub: () => void;
   snapshot: CloudflareSnapshot | null;
   editing: boolean;
   onConfigure: () => void;
@@ -340,7 +347,7 @@ export function CloudflareOverviewCard({
       <header>
         <div className="home-memo-title">
           <Cloud size={15} className="shrink-0 text-orange-500" />
-          <h2>Cloudflare 云服务</h2>
+          <h2><button disabled={editing} onClick={onOpenHub}>Cloudflare 云服务</button></h2>
           {snapshot && (
             <span className="home-memo-count tabular-nums">
               {snapshot.activeZonesCount}/{snapshot.zonesCount} 活跃

@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from 'react';
 import {
+  Cloud,
   Bell,
   Bot,
   CheckSquare,
@@ -92,12 +93,14 @@ interface WorkspaceSidebarBaseProps {
   onHubCa?: () => void;
   onHubOps?: () => void;
   onHubAi?: () => void;
+  onCloud?: () => void;
   onHubDev?: () => void;
   groups: SidebarGroupItem[];
 }
 
 export interface HomepageSidebarProps extends WorkspaceSidebarBaseProps {
   variant: 'homepage';
+  onDashboard: () => void;
   workspaces?: SidebarWorkspaceItem[];
   onCreateWorkspace?: () => void;
   layoutEditing: boolean;
@@ -126,6 +129,7 @@ export interface LibrarySidebarProps extends WorkspaceSidebarBaseProps {
     | 'hub-ca'
     | 'hub-ops'
     | 'hub-ai'
+    | 'hub-cloudflare'
     | 'hub-dev'
     | 'filtered';
   counts?: { active: number; pinned: number; trash: number };
@@ -284,6 +288,7 @@ export function WorkspaceSidebarContent(props: WorkspaceSidebarProps) {
         onClick={props.onOpenCommandPalette}
       />
 
+      <div className="min-h-0 flex-1 overflow-y-auto pr-0.5 [scrollbar-width:thin]">
       {/* Workspaces Switcher Section on Homepage */}
       {props.variant === 'homepage' && props.workspaces && props.workspaces.length > 0 && (
         <section className="mt-1 flex flex-col gap-0.5">
@@ -336,17 +341,12 @@ export function WorkspaceSidebarContent(props: WorkspaceSidebarProps) {
         )}
         {props.variant === 'homepage' ? (
           <>
-            {(!props.workspaces || props.workspaces.length === 0) && (
-              <SidebarNavButton
-                icon={<Home className="size-4" />}
-                label="工作台主页"
-                ariaLabel="主页"
-                ariaCurrent="page"
-                active
-                collapsed={collapsed}
-                onClick={props.onBrandClick}
-              />
-            )}
+            <SidebarNavButton
+              icon={<Home className="size-4" />}
+              label="日常工作台"
+              collapsed={collapsed}
+              onClick={props.onDashboard}
+            />
             <SidebarNavButton
               icon={<LayoutGrid className="size-4" />}
               label="收藏管理"
@@ -401,7 +401,7 @@ export function WorkspaceSidebarContent(props: WorkspaceSidebarProps) {
           <>
             <SidebarNavButton
               icon={<Home className="size-4" />}
-              label="工作台桌面"
+              label="日常工作台"
               collapsed={collapsed}
               onClick={props.onHome}
             />
@@ -470,7 +470,7 @@ export function WorkspaceSidebarContent(props: WorkspaceSidebarProps) {
       </nav>
 
       {/* Infrastructure & R&D Operations Hubs */}
-      {(props.onHubCa || props.onHubOps || props.onHubAi || props.onHubDev) && (
+      {(props.onHubCa || props.onHubOps || props.onHubAi || props.onCloud || props.onHubDev) && (
         <section className="mt-1 flex flex-col gap-0.5">
           {!collapsed && (
             <div className="px-3 pt-1 pb-0.5">
@@ -507,11 +507,16 @@ export function WorkspaceSidebarContent(props: WorkspaceSidebarProps) {
               onClick={props.onHubAi}
             />
           )}
+          {props.onCloud && (
+            <SidebarNavButton icon={<Cloud className="size-4" />} label="Cloudflare 云服务台" ariaLabel="Cloudflare 云服务台"
+              active={props.variant === 'workspace' && props.activeNav === 'hub-cloudflare'}
+              collapsed={collapsed} onClick={props.onCloud} />
+          )}
           {props.onHubDev && (
             <SidebarNavButton
               icon={<GitPullRequest className="size-4" />}
-              label="研发与 CI 台"
-              ariaLabel="研发与 CI 台"
+              label="GitHub 收件箱"
+              ariaLabel="GitHub 收件箱"
               active={props.variant === 'workspace' && props.activeNav === 'hub-dev'}
               collapsed={collapsed}
               onClick={props.onHubDev}
@@ -521,7 +526,7 @@ export function WorkspaceSidebarContent(props: WorkspaceSidebarProps) {
       )}
 
       {/* Scrollable Groups & Tags */}
-      <div className="mt-1 flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto pr-0.5 pb-2 [scrollbar-width:thin]">
+      <div className="mt-1 flex flex-col gap-3 pb-2">
         <section className="flex flex-col gap-0.5">
           {!collapsed && (
             <div className="flex items-center justify-between px-3 pt-2 pb-1">
@@ -619,6 +624,7 @@ export function WorkspaceSidebarContent(props: WorkspaceSidebarProps) {
         )}
       </div>
 
+      </div>
       {/* Bottom Utility Actions + Profile */}
       <div className="mt-auto flex flex-col gap-1 pt-2">
         {(props.variant === 'homepage' || props.onAdd) && (

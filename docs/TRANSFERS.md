@@ -16,12 +16,19 @@
 
 - `LayoutPreferences.autoIcons` 默认 false，开关使用现有布局保存接口持久化，保留其他布局字段并检查 revision。首页快捷方式、文件夹预览和收藏列表共用账号隔离的偏好。
 - `GET /api/bookmarks/:id/icon` 先验证登录身份、归属、开关、删除状态与图标选择。浏览器只访问同源 API，不直接向第三方发送请求。
-- 服务端连接地址固定为 `https://icons.duckduckgo.com/ip3/<hostname>.ico`，仅发送域名，不发送收藏的路径、查询参数、备注、Cookie 或 Access 凭据。设置明确告知提供方；IP、私有后缀、非标准端口等地址保留默认图标。
-- 不跟随重定向，整体超时 4 秒，实际响应体最多 128 KiB；仅接受 MIME 与文件签名匹配的 PNG/ICO，拒绝 SVG/HTML。响应为 private/no-store，失败不影响收藏写入，页面回退到首字母或内置图标。
-- 固定代理避免把用户网址作为连接目标，无需启用尚未完成任意网站抓取约束的 icon-fetcher Worker。服务依赖 DuckDuckGo 可用性；本轮本机直连该提供方出现 TLS 握手错误，真实上游连通性尚未验证。
+- 服务端只访问 Google 图标服务。Node 的 `LUYPAGE_ICON_REGION` 支持 `cn`（`t2.gstatic.cn`，本仓库 Docker Compose 默认值）和 `global`（`t2.gstatic.com`，直接启动 Node 时的默认值，Workers 也使用此节点）。仅发送域名，不发送收藏的路径、查询参数、备注、Cookie 或 Access 凭据。设置明确告知提供方；IP、私有后缀、非标准端口等地址保留默认图标。
+- 不跟随重定向，整体超时 5 秒，实际响应体最多 128 KiB；仅接受 MIME 与文件签名匹配的 PNG、ICO、JPEG 和 WebP，拒绝 SVG/HTML。响应为 private/no-store，失败不影响收藏写入，页面回退到首字母或内置图标。
+- 固定代理避免把用户网址作为连接目标，无需启用尚未完成任意网站抓取约束的 icon-fetcher Worker。图标服务未收录域名时可能返回 HTTP 404 和占位图片，此时仍使用首字母。
+
+### VPS 图标缓存
+
+- Node 在主库旁维护独立的 SQLite 缓存，默认路径为 `/data/luypage.db.icons`。缓存按账号和完整域名隔离，最多保存 5000 个成功结果，超出时淘汰最早写入的图标。常规主库备份和书签导出不含缓存。
+- 首次获取时合并同一账号、同一域名的并发请求。7 天后首次访问仍先显示旧图标，再后台刷新。失败时保留旧图标，10 分钟内不重复请求，重启会清除失败记录。关闭自动图标后停止显示和获取，已缓存图片保留。
+- 在「系统设置 → 导入与导出」选择 Edge 或 Chrome 导出的 HTML。若文件包含支持的内嵌 `ICON` 数据，点击「仅补充图标」即可填补已有收藏的缺图，不新增或修改收藏。正常确认导入也会尝试补图，重复书签同样适用。仅匹配当前账号有效且选用自动图标的公网域名，忽略远程图标链接和不合规图片。补图独立于书签导入，失败可单独重试。
+- Workers 继续使用平台 Cache API 缓存 24 小时。上述持久化与补图操作适用于 Node 部署。
 
 ## 验证
 
 单元测试覆盖域名限制、重定向、内容类型和字节限制；本地 Workers 测试覆盖导入/导出、幂等、重复/回收站、事务回滚、5000 条边界和归属隔离；Playwright 覆盖桌面与 360px 手机视口的文件预览、导入、两种格式下载/再次导入和开关持久化。图标成功与失败采用模拟响应，不代表线上上游验收。
 
-实现依据：[D1 batch 事务语义](https://developers.cloudflare.com/d1/worker-api/d1-database/)、[Workers Request 重定向控制](https://developers.cloudflare.com/workers/runtime-apis/request/)、[DuckDuckGo 仓库中的图标服务说明](https://github.com/duckduckgo/Android/issues/527)。
+实现依据：[D1 batch 事务语义](https://developers.cloudflare.com/d1/worker-api/d1-database/)、[Workers Request 重定向控制](https://developers.cloudflare.com/workers/runtime-apis/request/)。

@@ -133,6 +133,11 @@ export function InboxPage({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {integrations.data?.github?.notifications && (
+            <Button variant="outline" size="sm" onClick={()=>onNavigateView('hub-dev')}>
+              GitHub 收件箱 · {integrations.data.github.notifications.length}
+            </Button>
+          )}
           <Button variant="outline" size="sm" onClick={onOpenCommandPalette}>
             全局命令
             <Kbd>⌘K</Kbd>

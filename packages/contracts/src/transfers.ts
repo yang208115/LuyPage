@@ -1,6 +1,10 @@
 import { z } from 'zod';
 import { bookmarkInputSchema, nameInputSchema, nameKey } from './validation';
 
+export const MAX_ICON_BYTES = 128 * 1024;
+export const MAX_ICON_DATA_URL_LENGTH = Math.ceil(MAX_ICON_BYTES / 3) * 4 + 64;
+export const EMBEDDED_ICON = /^data:(image\/(?:png|jpeg|webp|x-icon|vnd\.microsoft\.icon));base64,([a-z0-9+/]+={0,2})$/i;
+
 export const MAX_TRANSFER_BOOKMARKS = 5_000;
 export const MAX_TRANSFER_BYTES = 10 * 1024 * 1024;
 const name = nameInputSchema.shape.name;

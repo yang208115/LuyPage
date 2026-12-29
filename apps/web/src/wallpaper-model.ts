@@ -8,8 +8,12 @@ export interface WallpaperItem {
   width: number; height: number; bytes: number; createdAt: number;
 }
 export interface WallpaperImage extends WallpaperItem { blob: Blob }
+export type WallpaperTarget = 'start' | 'dashboard';
 export interface WallpaperState { ownerId: string; selectedId: string | null; revision: number }
-export interface WallpaperGallery extends WallpaperState { items: WallpaperItem[] }
+export interface WallpaperGallery extends WallpaperState {
+  items: WallpaperItem[];
+  otherSelectedId?: string | null;
+}
 export interface WallpaperDraft extends WallpaperGallery {
   initialSelectedId: string | null;
   additions: WallpaperImage[];

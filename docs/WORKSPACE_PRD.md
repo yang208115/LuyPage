@@ -144,7 +144,8 @@ flowchart TB
 | `/hub/ca` | **LuyCA 快捷操作台**（证书/身份列表、12h SSH 证书自助签发、WebCrypto 签发、Enroll Token、Trust Center） |
 | `/hub/ops` | **NekOps 运维与资产台**（节点状态与 Inspect 抽屉、站点监控、VPS/域名/订阅续费台账） |
 | `/hub/ai` | **Metapi 网关看板**（今日/近 7 日消耗、模型路由健康度、冷却渠道一键恢复/刷新余额） |
-| `/hub/dev` | **研发聚合视图**（GitHub 待审 PR / Issue / Actions 构建状态与核心仓库动态） |
+| `/hub/dev` | **GitHub 收件箱**（未读筛选、单条已读写回、可选的仓库 CI 监控） |
+| `/hub/cloudflare` | **Cloudflare 云服务台**（域名、Workers 和 D1 用量、免费额度预警） |
 | `/settings` | 全局设置（壁纸与磁贴外观、工作空间管理、服务连接器配置、导入导出与数据备份） |
 
 ---

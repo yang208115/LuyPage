@@ -58,6 +58,7 @@ export {
   saveServiceConnection,
   deleteServiceConnection,
   syncServiceConnection,
+  markGithubThreadRead,
   scrubNonCompliantConnections,
   summarizeWorkloadPolicy,
   metapiRefreshHealthAction,

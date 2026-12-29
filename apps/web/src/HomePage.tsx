@@ -40,6 +40,7 @@ import { PinnedPickerModal } from './PinnedPickerModal';
 import { calendarDays, externalSearchUrl, SEARCH_OPTIONS, WALLPAPERS } from './homepage-model';
 import { useWallpaper } from './use-wallpaper';
 import './homepage.css';
+import { Landing } from './Landing';
 import { AutomaticIcon } from './AutomaticIcon';
 import { HomepagePins } from './HomepageGrid';
 import { WorkspaceGrid, type RenderedWidget } from './WorkspaceGrid';
@@ -62,6 +63,7 @@ import {
   MetapiUsageCard,
 } from './Phase3Widgets';
 import type { LuycaHubTab } from './LuycaHubPage';
+import type { AiGateway } from './NavigationState';
 import { WidgetCenterModal } from './WidgetCenterModal';
 import { WorkspaceBar, WorkspaceManagerModal } from './WorkspaceManagerModal';
 import { WORKSPACE_ICON_MAP } from './widgets/registry';
@@ -75,6 +77,9 @@ import { groupAccentColor } from '@/lib/group-color';
 import { cn } from '@/lib/utils';
 
 type HomeProps = {
+  mode: 'start' | 'dashboard' | 'desktop';
+  onStart: () => void;
+  onDashboard: () => void;
   workspaceSlug: string;
   onSelectWorkspace: (slug: string) => void;
   onLibrary: (groupId?: string, query?: string) => void;
@@ -83,7 +88,8 @@ type HomeProps = {
   onInbox: () => void;
   onHubCa: (tab?: LuycaHubTab) => void;
   onHubOps: () => void;
-  onHubAi: () => void;
+  onHubAi: (gateway?: AiGateway) => void;
+  onCloud: () => void;
   onHubDev: () => void;
   onTrash: () => void;
   onAdd: (groupId?: string | null, pinned?: boolean) => void;
@@ -244,7 +250,8 @@ function Shortcut({
   onBookmarkAction,
   bookmarkActionPending,
   editing,
-}: { bookmark: HomepageShortcut & { pinned?: boolean } } & ShortcutActions) {
+  showDomain,
+}: { bookmark: HomepageShortcut & { pinned?: boolean }; showDomain?: boolean } & ShortcutActions) {
   const menu = useContextMenu();
   const href = safeWebsite(bookmark.url);
   const items = bookmarkMenuItems(
@@ -264,7 +271,12 @@ function Shortcut({
   const content = (
     <>
       <ShortcutIcon bookmark={bookmark} />
-      <span className="home-shortcut-name">{bookmark.title}</span>
+      {showDomain ? (
+        <span className="launch-link-label">
+          <span>{bookmark.title}</span>
+          <small>{href && new URL(href).hostname}</small>
+        </span>
+      ) : <span className="home-shortcut-name">{bookmark.title}</span>}
     </>
   );
   return href ? (
@@ -420,6 +432,9 @@ function FolderDialog({
 }
 
 export function HomePage({
+  mode,
+  onStart,
+  onDashboard,
   workspaceSlug,
   onSelectWorkspace,
   onLibrary,
@@ -429,6 +444,7 @@ export function HomePage({
   onHubCa,
   onHubOps,
   onHubAi,
+  onCloud,
   onHubDev,
   onTrash,
   onAdd,
@@ -443,7 +459,8 @@ export function HomePage({
   const quickTodoCmd = useCommand(send);
   const client = useQueryClient();
   const bootstrapQuery = useWorkspaceBootstrap(workspaceSlug);
-  const integrationsQuery = useIntegrationsOverview();
+  const isDesktop = mode === 'desktop';
+  const integrationsQuery = useIntegrationsOverview(isDesktop);
   const { collapsed, toggle: toggleSidebar } = useSidebarCollapsed();
 
   const [folderId, setFolderId] = useState<string | null | undefined>(undefined);
@@ -455,8 +472,10 @@ export function HomePage({
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [draft, setDraft] = useState<HomepageDraft | null>(null);
 
+  const wallpaperTarget = mode === 'start' ? 'start' : 'dashboard';
   const localWallpaper = useWallpaper(
     session.user.id,
+    wallpaperTarget,
     draft?.local
       ? {
           id: draft.local.selectedId,
@@ -498,10 +517,10 @@ export function HomePage({
   const dueDateSet = useMemo(() => new Set(data?.todoDueDates ?? []), [data?.todoDueDates]);
 
   useEffect(() => {
-    if (data?.activeWorkspace.name) {
+    if (isDesktop && data?.activeWorkspace.name) {
       document.title = `LuyPage · ${data.activeWorkspace.name}工作空间`;
     }
-  }, [data?.activeWorkspace.name]);
+  }, [data?.activeWorkspace.name, isDesktop]);
 
   useEffect(() => setProviderOverride(null), [preferences.searchProvider]);
   useEffect(() => {
@@ -520,7 +539,7 @@ export function HomePage({
         return;
       }
       // Alt + 1..9 switches between workspaces rapidly
-      if (event.altKey && !event.ctrlKey && !event.metaKey && /^[1-9]$/.test(event.key)) {
+      if (isDesktop && event.altKey && !event.ctrlKey && !event.metaKey && /^[1-9]$/.test(event.key)) {
         const wsList = data?.workspaces ?? [];
         const targetWs = wsList[Number(event.key) - 1];
         if (targetWs && !document.querySelector('dialog[open]')) {
@@ -545,7 +564,7 @@ export function HomePage({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [data?.workspaces, onSelectWorkspace]);
+  }, [isDesktop, data?.workspaces, onSelectWorkspace]);
 
   function openFolder(folder: HomepageFolder) {
     setMobileMenu(false);
@@ -651,7 +670,7 @@ export function HomePage({
       };
     });
 
-    return [
+    const desktopEntries: CommandEntry[] = [
       ...wsEntries,
       {
         id: 'act:new-workspace',
@@ -669,6 +688,11 @@ export function HomePage({
         keywords: 'widget add 组件中心 小组件',
         run: openAddWidget,
       },
+    ];
+    return [
+      { id: 'nav:start', group: '视图导航', label: '浏览器主页', icon: COMMAND_ICONS.home, run: onStart },
+      { id: 'nav:dashboard', group: '视图导航', label: '日常工作台', icon: COMMAND_ICONS.layout, run: onDashboard },
+      ...(isDesktop ? desktopEntries : []),
       {
         id: 'act:add',
         group: '快速操作',
@@ -707,12 +731,24 @@ export function HomePage({
         label: '打开 Metapi AI 网关与路由台',
         icon: COMMAND_ICONS.ai,
         keywords: 'metapi ai llm token 消费 模型 渠道 路由 余额',
-        run: onHubAi,
+        run: () => onHubAi('metapi'),
+      },
+      {
+        id: 'act:hub-sub2api',
+        group: '快速操作',
+        label: '打开 Sub2API AI 网关台',
+        icon: COMMAND_ICONS.ai,
+        keywords: 'sub2api ai llm token 全站 用量 账号 限流',
+        run: () => onHubAi('sub2api'),
+      },
+      {
+        id: 'act:hub-cloudflare', group: '快速操作', label: '打开 Cloudflare 云服务台',
+        icon: COMMAND_ICONS.ops, keywords: 'cloudflare cf workers d1 域名 额度 用量', run: onCloud,
       },
       {
         id: 'act:hub-dev',
         group: '快速操作',
-        label: '打开 GitHub 研发动态与 CI 台',
+        label: '打开 GitHub 收件箱',
         icon: COMMAND_ICONS.dev,
         keywords: 'github pr issue actions ci 研发 代码 仓库',
         run: onHubDev,
@@ -766,7 +802,7 @@ export function HomePage({
         keywords: 'trash 回收站',
         run: onTrash,
       },
-      ...(data && !layout.editing
+      ...(isDesktop && data && !layout.editing
         ? [
             {
               id: 'act:layout',
@@ -812,6 +848,9 @@ export function HomePage({
     ];
   }, [
     data,
+    isDesktop,
+    onStart,
+    onDashboard,
     folders,
     layout.editing,
     onAccount,
@@ -826,6 +865,7 @@ export function HomePage({
 
   const sidebarProps = {
     variant: 'homepage' as const,
+    onDashboard,
     collapsed,
     onToggleCollapse: toggleSidebar,
     displayName: session.user.displayName,
@@ -849,6 +889,7 @@ export function HomePage({
       setMobileMenu(false);
       onHubAi();
     },
+    onCloud: () => { setMobileMenu(false); onCloud(); },
     onHubDev: () => {
       setMobileMenu(false);
       onHubDev();
@@ -874,7 +915,7 @@ export function HomePage({
     onBrandClick: () => {
       setMobileMenu(false);
       setFolderId(undefined);
-      onSelectWorkspace('');
+      onStart();
     },
     groups: folders.map(folder => ({
       id: folder.id,
@@ -1091,7 +1132,7 @@ export function HomePage({
             <MetapiUsageCard
               snapshot={integrationsQuery.data?.metapi ?? null}
               editing={layout.editing}
-              onOpenHub={onHubAi}
+              onOpenHub={() => onHubAi('metapi')}
               onConfigure={onAccount}
             />
           ),
@@ -1114,7 +1155,7 @@ export function HomePage({
         return {
           label: 'Cloudflare 云服务',
           node: (
-            <CloudflareOverviewCard
+            <CloudflareOverviewCard onOpenHub={onCloud}
               snapshot={integrationsQuery.data?.cloudflare ?? null}
               editing={layout.editing}
               onConfigure={onAccount}
@@ -1289,12 +1330,15 @@ export function HomePage({
     }
   }
 
-  const effectiveWallpaperId = data?.activeWorkspace.wallpaperId ?? preferences.wallpaperId;
-  const useCustomLocalWallpaper = !data?.activeWorkspace.wallpaperId && !!localWallpaper.url;
+  const effectiveWallpaperId = mode === 'start'
+    ? preferences.startWallpaperId ?? 'blue-lake'
+    : (isDesktop && data?.activeWorkspace.wallpaperId) || preferences.wallpaperId;
+  const useCustomLocalWallpaper = (!isDesktop || !data?.activeWorkspace.wallpaperId) && !!localWallpaper.url;
   const wallpaper = WALLPAPERS.find(item => item.id === effectiveWallpaperId) ?? WALLPAPERS[0]!;
 
   const appearanceTargets = useMemo(() => {
     const targets: { id: string; label: string }[] = [];
+    if (!draft) return targets;
     for (const item of layout.profile.items) {
       const rendered = renderWidget(item);
       if (rendered) {
@@ -1302,14 +1346,14 @@ export function HomePage({
       }
     }
     return targets;
-  }, [layout.profile.items, folders]);
+  }, [layout.profile.items, folders, draft]);
 
   return (
     <div
       className={cn(
         'homepage transition-[padding] duration-300',
         `wallpaper-${useCustomLocalWallpaper ? 'custom' : effectiveWallpaperId}`,
-        collapsed ? 'md:pl-[124px]' : 'md:pl-[284px]',
+        isDesktop ? (collapsed ? 'md:pl-[124px]' : 'md:pl-[284px]') : 'launch-shell',
       )}
       style={
         {
@@ -1322,6 +1366,7 @@ export function HomePage({
         } as CSSProperties
       }
       onContextMenu={event => {
+        if (!isDesktop) return;
         if (
           !(event.target instanceof Element) ||
           event.target.closest(
@@ -1333,10 +1378,38 @@ export function HomePage({
         menu.open(event, '工作台桌面', backgroundItems);
       }}
     >
-      <div className="home-ambient-orbs" aria-hidden="true" />
       <a href="#home-content" className="skip-link">
         跳转到主要内容
       </a>
+      {!isDesktop ? (
+        <Landing
+          mode={mode}
+          navigation={sidebarProps}
+          preferences={preferences}
+          searchRef={searchInputRef}
+          onSearchLibrary={q => onLibrary(undefined, q)}
+          onAddBookmark={group => onAdd(group ?? null, group === undefined)}
+          onChoosePinned={() => setPickerOpen(true)}
+          pinned={pinned}
+          shortcuts={shortcuts}
+          renderShortcut={(bookmark, list) => (
+            <Shortcut key={bookmark.id} bookmark={bookmark} showDomain={list}
+              onBookmarkAction={onBookmarkAction} bookmarkActionPending={bookmarkActionPending} />
+          )}
+          calendar={<CalendarCard dueDateSet={dueDateSet} onSelectDueDate={() => onTodos()} />}
+          memo={<MemoCard editing={false} onOpenAll={() => onMemos()}
+            onCreate={() => setMemoModal({ mode: 'edit' })}
+            onSelect={memo => setMemoModal({ memo, mode: 'preview' })} />}
+          notices={<>
+            <SessionNotice />
+            <ErrorNotice error={bootstrapQuery.error} retry={() => void bootstrapQuery.refetch()} />
+            <ErrorNotice error={localWallpaper.error} retry={localWallpaper.reload} />
+            <ErrorNotice error={actionError} />
+          </>}
+        />
+      ) : (
+      <>
+      <div className="home-ambient-orbs" aria-hidden="true" />
       <DesktopSidebar variantSurface="homepage" {...sidebarProps} />
 
       <header className="home-mobile-header glass-surface">
@@ -1474,6 +1547,8 @@ export function HomePage({
           </span>
         </footer>
       </main>
+      </>
+      )}
 
       {mobileMenu && (
         <Modal title="工作台导航" onClose={() => setMobileMenu(false)} className="home-mobile-menu">
@@ -1540,6 +1615,7 @@ export function HomePage({
 
       {draft && (
         <HomepageSettings
+          wallpaperTarget={wallpaperTarget}
           appearanceTargets={appearanceTargets}
           draft={draft}
           onChange={setDraft}
@@ -1589,7 +1665,7 @@ export function HomePage({
         onOpenMemos={q => onMemos(q)}
         onOpenTodos={q => onTodos(q)}
         onOpenHub={view =>
-          view === 'hub-ca'
+          view === 'hub-cloudflare' ? onCloud() : view === 'hub-ca'
             ? onHubCa('certs')
             : view === 'hub-ops'
               ? onHubOps()

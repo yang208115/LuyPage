@@ -152,6 +152,7 @@ export const layoutPreferencesSchema = z.object({
 
 const shortcutIconSizeSchema = z.number().int().min(MIN_SHORTCUT_ICON_SIZE).max(MAX_SHORTCUT_ICON_SIZE);
 export const homepagePreferencesSchema = z.strictObject({
+  startWallpaperId: z.enum(WALLPAPER_IDS).optional(),
   wallpaperId: z.enum(WALLPAPER_IDS),
   searchProvider: z.enum(SEARCH_PROVIDERS),
   showClock: z.boolean(),

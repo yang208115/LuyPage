@@ -1,8 +1,22 @@
-import { assertGalleryCapacity, WallpaperError, type WallpaperDraft, type WallpaperGallery, type WallpaperImage, type WallpaperItem, type WallpaperState } from './wallpaper-model';
+import { assertGalleryCapacity, WallpaperError, type WallpaperDraft, type WallpaperGallery, type WallpaperImage, type WallpaperItem, type WallpaperState, type WallpaperTarget } from './wallpaper-model';
 
 const DATABASE = 'luypage-wallpapers';
 const STORES = ['images', 'metadata', 'state'] as const;
-const emptyState = (ownerId: string): WallpaperState => ({ ownerId, selectedId: null, revision: 0 });
+// Existing IndexedDB records use selectedId for the workbench. Both pages share a revision and image store.
+interface StoredState extends WallpaperState { startSelectedId?: string | null }
+const emptyState = (ownerId: string): StoredState => ({ ownerId, selectedId: null, revision: 0 });
+
+function selection(state: StoredState, target: WallpaperTarget) {
+  return target === 'start' ? state.startSelectedId ?? null : state.selectedId;
+}
+
+function galleryFor(state: StoredState, target: WallpaperTarget, items: WallpaperItem[]): WallpaperGallery {
+  return {
+    ownerId: state.ownerId, revision: state.revision, items,
+    selectedId: selection(state, target),
+    otherSelectedId: selection(state, target === 'start' ? 'dashboard' : 'start'),
+  };
+}
 
 function storageError(error: unknown): Error {
   if (error instanceof WallpaperError) return error;
@@ -52,11 +66,12 @@ async function transaction<T>(stores: string[], mode: IDBTransactionMode, work: 
   finally { db.close(); }
 }
 
-export function readWallpaperGallery(ownerId: string): Promise<WallpaperGallery> {
+export function readWallpaperGallery(ownerId: string, target: WallpaperTarget): Promise<WallpaperGallery> {
   return transaction(['metadata', 'state'], 'readonly', (tx, result) => {
     const state = tx.objectStore('state').get(ownerId);
     const items = tx.objectStore('metadata').index('ownerId').getAll(ownerId);
-    items.onsuccess = () => result({ ...(state.result ?? emptyState(ownerId)), items: (items.result as WallpaperItem[]).sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id)) });
+    items.onsuccess = () => result(galleryFor(state.result ?? emptyState(ownerId), target,
+      (items.result as WallpaperItem[]).sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))));
   });
 }
 export function readWallpaperImage(ownerId: string, id: string): Promise<Pick<WallpaperImage, 'ownerId' | 'id' | 'blob'>> {
@@ -65,18 +80,18 @@ export function readWallpaperImage(ownerId: string, id: string): Promise<Pick<Wa
     request.onsuccess = () => request.result ? result(request.result) : fail(new WallpaperError('这张本地图片已不存在，请重新选择或导入图片。', 'IMAGE'));
   });
 }
-export function readActiveWallpaper(ownerId: string): Promise<Pick<WallpaperImage, 'ownerId' | 'id' | 'blob'> | null> {
+export function readActiveWallpaper(ownerId: string, target: WallpaperTarget): Promise<Pick<WallpaperImage, 'ownerId' | 'id' | 'blob'> | null> {
   return transaction(['images', 'state'], 'readonly', (tx, result, fail) => {
     const request = tx.objectStore('state').get(ownerId);
     request.onsuccess = () => {
-      const state: WallpaperState = request.result ?? emptyState(ownerId);
-      if (!state.selectedId) { result(null); return; }
-      const image = tx.objectStore('images').get([ownerId, state.selectedId]);
+      const selectedId = selection(request.result ?? emptyState(ownerId), target);
+      if (!selectedId) { result(null); return; }
+      const image = tx.objectStore('images').get([ownerId, selectedId]);
       image.onsuccess = () => image.result ? result(image.result) : fail(new WallpaperError('已保存的背景图片不存在，已显示内置壁纸。请重新选择图片。', 'IMAGE'));
     };
   });
 }
-export function saveWallpaperGallery(draft: WallpaperDraft): Promise<WallpaperGallery> {
+export function saveWallpaperGallery(draft: WallpaperDraft, target: WallpaperTarget): Promise<WallpaperGallery> {
   return transaction([...STORES], 'readwrite', (tx, result, fail) => {
     const states = tx.objectStore('state');
     const metadata = tx.objectStore('metadata');
@@ -85,8 +100,10 @@ export function saveWallpaperGallery(draft: WallpaperDraft): Promise<WallpaperGa
     const existing = metadata.index('ownerId').getAll(draft.ownerId);
     existing.onsuccess = () => {
       try {
-        const state: WallpaperState = current.result ?? emptyState(draft.ownerId);
+        const state: StoredState = current.result ?? emptyState(draft.ownerId);
         if (state.revision !== draft.revision) throw new WallpaperError('本地图库已在其他标签页更新。当前草稿仍保留，请重新载入图库后编辑。', 'CONFLICT');
+        const otherId = selection(state, target === 'start' ? 'dashboard' : 'start');
+        if (otherId && draft.deletedIds.includes(otherId)) throw new WallpaperError('另一页面正在使用这张图片，请先更换该页背景。', 'CONFLICT');
         const items = (existing.result as WallpaperItem[]).filter(item => !draft.deletedIds.includes(item.id));
         for (const image of draft.additions) {
           if (image.ownerId !== draft.ownerId || items.some(item => item.id === image.id)) throw new WallpaperError('图片身份不匹配，请重新导入。');
@@ -100,8 +117,13 @@ export function saveWallpaperGallery(draft: WallpaperDraft): Promise<WallpaperGa
           const { blob: _blob, ...item } = image;
           images.put({ ownerId: image.ownerId, id: image.id, blob: image.blob }); metadata.put(item);
         }
-        const next: WallpaperState = { ownerId: draft.ownerId, selectedId: draft.selectedId, revision: state.revision + 1 };
-        states.put(next); result({ ...next, items });
+        const next: StoredState = {
+          ...state,
+          [target === 'start' ? 'startSelectedId' : 'selectedId']: draft.selectedId,
+          revision: state.revision + 1,
+        };
+        states.put(next);
+        result(galleryFor(next, target, items));
       } catch (error) { fail(storageError(error)); }
     };
   });

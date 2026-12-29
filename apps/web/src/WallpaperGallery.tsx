@@ -8,11 +8,13 @@ import { cn } from '@/lib/utils';
 function WallpaperThumbnail({
   item,
   selected,
+  inUseBy,
   onSelect,
   onDelete,
 }: {
   item: WallpaperItem;
   selected: boolean;
+  inUseBy?: string;
   onSelect: () => void;
   onDelete: () => void;
 }) {
@@ -37,16 +39,21 @@ function WallpaperThumbnail({
           {selected && <Check size={14} className="shrink-0 text-primary" />}
         </div>
       </button>
-      <Button variant="outline" size="sm" className="h-7 text-xs" aria-label={`删除背景：${item.name}`} onClick={onDelete}>
-        <Trash2 data-icon="inline-start" />
-        删除
-      </Button>
+      {inUseBy ? (
+        <span className="text-center text-xs leading-7 text-muted-foreground">{inUseBy}使用中</span>
+      ) : (
+        <Button variant="outline" size="sm" className="h-7 text-xs" aria-label={`删除背景：${item.name}`} onClick={onDelete}>
+          <Trash2 data-icon="inline-start" />
+          删除
+        </Button>
+      )}
     </div>
   );
 }
 
 export function WallpaperGallery({
   draft,
+  otherPage,
   importing,
   errors,
   onImport,
@@ -54,6 +61,7 @@ export function WallpaperGallery({
   onDelete,
 }: {
   draft: WallpaperDraft | null;
+  otherPage: string;
   importing: boolean;
   errors: string[];
   onImport: (files: File[]) => void;
@@ -109,6 +117,7 @@ export function WallpaperGallery({
               key={item.id}
               item={item}
               selected={draft.selectedId === item.id}
+              inUseBy={draft.otherSelectedId === item.id ? otherPage : undefined}
               onSelect={() => onSelect(item.id)}
               onDelete={() => onDelete(item.id)}
             />

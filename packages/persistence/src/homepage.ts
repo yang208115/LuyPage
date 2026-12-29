@@ -48,6 +48,7 @@ export async function saveHomepagePreferences(db: D1Database, ownerId: string, i
     if (!row) throw missing();
     const previous = homepagePreferencesSchema.parse(JSON.parse(row.homepage_preferences));
     const preferences = homepagePreferencesSchema.parse({ ...input.preferences, tileAppearance: input.preferences.tileAppearance ?? previous.tileAppearance,
+      startWallpaperId: input.preferences.startWallpaperId ?? previous.startWallpaperId,
       showWeather: input.preferences.showWeather ?? previous.showWeather,
       showMemo: input.preferences.showMemo ?? previous.showMemo,
       shortcutIconSize: input.preferences.shortcutIconSize ?? previous.shortcutIconSize,

@@ -18,6 +18,8 @@ import {
   verifyVaultDecryptableReadOnly,
 } from '@luypage/persistence';
 import { createApp } from '../app';
+import type { IconRegion } from '../icons';
+import { createNodeIconCache } from './icon-cache';
 import { RevocationGuard } from './luyca-guard';
 import { createNodeAuthMiddleware, registerNodePublicRoutes } from './mtls-auth';
 import { createNodeHttpsConnectorTransport } from './mtls-transport';
@@ -29,6 +31,7 @@ export interface LuyPageNodeServerConfig {
   authMode: 'mtls' | 'local';
   appOrigin: string;
   ownerDisplayName: string;
+  iconRegion?: IconRegion;
   masterKey?: string;
   previousMasterKey?: string;
   directConnectOrigins?: string[];
@@ -439,7 +442,9 @@ export async function startLuyPageNodeServer(
     },
   );
 
+  const iconCache = createNodeIconCache(config.dbPath, sqliteDb.sqlite, config.iconRegion);
   const app = createApp(authMiddleware, {
+    iconCache,
     registerPublicRoutes: hono =>
       registerNodePublicRoutes(hono, {
         mode: config.authMode,
@@ -606,6 +611,7 @@ export async function startLuyPageNodeServer(
       pollTimer = null;
     }
     await new Promise<void>(resolve => server.close(() => resolve()));
+    await iconCache.close();
     sqliteDb.close();
   };
 
@@ -618,7 +624,7 @@ export async function startLuyPageNodeServer(
   };
 }
 
-export function loadConfigFromEnv(env: NodeJS.ProcessEnv = process.env): LuyPageNodeServerConfig {
+export function loadConfigFromEnv(env: Record<string, string | undefined> = process.env): LuyPageNodeServerConfig {
   const authMode = (env.LUYPAGE_AUTH_MODE ?? 'mtls') === 'local' ? 'local' : 'mtls';
   const host = env.LUYPAGE_HOST ?? (authMode === 'local' ? '127.0.0.1' : '0.0.0.0');
   const port = Number(env.LUYPAGE_PORT ?? 5890);
@@ -632,6 +638,10 @@ export function loadConfigFromEnv(env: NodeJS.ProcessEnv = process.env): LuyPage
   const staticDir = path.resolve(env.LUYPAGE_STATIC_DIR ?? './apps/web/dist');
   const appOrigin = env.APP_ORIGIN ?? (authMode === 'local' ? `http://${host}:${port}` : '');
   const ownerDisplayName = env.LUYPAGE_OWNER_NAME ?? '运阳';
+  const iconRegion = env.LUYPAGE_ICON_REGION?.trim() || 'global';
+  if (iconRegion !== 'global' && iconRegion !== 'cn') {
+    throw new Error('LUYPAGE_ICON_REGION must be global or cn');
+  }
   const masterKey = env.LUYPAGE_MASTER_KEY;
   const previousMasterKey = env.LUYPAGE_PREVIOUS_MASTER_KEY;
   const directConnectOrigins = parseApprovedDirectOrigins(env.LUYPAGE_DIRECT_CONNECT_ORIGINS);
@@ -673,6 +683,7 @@ export function loadConfigFromEnv(env: NodeJS.ProcessEnv = process.env): LuyPage
       authMode,
       appOrigin,
       ownerDisplayName,
+      iconRegion,
       masterKey,
       previousMasterKey,
       directConnectOrigins,
@@ -708,6 +719,7 @@ export function loadConfigFromEnv(env: NodeJS.ProcessEnv = process.env): LuyPage
     authMode,
     appOrigin,
     ownerDisplayName,
+    iconRegion,
     masterKey,
     previousMasterKey,
     directConnectOrigins,

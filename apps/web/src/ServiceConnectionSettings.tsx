@@ -34,7 +34,7 @@ import { NativeSelect } from '@/components/ui/native-select';
 import { Textarea } from '@/components/ui/textarea';
 import { cn } from '@/lib/utils';
 
-type SingletonProvider = 'luyca' | 'nekops' | 'metapi' | 'github' | 'cloudflare';
+type SingletonProvider = 'luyca' | 'nekops' | 'metapi' | 'sub2api' | 'github' | 'cloudflare';
 
 const SINGLETON_PROVIDER_META: Record<
   SingletonProvider,
@@ -78,14 +78,24 @@ const SINGLETON_PROVIDER_META: Record<
       '填入 Metapi AUTH_TOKEN，实时同步 24h 模型账单、TTFT 首字延迟与站点渠道状态，支持一键解除冷却与刷新余额。',
     icon: Bot,
   },
+  sub2api: {
+    title: 'Sub2API AI 网关',
+    defaultName: 'Sub2API',
+    defaultUrl: '',
+    defaultBrowserUrl: '',
+    defaultAuthMode: 'header',
+    description:
+      '填写站点根地址和管理员 API Key。全站用量与账号统计需要 dashboard.read，查看账号明细还需 accounts.read。',
+    icon: Bot,
+  },
   github: {
-    title: 'GitHub 研发动态与 CI',
+    title: 'GitHub 收件箱',
     defaultName: 'GitHub',
     defaultUrl: 'https://api.github.com',
     defaultBrowserUrl: 'https://github.com',
     defaultAuthMode: 'bearer',
     description:
-      '使用只读 Fine-grained PAT 同步待审 PR、名下 Issue 与重点仓库 GitHub Actions 构建状态；构建失败自动进入消息中心。',
+      '使用经典 PAT（notifications 权限）同步未读通知，可单条标记已读并写回 GitHub。细粒度令牌不支持通知接口。',
     icon: GitPullRequest,
   },
   cloudflare: {
@@ -95,7 +105,7 @@ const SINGLETON_PROVIDER_META: Record<
     defaultBrowserUrl: 'https://dash.cloudflare.com',
     defaultAuthMode: 'bearer',
     description:
-      '建议创建仅含 Zone:Read 与 Account Analytics:Read 权限的只读 API Token，聚合域名活跃状态、24h 请求流量与安全拦截。',
+      '域名需要 Zone Read 和 Zone Analytics Read。Workers、D1 用量需要目标账户的 Account Analytics Read，D1 Read 可选，用于显示库名。',
     icon: Cloud,
   },
 };
@@ -209,6 +219,9 @@ function ProviderConnectorForm({
     existing?.authMode ?? meta.defaultAuthMode,
   );
   const [pollIntervalSec, setPollIntervalSec] = useState(existing?.pollIntervalSec ?? 120);
+  const [monitorCi,setMonitorCi] = useState(existing?.config.monitorCi ?? !!existing?.config.repos?.length);
+  const [cfAccount,setCfAccount] = useState(existing?.config.cloudflareAccountId ?? '');
+  const [quotaAlerts,setQuotaAlerts] = useState(existing?.config.freeQuotaAlerts ?? true);
   const [githubReposInput, setGithubReposInput] = useState(
     existing?.config?.repos?.join(', ') ?? '',
   );
@@ -245,7 +258,8 @@ function ProviderConnectorForm({
       credentialsPayload.bearerToken = bearerToken.trim();
     }
     if (authMode === 'header') {
-      if (headerName.trim()) credentialsPayload.headerName = headerName.trim();
+      if (provider === 'sub2api' && headerValue.trim()) credentialsPayload.headerName = 'x-api-key';
+      else if (headerName.trim()) credentialsPayload.headerName = headerName.trim();
       if (headerValue.trim()) credentialsPayload.headerValue = headerValue.trim();
     }
     if (authMode === 'mtls_cert') {
@@ -295,7 +309,8 @@ function ProviderConnectorForm({
         baseUrl: baseUrl.trim(),
         browserUrl: browserUrl.trim() || baseUrl.trim(),
         authMode,
-        config: repos && repos.length > 0 ? { repos } : {},
+        config: provider === 'github' ? { githubInbox:true, monitorCi, ...(monitorCi && repos?.length ? {repos} : {}) }
+          : provider === 'cloudflare' ? {freeQuotaAlerts: quotaAlerts, ...(cfAccount.trim() ? {cloudflareAccountId:cfAccount.trim()} : {})} : {},
         enabled: true,
         pollIntervalSec,
         ...(Object.keys(credentialsPayload).length > 0 ? { credentials: credentialsPayload } : {}),
@@ -426,7 +441,7 @@ function ProviderConnectorForm({
               required
               value={baseUrl}
               onChange={e => setBaseUrl(e.target.value)}
-              placeholder={meta.defaultUrl}
+              placeholder={meta.defaultUrl || 'https://sub2api.example.com'}
             />
           </div>
           <div className="flex flex-col gap-1">
@@ -434,7 +449,7 @@ function ProviderConnectorForm({
             <Input
               value={browserUrl}
               onChange={e => setBrowserUrl(e.target.value)}
-              placeholder={meta.defaultBrowserUrl}
+              placeholder={meta.defaultBrowserUrl || '留空使用站点根地址'}
             />
           </div>
         </div>
@@ -453,6 +468,7 @@ function ProviderConnectorForm({
             <label className="text-xs text-muted-foreground">认证方式</label>
             <NativeSelect
               aria-label={`${meta.title}认证方式`}
+              disabled={provider === 'sub2api'}
               value={authMode}
               onChange={e => {
                 const nextMode = e.target.value as ConnectionAuthMode;
@@ -472,7 +488,7 @@ function ProviderConnectorForm({
                 </option>
               )}
               <option value="bearer">Bearer Token</option>
-              <option value="header">自定义请求头 (API Key)</option>
+              <option value="header">{provider === 'sub2api' ? '管理员 API Key' : '自定义请求头 (API Key)'}</option>
               <option value="mtls_cert">手动粘贴专用 workload 证书 (浏览器本地预检)</option>
             </NativeSelect>
           </div>
@@ -488,10 +504,23 @@ function ProviderConnectorForm({
           </div>
         </div>
 
+        {provider === 'cloudflare' && (
+          <div className="grid gap-3 text-xs">
+            <label className="grid gap-1">账户 ID（可选，默认从域名自动识别）
+              <Input value={cfAccount} onChange={e=>setCfAccount(e.target.value)} placeholder="指定单个 Cloudflare 账户" />
+            </label>
+            <label className="flex gap-2"><input type="checkbox" checked={quotaAlerts} onChange={e=>setQuotaAlerts(e.target.checked)} />
+              按免费方案在 80% 和 95% 时提醒，付费账户可关闭</label>
+          </div>
+        )}
         {provider === 'github' && (
+          <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={monitorCi} onChange={e=>setMonitorCi(e.target.checked)} />
+            额外监控默认分支 CI 失败（需要相应仓库的 Actions 读取权限）</label>
+        )}
+        {provider === 'github' && monitorCi && (
           <div className="flex flex-col gap-1">
             <label className="text-xs text-muted-foreground">
-              重点监控仓库（可选，逗号分隔 `owner/repo`，留空则自动拉取最近推送的 6 个仓库）
+              重点监控仓库（最多 8 个，逗号分隔 `owner/repo`，留空则自动拉取最近推送的 6 个仓库）
             </label>
             <Input
               value={githubReposInput}
@@ -510,7 +539,7 @@ function ProviderConnectorForm({
                 existing.hasCredentials.clientCert && 'mTLS 客户端证书+私钥',
                 existing.hasCredentials.caCert && '自定义 Root CA',
                 existing.hasCredentials.bearerToken && 'Bearer Token',
-                existing.hasCredentials.customHeader && '自定义 Header',
+                existing.hasCredentials.customHeader && (provider === 'sub2api' ? '管理员 API Key' : '自定义 Header'),
               ]
                 .filter(Boolean)
                 .join('、')}
@@ -555,7 +584,19 @@ function ProviderConnectorForm({
               </div>
             )}
 
-            {authMode === 'header' && (
+            {provider === 'sub2api' ? (
+              <label className="grid gap-1 text-xs text-muted-foreground">
+                管理员 API Key
+                <Input
+                  required={!existing?.hasCredentials.customHeader}
+                  type="password"
+                  autoComplete="new-password"
+                  value={headerValue}
+                  onChange={e => setHeaderValue(e.target.value)}
+                  placeholder={existing ? '留空保留原已加密密钥' : '输入 Sub2API 管理员 API Key'}
+                />
+              </label>
+            ) : authMode === 'header' && (
               <div className="grid gap-2.5 sm:grid-cols-2">
                 <div className="flex flex-col gap-1">
                   <label className="text-xs text-muted-foreground">Header 名称</label>
@@ -943,20 +984,14 @@ function CustomHttpConnectorsSection({
   );
 }
 
-export type SettingsProviderFilter =
-  | 'all'
-  | 'luyca'
-  | 'nekops'
-  | 'metapi'
-  | 'github'
-  | 'cloudflare'
-  | 'custom_http';
+export type SettingsProviderFilter = 'all' | SingletonProvider | 'custom_http';
 
 const PROVIDER_FILTER_ITEMS: { id: SettingsProviderFilter; label: string }[] = [
   { id: 'all', label: '全部服务' },
   { id: 'luyca', label: 'LuyCA' },
   { id: 'nekops', label: 'NekOps' },
   { id: 'metapi', label: 'Metapi' },
+  { id: 'sub2api', label: 'Sub2API' },
   { id: 'github', label: 'GitHub' },
   { id: 'cloudflare', label: 'Cloudflare' },
   { id: 'custom_http', label: '自定义 HTTP' },
@@ -994,7 +1029,7 @@ export function ServiceConnectionSettings({
     return 'bg-muted-foreground/50';
   }
 
-  const builtinProviders = (['luyca', 'nekops', 'metapi', 'github', 'cloudflare'] as const).filter(
+  const builtinProviders = (Object.keys(SINGLETON_PROVIDER_META) as SingletonProvider[]).filter(
     p => activeFilter === 'all' || activeFilter === p,
   );
 
@@ -1004,7 +1039,7 @@ export function ServiceConnectionSettings({
         <div>
           <h2 className="text-base font-semibold text-foreground">基础设施与研发服务连接器</h2>
           <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-            连接自建 LuyCA、NekOps、Metapi、GitHub、Cloudflare 或自定义 JSON 接口后，桌面组件、命令面板（`@` 前缀）与统一消息中心将自动聚合最新状态。
+            配置 LuyCA、NekOps、Metapi、Sub2API、GitHub、Cloudflare 或自定义 JSON 接口，在工作台查看最新状态。
           </p>
         </div>
 

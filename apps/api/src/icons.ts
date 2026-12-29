@@ -1,10 +1,26 @@
 import type { Hono } from 'hono';
-import { AppError, idSchema } from '@luypage/contracts';
+import { z } from 'zod';
+import { AppError, idSchema, MAX_ICON_BYTES, MAX_ICON_DATA_URL_LENGTH, MAX_TRANSFER_BOOKMARKS } from '@luypage/contracts';
 import { findBookmark } from '@luypage/persistence';
 import { readState, preferencesOf } from '../../../packages/persistence/src/database';
 import type { AppEnv } from './context';
 
-const MAX_ICON_BYTES = 128 * 1024;
+const seedSchema = z.array(z.object({
+  hostname: z.string().max(253),
+  data: z.string().max(MAX_ICON_DATA_URL_LENGTH),
+})).max(MAX_TRANSFER_BOOKMARKS);
+
+export interface IconCache {
+  get(ownerId: string, hostname: string): Promise<Response>;
+  seed(ownerId: string, icons: z.infer<typeof seedSchema>): number;
+}
+
+export function iconResponse(bytes: Uint8Array, contentType: string): Response {
+  return new Response(new Uint8Array(bytes), {
+    headers: { 'Content-Type': contentType, 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' },
+  });
+}
+
 export function publicIconHostname(url: string): string | null {
   try {
     const parsed = new URL(url); const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
@@ -15,11 +31,15 @@ export function publicIconHostname(url: string): string | null {
   } catch { return null; }
 }
 
-export function iconProviderUrl(hostname: string): string {
-  return `https://t2.gstatic.com/faviconV2?client=SOCIAL&type=FAVICON&fallback_opts=TYPE,SIZE,URL&url=https://${encodeURIComponent(hostname)}&size=64`;
+export type IconRegion = 'global' | 'cn';
+
+export function iconProviderUrl(hostname: string, region: IconRegion = 'global'): string {
+  // Never use a bookmark or a free-form configuration value as the connection target.
+  const origin = region === 'cn' ? 'https://t2.gstatic.cn' : 'https://t2.gstatic.com';
+  return `${origin}/faviconV2?client=SOCIAL&type=FAVICON&fallback_opts=TYPE,SIZE,URL&url=https://${encodeURIComponent(hostname)}&size=64`;
 }
 
-function detectRasterContentType(bytes: Uint8Array, declaredType: string | undefined): string | null {
+export function detectRasterContentType(bytes: Uint8Array, declaredType: string | undefined): string | null {
   const png = bytes.length >= 24 && [137, 80, 78, 71, 13, 10, 26, 10].every((byte, i) => bytes[i] === byte);
   if (png && declaredType === 'image/png') return 'image/png';
 
@@ -37,18 +57,15 @@ function detectRasterContentType(bytes: Uint8Array, declaredType: string | undef
   return null;
 }
 
-export async function fetchWebsiteIcon(hostname: string): Promise<Response> {
-  // The destination is constant. User domains are query data, never connection targets.
-  const url = iconProviderUrl(hostname);
+export async function fetchWebsiteIcon(hostname: string, region?: IconRegion): Promise<Response> {
+  const url = iconProviderUrl(hostname, region);
   const cache = typeof caches !== 'undefined' ? await caches.open('luypage-icons-v1').catch(() => undefined) : undefined;
   const cacheKey = new Request(url);
   if (cache) {
     const cached = await cache.match(cacheKey).catch(() => undefined);
     if (cached) {
       const contentType = cached.headers.get('content-type') || 'image/png';
-      return new Response(await cached.arrayBuffer(), {
-        headers: { 'Content-Type': contentType, 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' },
-      });
+      return iconResponse(new Uint8Array(await cached.arrayBuffer()), contentType);
     }
   }
 
@@ -80,15 +97,19 @@ export async function fetchWebsiteIcon(hostname: string): Promise<Response> {
         headers: { 'Content-Type': contentType, 'Cache-Control': 'public, max-age=86400', 'X-Content-Type-Options': 'nosniff' },
       })).catch(() => undefined);
     }
-    return new Response(bytes, {
-      headers: { 'Content-Type': contentType, 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' },
-    });
+    return iconResponse(bytes, contentType);
   } catch {
     throw new AppError('ICON_UNAVAILABLE', '无法获取网站图标，已使用默认图标。', 404);
   } finally { clearTimeout(timeout); controller.abort(); }
 }
 
-export function registerIconRoutes(app: Hono<AppEnv>): void {
+export function registerIconRoutes(app: Hono<AppEnv>, region?: IconRegion, cache?: IconCache): void {
+  if (cache) {
+    app.post('/api/icon-cache/seed', async c => {
+      const icons = seedSchema.parse(await c.req.json());
+      return c.json({ added: cache.seed(c.get('ownerId'), icons) });
+    });
+  }
   app.get('/api/bookmarks/:id/icon', async c => {
     const ownerId = c.get('ownerId');
     if (!preferencesOf(await readState(c.env.DB, ownerId)).autoIcons) throw new AppError('ICON_DISABLED', '自动图标已关闭。', 404);
@@ -96,6 +117,6 @@ export function registerIconRoutes(app: Hono<AppEnv>): void {
     if (!bookmark || bookmark.deleted_at || bookmark.icon_type !== 'auto') throw new AppError('NOT_FOUND', '找不到图标。', 404);
     const hostname = publicIconHostname(bookmark.url);
     if (!hostname) throw new AppError('ICON_UNAVAILABLE', '此网址使用默认图标。', 404);
-    return fetchWebsiteIcon(hostname);
+    return cache ? cache.get(ownerId, hostname) : fetchWebsiteIcon(hostname, region);
   });
 }

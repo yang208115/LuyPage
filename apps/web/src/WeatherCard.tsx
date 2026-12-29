@@ -6,7 +6,7 @@ import { describeWeather } from './weather-model';
 
 const icons = { sun: Sun, moon: Moon, partly: CloudSun, cloud: Cloud, fog: CloudFog, rain: CloudRain, snow: CloudSnow, storm: CloudLightning };
 
-export function WeatherCard({ location, onConfigure }: { location: WeatherLocation | null; onConfigure: () => void }) {
+export function WeatherCard({ location, onConfigure, compact }: { location: WeatherLocation | null; onConfigure: () => void; compact?: boolean }) {
   const { session, send, expired } = useSession();
   const weather = useQuery({
     queryKey: ['private', session.user.id, 'weather', location?.latitude, location?.longitude],
@@ -19,6 +19,19 @@ export function WeatherCard({ location, onConfigure }: { location: WeatherLocati
   const data = location ? weather.data : undefined;
   const description = describeWeather(data?.code ?? -1, data?.isDay);
   const Icon = icons[description.icon];
+  if (compact) {
+    return (
+      <button className="launch-weather" onClick={onConfigure} title={`${location?.name ?? '选择城市'} · Open-Meteo`}>
+        {data ? <>
+          <Icon size={22} />
+          {Math.round(data.temperature)}°C <span>{description.label}</span>
+        </> : <>
+          <CloudSun size={20} />
+          {!location ? '设置天气' : weather.isError ? '天气暂不可用' : '天气加载中'}
+        </>}
+      </button>
+    );
+  }
   return (
     <section className="home-weather home-tile glass-surface" aria-label="天气">
       <header>

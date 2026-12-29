@@ -10,6 +10,7 @@ coverage
 playwright-report
 test-results
 *.db
+*.db.icons*
 *.db-wal
 *.db-shm
 *.pem

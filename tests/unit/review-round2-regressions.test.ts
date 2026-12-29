@@ -1179,12 +1179,16 @@ describe('Round 2 Review Regressions: Workload Pinning, TLS 1.3 4-Role Matrix, D
         '0010_sync_fences_and_archive_reason.sql',
         '0011_github_workflow_failures.sql',
         '0012_backfill_legacy_github_ci_failures.sql',
+        '0013_sub2api.sql',
       ]);
       const connRow = reopen3.sqlite
         .prepare("SELECT instance_uid, sync_seq FROM service_connections WHERE id = 'conn-luyca'")
         .get() as { instance_uid: string; sync_seq: number };
       expect(connRow.instance_uid).toBe('inst-conn-luyca-v2');
       expect(connRow.sync_seq).toBe(0);
+      expect(reopen3.sqlite.prepare("SELECT payload_json FROM service_snapshots WHERE connection_id = 'conn-luyca'").get())
+        .toMatchObject({ payload_json: '{"ok":true}' });
+      expect(reopen3.applyMigrations(allMigrationsDir)).toEqual([]);
     } finally {
       reopen3.close();
     }
@@ -1556,6 +1560,7 @@ describe('Round 2 Review Regressions: Workload Pinning, TLS 1.3 4-Role Matrix, D
       expect(applied).toEqual([
         '0011_github_workflow_failures.sql',
         '0012_backfill_legacy_github_ci_failures.sql',
+        '0013_sub2api.sql',
       ]);
 
       const migratedCount = (
@@ -1965,7 +1970,7 @@ CREATE INDEX github_workflow_failures_repo
     const upgradedDb = new SqliteD1Database(dbPath);
     try {
       const newlyApplied = upgradedDb.applyMigrations(allMigrationsDir);
-      expect(newlyApplied).toEqual(['0012_backfill_legacy_github_ci_failures.sql']);
+      expect(newlyApplied).toEqual(['0012_backfill_legacy_github_ci_failures.sql', '0013_sub2api.sql']);
       // Re-running again is a strict idempotent no-op
       expect(upgradedDb.applyMigrations(allMigrationsDir)).toEqual([]);
 

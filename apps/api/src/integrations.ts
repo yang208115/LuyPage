@@ -23,6 +23,7 @@ import {
   rotateVaultSecrets,
   saveServiceConnection,
   syncServiceConnection,
+  markGithubThreadRead,
 } from '@luypage/persistence';
 import type { AppEnv } from './context';
 
@@ -163,6 +164,13 @@ export function registerIntegrationRoutes(app: Hono<AppEnv>): void {
         c.get('workloadPolicy'),
       ),
     );
+  });
+
+  app.post('/api/integrations/github/notifications/:id/read', async c => {
+    assertAdminForPrivilegedConfig(c);
+    const { masterKey, previousMasterKey } = resolveRequiredMasterKeys(c);
+    return c.json(await markGithubThreadRead(c.env.DB, c.get('ownerId'), c.req.param('id'),
+      masterKey, resolveTransport(c), previousMasterKey, c.get('workloadPolicy')));
   });
 
   app.post('/api/integrations/vault/rotate', async c => {

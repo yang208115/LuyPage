@@ -635,3 +635,261 @@ describe('Phase 3 integrations: Metapi, GitHub, Cloudflare, Custom HTTP, SSRF & 
     expect(savedLayout.data.desktop?.items).toHaveLength(6);
   });
 });
+
+it('syncs unread threads without legacy searches and writes individual reads only after GitHub accepts', async () => {
+  const owner = await createOwner();
+  let accepted = false;
+  let fail = false;
+  let patches = 0;
+  const urls: string[] = [];
+  const app = buildTestApp(async (req) => {
+    urls.push(req.url);
+    if (req.url.endsWith('/user')) return { ok: true, status: 200, text: '{"login":"dev"}' };
+    if (req.url.includes('/notifications?')) {
+      if (fail) return { ok: false, status: 403, text: '' };
+      return {
+        ok: true,
+        status: 200,
+        text: JSON.stringify(
+          ['PullRequest', 'Issue', 'CheckSuite'].map((type, i) => ({
+            id: String(i + 1),
+            unread: true,
+            reason: 'mention',
+            updated_at: '2026-01-01T00:00:00Z',
+            repository: { full_name: 'some/project' },
+            subject: {
+              type,
+              title: 'Thread ' + i,
+              url: 'https://api.github.com/repos/some/project/pulls/5',
+            },
+          })),
+        ),
+      };
+    }
+    if (req.url.endsWith('/notifications/threads/2') && req.method === 'PATCH') {
+      patches++;
+      return { ok: accepted, status: accepted ? 205 : 403, text: '' };
+    }
+    throw Error('unexpected');
+  });
+  const request = (path: string, method = 'GET', body?: unknown) =>
+    app.fetch(
+      new Request('http://localhost/api/integrations/' + path, {
+        method,
+        headers: { 'X-Test-Owner': owner, Origin: env.APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: body ? JSON.stringify(body) : undefined,
+      }),
+      env,
+    );
+  const overview = async () =>
+    ((await (await request('overview')).json()) as IntegrationsOverview).github!;
+  expect(
+    (
+      await request('connections', 'PUT', {
+        operationId: crypto.randomUUID(),
+        provider: 'github',
+        name: 'GitHub',
+        baseUrl: 'https://api.github.com',
+        authMode: 'bearer',
+        credentials: { bearerToken: 'test-notifications' },
+      })
+    ).ok,
+  ).toBe(true);
+  expect((await request('connections/github/sync', 'POST', {})).ok).toBe(true);
+  expect((await overview()).notifications?.map((n) => n.kind)).toEqual(['PR', 'Issue', 'Actions']);
+  expect(urls).toHaveLength(2);
+  expect((await request('github/notifications/999/read', 'POST', {})).ok).toBe(false);
+  expect((await request('github/notifications/2/read', 'POST', {})).status).toBe(502);
+  expect((await overview()).notifications).toHaveLength(3);
+  accepted = true;
+  expect((await request('github/notifications/2/read', 'POST', {})).ok).toBe(true);
+  expect(patches).toBe(2);
+  fail = true;
+  await request('connections/github/sync', 'POST', {});
+  const cached = await overview();
+  expect(cached.subsetStates?.notifications).toBe('failed');
+  expect(cached.notifications?.map((n) => n.id)).toEqual(['1', '3']);
+});
+
+it('separates zone traffic and per-account quota signals and keeps alerts open on denied analytics', async () => {
+  const owner = await createOwner();
+  let requests = 80000;
+  const app = buildTestApp(async (req) => {
+    const ok = (body: unknown) => ({ ok: true, status: 200, text: JSON.stringify(body) });
+    if (req.url.includes('/zones?'))
+      return ok({
+        result: [
+          { id: 'a', name: 'x.test', status: 'active', account: { name: 'Test', id: 'a'.repeat(32) } },
+        ],
+      });
+    if (req.url.includes('/d1/database')) return ok({ result: [{ uuid: 'db', name: 'Orders' }] });
+    const q = JSON.parse(req.body!).query;
+    if (q.includes('httpRequests1hGroups'))
+      return ok({
+        data: {
+          viewer: {
+            zones: [
+              {
+                httpRequests1hGroups: [
+                  { sum: { requests: 10, bytes: 100, cachedBytes: 40, threats: 1 } },
+                ],
+              },
+            ],
+          },
+        },
+      });
+    if (requests < 0) return ok({ errors: [{ message: 'not authorized for that account' }] });
+    const hour = '2026-12-29T02:00:00Z';
+    const dimensions = { databaseId: 'db', datetimeHour: hour };
+    const account = q.includes('workersInvocationsAdaptive')
+      ? {
+          workersInvocationsAdaptive: [
+            {
+              dimensions: { scriptName: 'worker', datetimeHour: hour },
+              sum: { requests, errors: 5, cpuTimeUs: 5230 },
+            },
+          ],
+        }
+      : q.includes('d1StorageAdaptiveGroups')
+        ? {
+            d1StorageAdaptiveGroups: [
+              { dimensions, max: { databaseSizeBytes: 201 } },
+              {
+                dimensions: { ...dimensions, datetimeHour: '2026-12-29T01:00:00Z' },
+                max: { databaseSizeBytes: 999 },
+              },
+            ],
+          }
+        : { d1AnalyticsAdaptiveGroups: [{ dimensions, sum: { rowsRead: 888, rowsWritten: 321 } }] };
+    return ok({ data: { viewer: { accounts: [account] } } });
+  });
+  const request = async (path: string, method = 'GET', body?: unknown) => {
+    const res = await app.fetch(
+      new Request('http://localhost/api/' + path, {
+        method,
+        headers: { 'X-Test-Owner': owner, Origin: env.APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: body ? JSON.stringify(body) : undefined,
+      }),
+      env,
+    );
+    expect(res.ok).toBe(true);
+    return res.json();
+  };
+  await request('integrations/connections', 'PUT', {
+    operationId: crypto.randomUUID(),
+    provider: 'cloudflare',
+    name: 'Cloudflare',
+    baseUrl: 'https://api.cloudflare.com/client/v4',
+    authMode: 'bearer',
+    credentials: { bearerToken: 'cf_test' },
+  });
+  async function sync() {
+    await request('integrations/connections/cloudflare/sync', 'POST', {});
+    return ((await request('integrations/overview')) as IntegrationsOverview).cloudflare!;
+  }
+  const first = await sync();
+  expect(first.traffic24h?.requests).toBe(10);
+  const account = first.accounts![0]!;
+  expect(account.totals).toEqual({ requests, reads: 888, writes: 321, storage: 201 });
+  expect(account.workers![0]!.cpuMs).toBe(5.23);
+  expect(account.databases[0]?.name).toBe('Orders');
+  const alerts = async () =>
+    ((await request('inbox')) as InboxPage).items.filter((i) => i.source === 'cloudflare');
+  expect(await alerts()).toMatchObject([{ severity: 'warning', targetView: 'hub-cloudflare' }]);
+  requests = 96000;
+  await sync();
+  expect(await alerts()).toMatchObject([{ severity: 'critical' }]);
+  requests = -1;
+  const denied = await sync();
+  expect(denied.accounts![0]?.totals.requests).toBeNull();
+  expect(denied.traffic24h?.requests).toBe(10);
+  expect(await alerts()).toMatchObject([{ severity: 'critical' }]);
+  requests = 0;
+  await sync();
+  expect((await alerts()).every((i) => i.severity === 'resolved')).toBe(true);
+});
+
+it('syncs Sub2API read-only, filters account data and preserves stats on partial or failed refreshes', async () => {
+  const owner = await createOwner();
+  let mode: 'ok' | 'restricted' | 'invalid' = 'ok';
+  const key = 'mock-sub2api-admin-key';
+  const secret = 'private-upstream-value';
+  const app = buildTestApp(async req => {
+    expect(req.provider).toBe('sub2api');
+    expect(req.method ?? 'GET').toBe('GET');
+    expect(req.authMode).toBe('header');
+    expect(req.credentials).toEqual({ headerName: 'x-api-key', headerValue: key });
+    const ok = (data: unknown) => ({ ok: true, status: 200, text: JSON.stringify({ code: 0, data }) });
+    const url = new URL(req.url);
+    if (url.pathname === '/site/api/v1/admin/dashboard/stats') {
+      if (mode === 'invalid') return { ok: true, status: 200, text: JSON.stringify({ code: 1, message: secret }) };
+      return ok({
+        today_requests: mode === 'restricted' ? 44 : 42, today_tokens: 193, today_actual_cost: 0.05,
+        today_cost: 0.15, total_requests: 501, total_tokens: 9861, active_users: 3, total_users: 5,
+        total_accounts: 2, normal_accounts: 0, error_accounts: 0, ratelimit_accounts: 1,
+        overload_accounts: 1, extra: secret,
+      });
+    }
+    if (url.pathname.endsWith('/trend')) return ok({ trend: [] });
+    if (url.pathname.endsWith('/models')) {
+      return ok({ start_date: '2026-12-20', end_date: '2026-12-27', models: [] });
+    }
+    if (mode === 'restricted') return { ok: false, status: 403, text: secret };
+    expect(url.pathname).toBe('/site/api/v1/admin/accounts');
+    expect(url.searchParams.get('lite')).toBe('true');
+    const page = Number(url.searchParams.get('page'));
+    const field = page === 1 ? 'rate_limit_reset_at' : 'overload_until';
+    return ok({
+      total: 2, items: [{
+        id: page, platform: 'openai', name: 'account-' + page, status: 'active',
+        [field]: '2099-05-01T00:00:00Z', credentials: { token: secret }, notes: secret,
+      }],
+    });
+  });
+  const request = (path: string, method = 'GET', body?: object) => app.fetch(
+    new Request('http://localhost/api/integrations/' + path, {
+      method, headers: { 'X-Test-Owner': owner, Origin: env.APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: body && JSON.stringify({ operationId: crypto.randomUUID(), ...body }),
+    }), env,
+  );
+  const overview = async () => (await (await request('overview')).json()) as IntegrationsOverview;
+  const sync = () => request('connections/sub2api/sync', 'POST', {});
+  const config = {
+    name: 'Sub2API', provider: 'sub2api', baseUrl: 'https://gateway.example/site/api/v1/',
+    authMode: 'header',
+  };
+  expect((await request('connections', 'PUT', config)).status).toBe(422);
+  const saved = await request('connections', 'PUT', { ...config, credentials: { headerValue: key } });
+  expect(saved.ok).toBe(true);
+  expect(await saved.text()).not.toContain(key);
+  const result = await sync();
+  expect(result.ok).toBe(true);
+  expect(await result.text()).not.toContain(secret);
+  const first = await overview();
+  expect(first.connections[0]?.lastStatus).toBe('ok');
+  expect(first.sub2api?.stats.todayActualCost).toBe(0.05);
+  expect(first.sub2api?.accountList?.map(a => a.status)).toEqual(['rate_limited', 'overloaded']);
+  expect(JSON.stringify(first)).not.toContain(key);
+  expect(JSON.stringify(first)).not.toContain(secret);
+
+  mode = 'restricted';
+  expect((await sync()).ok).toBe(true);
+  const partial = await overview();
+  expect(partial.connections[0]?.lastStatus).toBe('degraded');
+  expect(partial.sub2api?.stats.todayRequests).toBe(44);
+  expect(partial.sub2api?.accountList).toBeNull();
+
+  mode = 'invalid';
+  expect((await sync()).status).toBe(502);
+  const failed = await overview();
+  expect(failed.connections[0]?.lastStatus).toBe('error');
+  expect(failed.sub2api).toEqual(partial.sub2api);
+  expect(JSON.stringify(failed)).not.toContain(secret);
+
+  // A replacement key can have a narrower account scope.
+  const replaced = await request('connections', 'PUT', {
+    ...config, version: failed.connections[0]!.version, credentials: { headerValue: 'new-key' },
+  });
+  expect(replaced.ok).toBe(true);
+  expect((await overview()).sub2api).toBeNull();
+});

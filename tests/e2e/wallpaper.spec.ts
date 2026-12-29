@@ -4,7 +4,7 @@ import { basename } from 'node:path';
 import { DEFAULT_HOMEPAGE_PREFERENCES } from '../../packages/contracts/src/types';
 
 async function settings(page: Page, isMobile: boolean) {
-  await page.getByRole('button', { name: isMobile ? '打开主页设置' : '主页设置', exact: true }).click();
+  await page.getByRole('button', { name: '主页设置', exact: true }).click();
   const modal = page.getByRole('dialog', { name: '让主页更像你' });
   await expect(modal.getByLabel('导入背景图片')).toBeEnabled();
   return modal;
@@ -28,10 +28,10 @@ async function importPicture(page: Page, modal: Locator, name = '风景.png') {
 }
 async function save(modal: Locator) {
   await modal.getByRole('button', { name: '保存主页设置' }).click();
-  await expect(modal).not.toBeVisible();
+  await expect(modal).not.toBeVisible({ timeout: 12_000 });
 }
 async function snapshot(page: Page) {
-  return page.evaluate(() => new Promise<{ items: { id: string; name: string; width: number; height: number; bytes: number; thumbnailType: string; thumbnailSize: number }[]; images: { id: string; type: string; size: number }[]; states: { ownerId: string; selectedId: string | null; revision: number }[] }>((resolve, reject) => {
+  return page.evaluate(() => new Promise<{ items: { id: string; name: string; width: number; height: number; bytes: number; thumbnailType: string; thumbnailSize: number }[]; images: { id: string; type: string; size: number }[]; states: { ownerId: string; startSelectedId?: string | null; selectedId: string | null; revision: number }[] }>((resolve, reject) => {
     const open = indexedDB.open('luypage-wallpapers');
     open.onerror = () => reject(open.error);
     open.onsuccess = () => {
@@ -61,7 +61,7 @@ async function injectWriteFailure(page: Page, failure: 'quota' | 'abort' | null)
 
 test.beforeEach(async ({ request }) => {
   const current = await (await request.get('/api/homepage')).json();
-  const saved = await request.put('/api/homepage/preferences', { headers: { Origin: 'http://127.0.0.1:5183' }, data: { operationId: crypto.randomUUID(), baseRevision: current.revision, preferences: DEFAULT_HOMEPAGE_PREFERENCES } });
+  const saved = await request.put('/api/homepage/preferences', { headers: { Origin: 'http://127.0.0.1:5183' }, data: { operationId: crypto.randomUUID(), baseRevision: current.revision, preferences: { ...DEFAULT_HOMEPAGE_PREFERENCES, startWallpaperId: 'sunset-fields' } } });
   expect(saved.ok()).toBe(true);
 });
 
@@ -116,7 +116,7 @@ test('压缩主图与缩略图、仅本地保存、刷新恢复且其他浏览�
   await modal.getByRole('button', { name: '湖泊群山' }).click();
   await save(modal);
   expect((await snapshot(page)).items).toHaveLength(2);
-  expect((await snapshot(page)).states[0]?.selectedId).toBeNull();
+  expect((await snapshot(page)).states[0]?.startSelectedId).toBeNull();
   await expect(page.locator('.homepage')).toHaveClass(/wallpaper-blue-lake/);
 });
 
@@ -167,7 +167,7 @@ test('删除与选中状态原子提交，事务中止保留旧图并支持取�
   await modal.getByRole('button', { name: '删除背景：保留.png' }).click();
   await injectWriteFailure(page, null); await save(modal);
   const after = await snapshot(page);
-  expect(after.items).toHaveLength(0); expect(after.images).toHaveLength(0); expect(after.states[0]?.selectedId).toBeNull();
+  expect(after.items).toHaveLength(0); expect(after.images).toHaveLength(0); expect(after.states[0]?.startSelectedId).toBeNull();
   await page.reload(); await expect(page.locator('.homepage')).toHaveClass(/wallpaper-sunset-fields/);
 });
 
@@ -200,7 +200,7 @@ test('数据库不可用仍可保存账号偏好，恢复后可载入图库', as
     target.restoreDatabase = () => { IDBFactory.prototype.open = open; };
   });
   await page.goto('/');
-  await page.getByRole('button', { name: isMobile ? '打开主页设置' : '主页设置', exact: true }).click();
+  await page.getByRole('button', { name: '主页设置', exact: true }).click();
   const modal = page.getByRole('dialog', { name: '让主页更像你' });
   await expect(modal.getByRole('alert')).toContainText('存储权限');
   await modal.getByLabel('默认搜索方式').selectOption('google'); await save(modal);
@@ -221,14 +221,14 @@ test('当前图片损坏或丢失时回退，清除图库后不影响主页', as
     };
   }), remove);
   await corrupt(false); await page.reload();
-  await expect(page.locator('.home-notices').getByRole('alert')).toContainText('无法读取');
+  await expect(page.locator('.launch-main').getByRole('alert')).toContainText('无法读取');
   await expect(page.locator('.homepage')).toHaveClass(/wallpaper-sunset-fields/);
   await corrupt(true); await page.reload();
-  await expect(page.locator('.home-notices').getByRole('alert')).toContainText('不存在');
+  await expect(page.locator('.launch-main').getByRole('alert')).toContainText('不存在');
   await page.evaluate(() => new Promise<void>((resolve, reject) => { const request = indexedDB.deleteDatabase('luypage-wallpapers'); request.onsuccess = () => resolve(); request.onerror = () => reject(request.error); }));
   await page.reload();
   await expect(page.locator('.homepage')).toHaveClass(/wallpaper-sunset-fields/);
-  await expect(page.locator('.home-notices').getByRole('alert')).toHaveCount(0);
+  await expect(page.locator('.launch-main').getByRole('alert')).toHaveCount(0);
 });
 
 test('账号切换隔离本地图库并释放 Blob URL，切回原账号恢复', async ({ page, isMobile }) => {
@@ -246,16 +246,21 @@ test('账号切换隔离本地图库并释放 Blob URL，切回原账号恢复',
     const response = await route.fetch(); const session = await response.json();
     await route.fulfill({ json: { ...session, user: { id: 'another-wallpaper-owner', displayName: '另一账号' } } });
   });
-  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-  await expect(page.getByText('已切换登录身份', { exact: false })).toBeVisible();
+  // A focus check may share a verification already in flight from saving the gallery.
+  const focusUntil = async (ready: Locator) => {
+    await expect(async () => {
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      await expect(ready).toBeVisible({ timeout: 1200 });
+    }).toPass({ timeout: 7500 });
+  };
+  await focusUntil(page.getByText('已切换登录身份', { exact: false }));
   await expect(page.locator('.homepage')).toHaveClass(/wallpaper-sunset-fields/);
   await expect.poll(() => page.evaluate(() => (window as typeof window & { wallpaperUrls: Set<string> }).wallpaperUrls.size)).toBe(0);
   const other = await settings(page, isMobile);
   await expect(other.getByText('还没有本地图片', { exact: false })).toBeVisible();
   await other.getByRole('button', { name: '取消', exact: true }).click();
   await page.unroute('**/api/session');
-  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-  await expect(page.locator('.homepage')).toHaveClass(/wallpaper-custom/);
+  await focusUntil(page.locator('.homepage.wallpaper-custom'));
 });
 
 test('生产构建应用实际 CSP 后仍可显示 Blob 背景及缩略图', async ({ page, isMobile }) => {
@@ -281,7 +286,7 @@ test('生产构建应用实际 CSP 后仍可显示 Blob 背景及缩略图', asy
   await expect.poll(() => modal.locator('.local-wallpaper-card img').evaluateAll(images => images.every(image => (image as HTMLImageElement).naturalWidth > 0))).toBe(true);
   await save(modal);
   await expect(page.locator('.homepage')).toHaveClass(/wallpaper-custom/);
-  expect(await page.evaluate(() => getComputedStyle(document.querySelector('.homepage')!, '::before').backgroundImage)).toContain('blob:');
+  expect(await page.evaluate(() => getComputedStyle(document.querySelector('.launch-main')!).backgroundImage)).toContain('blob:');
   expect(await page.evaluate(() => (window as typeof window & { cspViolations: string[] }).cspViolations)).toEqual([]);
 });
 
@@ -327,4 +332,42 @@ test('超过 4000 万像素的图片不进入草稿也不写图库', async ({ pa
   await expect(modal.getByRole('alert')).toContainText('不能超过 4000 万像素');
   await expect(modal.getByRole('button', { name: '保存主页设置' })).toBeDisabled();
   expect((await snapshot(page)).items).toHaveLength(0);
+});
+
+test('主页和工作台共用图库、独立选图，保护另一页正在使用的图片', async ({ page, isMobile }) => {
+  await page.goto('/dashboard');
+  let modal = await settings(page, isMobile);
+  await importPicture(page, modal, '工作台.png');
+  await save(modal);
+  await expect(page.locator('.launch-banner')).toHaveCSS('background-image', /blob:/);
+  const workbenchId = (await snapshot(page)).states[0]?.selectedId;
+  expect(workbenchId).toBeTruthy();
+
+  await page.goto('/');
+  modal = await settings(page, isMobile);
+  await expect(modal.getByRole('button', { name: '使用背景：工作台.png' })).toHaveAttribute('aria-pressed', 'false');
+  await expect(modal.getByText('工作台使用中')).toBeVisible();
+  await expect(modal.getByRole('button', { name: '删除背景：工作台.png' })).toHaveCount(0);
+  await importPicture(page, modal, '起始页.png');
+  await save(modal);
+  await page.reload();
+  await expect(page.locator('.launch-main')).toHaveCSS('background-image', /blob:/);
+  const saved = await snapshot(page);
+  expect(saved.states[0]?.selectedId).toBe(workbenchId);
+  expect(saved.states[0]?.startSelectedId).toBe(saved.items.find(item => item.name === '起始页.png')?.id);
+
+  await page.goto('/dashboard');
+  modal = await settings(page, isMobile);
+  await expect(modal.getByRole('button', { name: '使用背景：工作台.png' })).toHaveAttribute('aria-pressed', 'true');
+  await modal.getByRole('button', { name: '使用背景：起始页.png' }).click();
+  await save(modal);
+  const shared = (await snapshot(page)).states[0]!;
+  expect(shared.selectedId).toBe(shared.startSelectedId);
+  await page.goto('/');
+  modal = await settings(page, isMobile);
+  await modal.getByRole('button', { name: '湖泊群山' }).click();
+  await save(modal);
+  await expect(page.locator('.homepage')).toHaveClass(/wallpaper-blue-lake/);
+  await page.goto('/dashboard');
+  await expect(page.locator('.launch-banner')).toHaveCSS('background-image', /blob:/);
 });

@@ -10,7 +10,7 @@ import { ApiError, useCommand } from './api';
 import { useSession } from './session';
 import { ErrorNotice, Modal, useBeforeUnload } from './ui';
 import { SEARCH_OPTIONS, WALLPAPERS } from './homepage-model';
-import { addWallpaper, removeWallpaper, wallpaperDirty, wallpaperDraft, WallpaperError, type WallpaperDraft } from './wallpaper-model';
+import { addWallpaper, removeWallpaper, wallpaperDirty, wallpaperDraft, WallpaperError, type WallpaperDraft, type WallpaperTarget } from './wallpaper-model';
 import { readWallpaperGallery, saveWallpaperGallery } from './wallpaper-storage';
 import { prepareWallpaper } from './wallpaper-image';
 import { WallpaperGallery } from './WallpaperGallery';
@@ -38,6 +38,7 @@ const SECTION_LINKS = [
 ];
 
 export function HomepageSettings({
+  wallpaperTarget,
   draft,
   onChange,
   onClose,
@@ -46,6 +47,7 @@ export function HomepageSettings({
   navigationGuard,
   appearanceTargets,
 }: {
+  wallpaperTarget: WallpaperTarget;
   appearanceTargets: { id: string; label: string }[];
   draft: HomepageDraft;
   onChange: (draft: HomepageDraft) => void;
@@ -58,7 +60,10 @@ export function HomepageSettings({
   const command = useCommand(send);
   const client = useQueryClient();
   const initial = useRef(JSON.stringify(draft.preferences));
-  const savedBuiltin = useRef(draft.preferences.wallpaperId);
+  const isStart = wallpaperTarget === 'start';
+  const wallpaperKey = isStart ? 'startWallpaperId' : 'wallpaperId';
+  const selectedBuiltin = draft.preferences[wallpaperKey] ?? 'blue-lake';
+  const savedBuiltin = useRef(draft.preferences[wallpaperKey]);
   const current = useRef(draft);
   current.current = draft;
   const live = useRef(true);
@@ -100,14 +105,14 @@ export function HomepageSettings({
       live.current = false;
       galleryLoad.current += 1;
     };
-  }, [session.user.id]);
+  }, [session.user.id, wallpaperTarget]);
 
   async function loadGallery() {
     const generation = ++galleryLoad.current;
     setLocalReading(true);
     setLocalError(null);
     try {
-      const gallery = await readWallpaperGallery(session.user.id);
+      const gallery = await readWallpaperGallery(session.user.id, wallpaperTarget);
       if (!live.current || generation !== galleryLoad.current) return;
       change({ ...current.current, local: wallpaperDraft(gallery) });
       setImportErrors([]);
@@ -167,7 +172,7 @@ export function HomepageSettings({
         });
         if (!live.current) return;
         initial.current = JSON.stringify(result.data);
-        savedBuiltin.current = result.data.wallpaperId;
+        savedBuiltin.current = result.data[wallpaperKey];
         next = { ...next, preferences: result.data, baseRevision: result.revision };
         change(next);
         client.setQueryData<Homepage>(['private', session.user.id, 'homepage'], previous =>
@@ -177,7 +182,7 @@ export function HomepageSettings({
         setPartialSave(wallpaperDirty(next.local));
       }
       if (wallpaperDirty(next.local)) {
-        const saved = await saveWallpaperGallery(next.local!);
+        const saved = await saveWallpaperGallery(next.local!, wallpaperTarget);
         if (!live.current) return;
         change({ ...next, local: wallpaperDraft(saved) });
       }
@@ -232,21 +237,23 @@ export function HomepageSettings({
       <fieldset disabled={busy} className="flex flex-col gap-4">
         {/* Wallpaper & Gallery */}
         <Card id="section-wallpaper" className="flex flex-col gap-3 p-4 shadow-none">
-          <h3 className="text-sm font-semibold text-foreground">窗外的风景</h3>
+          <h3 className="text-sm font-semibold text-foreground">{isStart ? '浏览器主页背景' : '工作台背景'}</h3>
+          <p className="text-xs text-muted-foreground">
+            {isStart ? '选择下方壁纸或导入自己的图片，不影响工作台。' : '此处更换工作台背景，不影响浏览器主页。'}
+          </p>
           <div className="grid grid-cols-3 gap-2.5">
             {WALLPAPERS.map(wallpaper => {
-              const selected = !draft.local?.selectedId && draft.preferences.wallpaperId === wallpaper.id;
+              const selected = !draft.local?.selectedId && selectedBuiltin === wallpaper.id;
               return (
                 <button
                   type="button"
                   key={wallpaper.id}
                   aria-pressed={selected}
-                  disabled={!draft.local}
                   onClick={() =>
                     change({
                       ...current.current,
-                      preferences: { ...current.current.preferences, wallpaperId: wallpaper.id },
-                      local: { ...current.current.local!, selectedId: null },
+                      preferences: { ...current.current.preferences, [wallpaperKey]: wallpaper.id },
+                      local: current.current.local && { ...current.current.local, selectedId: null },
                     })
                   }
                   className={cn(
@@ -271,6 +278,7 @@ export function HomepageSettings({
           </div>
           <WallpaperGallery
             draft={draft.local}
+            otherPage={isStart ? '工作台' : '浏览器主页'}
             importing={importing}
             errors={importErrors}
             onImport={files => void importImages(files)}
@@ -282,7 +290,7 @@ export function HomepageSettings({
                 local: removeWallpaper(local, id),
                 preferences:
                   local.selectedId === id
-                    ? { ...current.current.preferences, wallpaperId: savedBuiltin.current }
+                    ? { ...current.current.preferences, [wallpaperKey]: savedBuiltin.current }
                     : current.current.preferences,
               });
             }}
@@ -446,7 +454,7 @@ export function HomepageSettings({
           <AlertTitle>账号中的最新设置</AlertTitle>
           <AlertDescription>
             <p>
-              {WALLPAPERS.find(item => item.id === latest.preferences.wallpaperId)?.name} ·{' '}
+              {WALLPAPERS.find(item => item.id === (latest.preferences[wallpaperKey] ?? 'blue-lake'))?.name} ·{' '}
               {SEARCH_OPTIONS.find(item => item.id === latest.preferences.searchProvider)?.name} ·{' '}
               时钟{latest.preferences.showClock ? '显示' : '隐藏'} ·{' '}
               日历{latest.preferences.showCalendar ? '显示' : '隐藏'} ·{' '}
@@ -460,7 +468,7 @@ export function HomepageSettings({
                 onClick={() => {
                   if (!window.confirm('使用最新账号设置替换当前账号设置预览？本地图库草稿会保留。')) return;
                   initial.current = JSON.stringify(latest.preferences);
-                  savedBuiltin.current = latest.preferences.wallpaperId;
+                  savedBuiltin.current = latest.preferences[wallpaperKey];
                   change({ ...current.current, preferences: { ...latest.preferences }, baseRevision: latest.revision });
                   setLatest(null);
                   command.clearError();

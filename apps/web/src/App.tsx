@@ -20,12 +20,13 @@ import { BatchEditor } from './BatchEditor';
 import { CollectionManager } from './CollectionManager';
 import { Settings, type SettingsSection } from './Settings';
 import type { SettingsProviderFilter } from './ServiceConnectionSettings';
+import { CloudflareHubPage } from './CloudflareHubPage';
 import { DevHubPage } from './DevHubPage';
 import { HomePage } from './HomePage';
 import { InboxPage } from './InboxPage';
 import { LuycaHubPage, type LuycaHubTab } from './LuycaHubPage';
 import { MemosPage } from './MemosPage';
-import { MetapiHubPage } from './MetapiHubPage';
+import { AiGatewayHubPage } from './AiGatewayHubPage';
 import { NekopsHubPage } from './NekopsHubPage';
 import { TodosPage } from './TodosPage';
 import type { BookmarkMenuAction } from './bookmark-context-menu';
@@ -86,7 +87,7 @@ export function App() {
   }
 
   const { state: nav, navigate } = useNavigation(leaveLayout);
-  const isHomepage = nav.view === 'home';
+  const isHomepage = nav.view === 'home' || nav.view === 'dashboard' || nav.view === 'desktop';
   const isMemos = nav.view === 'memos';
   const isTodos = nav.view === 'todos';
   const isInbox = nav.view === 'inbox';
@@ -94,14 +95,15 @@ export function App() {
   const isHubCa = nav.view === 'hub-ca';
   const isHubOps = nav.view === 'hub-ops';
   const isHubAi = nav.view === 'hub-ai';
+  const isCloud = nav.view === 'hub-cloudflare';
   const isHubDev = nav.view === 'hub-dev';
   const isCustomPage =
-    isMemos || isTodos || isInbox || isSettings || isHubCa || isHubOps || isHubAi || isHubDev;
+    isMemos || isTodos || isInbox || isSettings || isHubCa || isHubOps || isHubAi || isHubDev || isCloud;
 
   useEffect(() => {
     document.title = `LuyPage · ${
-      nav.view === 'home'
-        ? '个人工作台'
+      isHomepage
+        ? nav.view === 'dashboard' ? '日常工作台' : nav.view === 'home' && !nav.workspace ? '浏览器主页' : '自定义桌面'
         : nav.view === 'memos'
           ? '备忘录'
           : nav.view === 'todos'
@@ -115,14 +117,14 @@ export function App() {
                   : nav.view === 'hub-ops'
                     ? 'NekOps 运维与资产台'
                     : nav.view === 'hub-ai'
-                      ? 'Metapi AI 网关台'
-                      : nav.view === 'hub-dev'
-                        ? 'GitHub 研发与 CI 台'
+                      ? 'AI 网关台'
+                      : isCloud ? 'Cloudflare 云服务台' : nav.view === 'hub-dev'
+                        ? 'GitHub 收件箱'
                         : nav.view === 'trash'
                           ? '回收站'
                           : '收藏管理'
     }`;
-  }, [nav.view]);
+  }, [nav.view, nav.workspace, isHomepage]);
 
   const { bootstrap, layout, refresh, freshLayout } = useWorkspace(
     !isHomepage || !!editor || !!manager || isSettings,
@@ -530,8 +532,12 @@ export function App() {
     return (
       <>
         <HomePage
+          key={nav.view + ':' + nav.workspace}
+          mode={nav.view === 'dashboard' ? 'dashboard' : nav.view === 'desktop' || nav.workspace ? 'desktop' : 'start'}
+          onStart={() => navigateTo({ ...emptyNavigation, view: 'home' })}
+          onDashboard={() => navigateTo({ ...emptyNavigation, view: 'dashboard' })}
           workspaceSlug={nav.workspace}
-          onSelectWorkspace={slug => navigateTo({ ...emptyNavigation, view: 'home', workspace: slug })}
+          onSelectWorkspace={slug => navigateTo({ ...emptyNavigation, view: slug ? 'home' : 'desktop', workspace: slug })}
           onLibrary={(groupId, q) => navigateTo({ ...emptyNavigation, groupId: groupId ?? '', q: q ?? '' })}
           onMemos={q => navigateTo({ ...emptyNavigation, view: 'memos', q: q ?? '' })}
           onTodos={q => navigateTo({ ...emptyNavigation, view: 'todos', q: q ?? '' })}
@@ -541,7 +547,8 @@ export function App() {
             navigateTo({ ...emptyNavigation, view: 'hub-ca' });
           }}
           onHubOps={() => navigateTo({ ...emptyNavigation, view: 'hub-ops' })}
-          onHubAi={() => navigateTo({ ...emptyNavigation, view: 'hub-ai' })}
+          onHubAi={gateway => navigateTo({ ...emptyNavigation, view: 'hub-ai', gateway })}
+          onCloud={() => navigateTo({ ...emptyNavigation, view: 'hub-cloudflare' })}
           onHubDev={() => navigateTo({ ...emptyNavigation, view: 'hub-dev' })}
           onTrash={() => navigateTo({ ...emptyNavigation, view: 'trash' })}
           onAdd={add}
@@ -597,10 +604,11 @@ export function App() {
     onHubCa: () => navigateTo({ ...emptyNavigation, view: 'hub-ca' }),
     onHubOps: () => navigateTo({ ...emptyNavigation, view: 'hub-ops' }),
     onHubAi: () => navigateTo({ ...emptyNavigation, view: 'hub-ai' }),
+    onCloud: () => navigateTo({ ...emptyNavigation, view: 'hub-cloudflare' }),
     onHubDev: () => navigateTo({ ...emptyNavigation, view: 'hub-dev' }),
     activeNav: (isSettings
       ? 'settings'
-      : isHubDev
+      : isCloud ? 'hub-cloudflare' : isHubDev
         ? 'hub-dev'
         : isHubAi
           ? 'hub-ai'
@@ -631,6 +639,7 @@ export function App() {
       | 'hub-ca'
       | 'hub-ops'
       | 'hub-ai'
+      | 'hub-cloudflare'
       | 'hub-dev'
       | 'filtered',
     counts: data?.counts,
@@ -644,7 +653,7 @@ export function App() {
           tagIds: nav.tagIds.includes(tag.id) ? nav.tagIds.filter(id => id !== tag.id) : [...nav.tagIds, tag.id],
         }),
     })),
-    onHome: () => navigateTo({ ...emptyNavigation, view: 'home' }),
+    onHome: () => navigateTo({ ...emptyNavigation, view: 'dashboard' }),
     onAll: () => navigateTo({ ...emptyNavigation }),
     onPinned: () => navigateTo({ ...emptyNavigation, pinned: true }),
     onMemos: () => navigateTo({ ...emptyNavigation, view: 'memos' }),
@@ -657,6 +666,14 @@ export function App() {
   };
 
   const commandEntries: CommandEntry[] = [
+    {
+      id: 'nav:dashboard',
+      group: '视图导航',
+      label: '日常工作台',
+      icon: COMMAND_ICONS.layout,
+      keywords: 'dashboard 工作台',
+      run: () => navigateTo({ ...emptyNavigation, view: 'dashboard' }),
+    },
     {
       id: 'nav:home',
       group: '视图导航',
@@ -711,12 +728,25 @@ export function App() {
       label: 'Metapi AI 网关与路由台',
       icon: COMMAND_ICONS.ai,
       keywords: 'metapi ai llm token 消费 模型 渠道 路由 余额',
-      run: () => navigateTo({ ...emptyNavigation, view: 'hub-ai' }),
+      run: () => navigateTo({ ...emptyNavigation, view: 'hub-ai', gateway: 'metapi' }),
+    },
+    {
+      id: 'nav:hub-sub2api',
+      group: '基础设施与研发',
+      label: 'Sub2API AI 网关台',
+      icon: COMMAND_ICONS.ai,
+      keywords: 'sub2api ai llm token 全站 用量 账号 限流',
+      run: () => navigateTo({ ...emptyNavigation, view: 'hub-ai', gateway: 'sub2api' }),
+    },
+    {
+      id: 'nav:hub-cloudflare', group: '基础设施与研发', label: 'Cloudflare 云服务台',
+      icon: COMMAND_ICONS.ops, keywords: 'cloudflare cf workers d1 域名 额度 用量',
+      run: () => navigateTo({ ...emptyNavigation, view: 'hub-cloudflare' }),
     },
     {
       id: 'nav:hub-dev',
       group: '基础设施与研发',
-      label: 'GitHub 研发动态与 CI 台',
+      label: 'GitHub 收件箱',
       icon: COMMAND_ICONS.dev,
       keywords: 'github pr issue actions ci 研发 仓库',
       run: () => navigateTo({ ...emptyNavigation, view: 'hub-dev' }),
@@ -848,7 +878,7 @@ export function App() {
             <Settings
               initialSection={settingsFocus.section}
               initialProvider={settingsFocus.provider}
-              onBackHome={() => navigateTo({ ...emptyNavigation, view: 'home' })}
+              onBackHome={() => navigateTo({ ...emptyNavigation, view: 'dashboard' })}
               onOpenCommandPalette={() => setPaletteOpen(true)}
               onManage={openManager}
               onLayout={() => void startLayout()}
@@ -869,11 +899,15 @@ export function App() {
               onNotify={notify}
             />
           ) : isHubAi ? (
-            <MetapiHubPage
-              onOpenSettings={() => openSettingsPage('integrations', 'metapi')}
+            <AiGatewayHubPage
+              gateway={nav.gateway}
+              onSelect={gateway => navigateTo({ ...emptyNavigation, view: 'hub-ai', gateway })}
+              onOpenSettings={gateway => openSettingsPage('integrations', gateway)}
               onOpenCommandPalette={() => setPaletteOpen(true)}
               onNotify={notify}
             />
+          ) : isCloud ? (
+            <CloudflareHubPage onOpenSettings={() => openSettingsPage('integrations', 'cloudflare')} />
           ) : isHubDev ? (
             <DevHubPage
               onOpenSettings={() => openSettingsPage('integrations', 'github')}

@@ -26,6 +26,7 @@ import {
 } from './ServiceConnectionSettings';
 import { TransferSettings } from './TransferSettings';
 import { useSession } from './session';
+import { resolveLoginDevice } from './login-device';
 import { ErrorNotice } from './ui';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -119,7 +120,7 @@ export function Settings({
     {
       id: 'integrations',
       label: '服务连接器',
-      description: 'LuyCA、NekOps、Metapi、GitHub 与云服务',
+      description: 'LuyCA、NekOps、Metapi、Sub2API、GitHub 与云服务',
       icon: <PlugZap className="size-4" />,
       badge: enabledConnectionsCount > 0 ? enabledConnectionsCount : undefined,
     },
@@ -161,6 +162,7 @@ export function Settings({
   ];
 
   const workloadPolicy = integrations.data?.workloadPolicy;
+  const loginDevice = resolveLoginDevice(session, integrations.data?.luyca);
 
   return (
     <div className="flex flex-col gap-6">
@@ -176,7 +178,7 @@ export function Settings({
             )}
           </div>
           <p className="mt-1 max-w-2xl text-xs leading-relaxed text-muted-foreground">
-            管理外部服务连接器、AI 助手、主题外观、书签备份与当前身份会话。各工作空间专属壁纸与问候语可在工作台主页点「主页设置」单独调整。
+            管理外部服务连接器、AI 助手、主题外观、书签备份与当前身份会话。浏览器主页和日常工作台的背景可在各自的「主页设置」中调整。
           </p>
         </div>
 
@@ -307,7 +309,7 @@ export function Settings({
                       自动获取网站图标
                     </h2>
                     <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-                      开启后在保存书签时仅按目标域名拉取网站图标；获取失败自动回退到首字母图标，已选内置图标不受影响。
+                      开启后优先显示缓存图标，服务器会将网站域名发送给 Google 获取或更新图标。没有可用图片时显示首字母，已选内置图标不受影响。
                     </p>
                   </div>
                   <Switch
@@ -432,6 +434,18 @@ export function Settings({
                           : 'Cloudflare Access'}
                     </p>
                   </div>
+                  {loginDevice && (
+                    <div className="min-w-0 sm:col-span-2">
+                      <span className="text-muted-foreground">当前登录设备</span>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1">
+                        <span className="flex min-w-0 items-center gap-1.5 text-sm font-semibold">
+                          <Monitor aria-hidden="true" className="size-4 shrink-0 text-primary" />
+                          <bdi className="min-w-0 [overflow-wrap:anywhere]">{loginDevice.name}</bdi>
+                        </span>
+                        <span className="text-muted-foreground">{loginDevice.source}</span>
+                      </div>
+                    </div>
+                  )}
                   {session.spiffeId && (
                     <div className="sm:col-span-2">
                       <span className="text-muted-foreground">当前浏览器证书 SPIFFE 标识</span>

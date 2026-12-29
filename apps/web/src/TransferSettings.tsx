@@ -11,7 +11,7 @@ import { Card } from '@/components/ui/card';
 import { NativeSelect } from '@/components/ui/native-select';
 
 export function TransferSettings({ onBusy }: { onBusy: (busy: boolean) => void }) {
-  const { send } = useSession();
+  const { send, session } = useSession();
   const { refresh } = useWorkspace(false, false);
   const command = useCommand(send);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -42,17 +42,33 @@ export function TransferSettings({ onBusy }: { onBusy: (busy: boolean) => void }
     }
   }
 
-  async function confirmImport() {
+  const canSeed = (session.authMode === 'mtls' || session.authMode === 'local') && !!preview?.icons.length;
+
+  async function confirmImport(iconsOnly = false) {
     if (!preview || busy) return;
     working(true);
     setError(null);
     try {
-      const result = await command.execute<ImportResult>('/api/imports', 'POST', { document: preview.document });
-      setMessage(
-        `导入完成：新增 ${result.imported} 条，跳过 ${result.skipped} 条重复链接${preview.ignored ? `及 ${preview.ignored} 条非 HTTP / HTTPS 书签` : ''}。`,
-      );
+      let summary = '';
+      if (!iconsOnly) {
+        const result = await command.execute<ImportResult>('/api/imports', 'POST', { document: preview.document });
+        summary = `导入完成，新增 ${result.imported} 条，跳过 ${result.skipped} 条重复链接${preview.ignored ? `及 ${preview.ignored} 条非 HTTP / HTTPS 书签` : ''}。`;
+      }
+      setMessage(summary);
+      if (canSeed) {
+        try {
+          const { added } = await send<{ added: number }>('/api/icon-cache/seed', {
+            method: 'POST', body: JSON.stringify(preview.icons),
+          });
+          setMessage(`${summary}已为 ${added} 个域名补充图标。`);
+        } catch (cause) {
+          setError(cause instanceof Error ? cause : new Error('图标缓存写入失败。'));
+          if (!iconsOnly) await refresh();
+          return;
+        }
+      }
       setPreview(null);
-      await refresh();
+      if (!iconsOnly) await refresh();
     } catch {
       /* Preserve the preview and command ID for retry after a lost response. */
     } finally {
@@ -134,6 +150,11 @@ export function TransferSettings({ onBusy }: { onBusy: (busy: boolean) => void }
           <p className="text-muted-foreground">
             同名分组和标签将合并；已有链接（含回收站）将跳过，保留原有内容。嵌套文件夹按路径合并为分组。
           </p>
+          {canSeed && (
+            <p className="text-muted-foreground">
+              检测到 {preview.icons.length} 个域名的内嵌图标。导入时会补充缺失的图标，也可仅为已有收藏补图。开启「自动获取网站图标」后显示。
+            </p>
+          )}
           <ul className="max-h-28 list-disc overflow-auto pl-5 text-muted-foreground">
             {preview.document.bookmarks.slice(0, 5).map((item, index) => (
               <li key={index}>{item.title || item.url}</li>
@@ -143,6 +164,11 @@ export function TransferSettings({ onBusy }: { onBusy: (busy: boolean) => void }
             <Button size="sm" disabled={busy || !preview.document.bookmarks.length} onClick={() => void confirmImport()}>
               确认导入
             </Button>
+            {canSeed && (
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => void confirmImport(true)}>
+                仅补充图标
+              </Button>
+            )}
             <Button
               variant="outline"
               size="sm"

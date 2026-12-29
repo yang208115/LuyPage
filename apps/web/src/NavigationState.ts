@@ -3,6 +3,8 @@ import type { BookmarkQuery, Sort } from '@luypage/contracts';
 
 export type WorkspaceView =
   | 'home'
+  | 'dashboard'
+  | 'desktop'
   | 'library'
   | 'trash'
   | 'memos'
@@ -12,10 +14,14 @@ export type WorkspaceView =
   | 'hub-ca'
   | 'hub-ops'
   | 'hub-ai'
+  | 'hub-cloudflare'
   | 'hub-dev';
+
+export type AiGateway = 'metapi' | 'sub2api';
 
 export interface NavigationState {
   view: WorkspaceView;
+  gateway?: AiGateway;
   workspace: string;
   q: string;
   groupId: string;
@@ -26,6 +32,7 @@ export interface NavigationState {
 
 export const emptyNavigation: NavigationState = {
   view: 'library',
+  gateway: undefined,
   workspace: '',
   q: '',
   groupId: '',
@@ -37,6 +44,8 @@ export const emptyNavigation: NavigationState = {
 const WORKSPACE_SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
 
 const PATH_TO_VIEW: Record<string, WorkspaceView> = {
+  '/dashboard': 'dashboard',
+  '/workspace': 'desktop',
   '/bookmarks': 'library',
   '/bookmarks/trash': 'trash',
   '/trash': 'trash',
@@ -47,11 +56,14 @@ const PATH_TO_VIEW: Record<string, WorkspaceView> = {
   '/hub/ca': 'hub-ca',
   '/hub/ops': 'hub-ops',
   '/hub/ai': 'hub-ai',
+  '/hub/cloudflare': 'hub-cloudflare',
   '/hub/dev': 'hub-dev',
 };
 
 const VIEW_TO_PATH: Record<WorkspaceView, string> = {
   home: '/',
+  dashboard: '/dashboard',
+  desktop: '/workspace',
   library: '/bookmarks',
   trash: '/bookmarks/trash',
   memos: '/memos',
@@ -61,12 +73,15 @@ const VIEW_TO_PATH: Record<WorkspaceView, string> = {
   'hub-ca': '/hub/ca',
   'hub-ops': '/hub/ops',
   'hub-ai': '/hub/ai',
+  'hub-cloudflare': '/hub/cloudflare',
   'hub-dev': '/hub/dev',
 };
 
 function parseQueryView(viewParam: string | null): WorkspaceView | null {
   switch (viewParam) {
     case 'home':
+    case 'dashboard':
+    case 'desktop':
     case 'library':
     case 'trash':
     case 'memos':
@@ -76,6 +91,7 @@ function parseQueryView(viewParam: string | null): WorkspaceView | null {
     case 'hub-ca':
     case 'hub-ops':
     case 'hub-ai':
+    case 'hub-cloudflare':
     case 'hub-dev':
       return viewParam;
     default:
@@ -119,8 +135,10 @@ export function parseNavigation(search: string, pathname = '/'): NavigationState
   const workspace =
     resolvedView === 'home' ? pathWorkspace || queryWorkspace : '';
 
+  const gateway = resolvedView === 'hub-ai' ? params.get('gateway') : null;
   return {
     view: resolvedView,
+    gateway: gateway === 'metapi' || gateway === 'sub2api' ? gateway : undefined,
     workspace,
     q: (params.get('q') ?? '').slice(0, 2000),
     groupId: params.get('groupId') ?? '',
@@ -144,6 +162,7 @@ export function navigationUrl(state: NavigationState): string {
       : VIEW_TO_PATH[state.view];
 
   const params = new URLSearchParams();
+  if (state.view === 'hub-ai' && state.gateway) params.set('gateway', state.gateway);
   if (state.q) params.set('q', state.q);
   if (state.groupId) params.set('groupId', state.groupId);
   if (state.tagIds.length) params.set('tagIds', state.tagIds.join(','));

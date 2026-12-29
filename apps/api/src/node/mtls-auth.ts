@@ -240,6 +240,12 @@ export function createNodeAuthMiddleware(
       c.set('authMode', 'mtls');
       c.set('spiffeId', identity.rawUri);
       c.set('role', identity.role);
+      // LuyCA copies the identity name into the CN at issuance. It is display-only.
+      const cn = tlsCheck.peerCert.subject?.CN;
+      const certificateName = typeof cn === 'string' ? cn.trim() : '';
+      if (certificateName && certificateName !== `${identity.role}:${identity.id}`) {
+        c.set('certificateName', certificateName);
+      }
     } catch (err) {
       if (err instanceof LuycaVerificationError) {
         if (err.code === 'REVOCATION_UNINITIALIZED') {

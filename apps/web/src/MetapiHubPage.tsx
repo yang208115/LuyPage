@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useCommand } from './api';
-import { useIntegrationsOverview } from './data';
+import type { MetapiSnapshot } from '@luypage/contracts';
 import { useSession } from './session';
 import { ErrorNotice, safeWebsite } from './ui';
 import { Badge } from '@/components/ui/badge';
@@ -32,12 +32,14 @@ function formatCompact(num: number): string {
 }
 
 export function MetapiHubPage({
+  snapshot,
   initialTab = 'sites',
   onOpenSettings,
   onOpenCommandPalette,
   onNotify,
 }: {
   initialTab?: MetapiHubTab;
+  snapshot: MetapiSnapshot | null;
   onOpenSettings: () => void;
   onOpenCommandPalette: () => void;
   onNotify: (msg: string) => void;
@@ -46,8 +48,6 @@ export function MetapiHubPage({
   const client = useQueryClient();
   const syncCmd = useCommand(send);
   const actionCmd = useCommand(send);
-  const overview = useIntegrationsOverview();
-  const snapshot = overview.data?.metapi ?? null;
 
   const [tab, setTab] = useState<MetapiHubTab>(initialTab);
   const [routeFilter, setRouteFilter] = useState('');

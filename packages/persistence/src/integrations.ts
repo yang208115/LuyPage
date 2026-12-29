@@ -10,6 +10,7 @@ import {
   SINGLETON_PROVIDERS,
   verifyWorkloadClientCredentials,
   type CloudflareSnapshot,
+  type GithubThread,
   type CloudflareZoneSummary,
   type ConnectionAuthMode,
   type ConnectionStatus,
@@ -50,6 +51,7 @@ import {
   type ServiceCredentialSummary,
   type ServiceCredentialsInput,
   type ServiceProvider,
+  type Sub2apiSnapshot,
   type SubsetSyncState,
   type VersionInput,
   type WorkloadIdentityPolicy,
@@ -63,6 +65,9 @@ import {
   summarizeCredentials,
 } from './crypto-vault';
 import { conflict, missing, mutate, statement, type SqlValue } from './database';
+import { readAccountUsage, quotaChecks } from './cloudflare-usage';
+import { fetchThreads, githubHeaders } from './github-inbox';
+import { pullSub2apiSnapshot } from './sub2api';
 
 export interface ConnectorRequestOptions {
   url: string;
@@ -389,7 +394,7 @@ function inboxDto(row: InboxRow): InboxItem {
     title: row.title,
     summary: row.summary,
     targetUrl: row.target_url,
-    targetView: row.target_view,
+    targetView: row.source === 'cloudflare' ? 'hub-cloudflare' : row.target_view,
     read: row.read_at !== null,
     readAt: row.read_at,
     archived: row.archived_at !== null,
@@ -479,6 +484,7 @@ export async function getIntegrationsOverview(
   let luyca: LuycaSnapshot | null = null;
   let nekops: NekopsSnapshot | null = null;
   let metapi: MetapiSnapshot | null = null;
+  let sub2api: Sub2apiSnapshot | null = null;
   let github: GithubSnapshot | null = null;
   let cloudflare: CloudflareSnapshot | null = null;
   const customHttp: Record<string, CustomHttpSnapshot> = {};
@@ -490,6 +496,8 @@ export async function getIntegrationsOverview(
       nekops = JSON.parse(snap.payload_json) as NekopsSnapshot;
     } else if (snap.provider === 'metapi') {
       metapi = JSON.parse(snap.payload_json) as MetapiSnapshot;
+    } else if (snap.provider === 'sub2api') {
+      sub2api = JSON.parse(snap.payload_json) as Sub2apiSnapshot;
     } else if (snap.provider === 'github') {
       github = JSON.parse(snap.payload_json) as GithubSnapshot;
     } else if (snap.provider === 'cloudflare') {
@@ -506,6 +514,7 @@ export async function getIntegrationsOverview(
     luyca,
     nekops,
     metapi,
+    sub2api,
     github,
     cloudflare,
     customHttp,
@@ -835,6 +844,13 @@ export async function saveServiceConnection(
       }
     }
 
+    if (input.provider === 'sub2api') {
+      if (input.authMode !== 'header' || !mergedCreds.headerValue) {
+        throw new AppError('VALIDATION_ERROR', '请填写 Sub2API 管理员 API Key。', 422);
+      }
+      mergedCreds.headerName = 'x-api-key';
+    }
+
     if (input.authMode === 'mtls_cert') {
       if (!mergedCreds.clientCertPem || !mergedCreds.clientKeyPem) {
         throw new AppError(
@@ -898,6 +914,7 @@ export async function saveServiceConnection(
       existing &&
         (sourceEndpointChanged ||
           authModeChanged ||
+          (input.provider === 'sub2api' && mergedCreds.headerValue !== existingDecrypted.headerValue) ||
           pausedPolling ||
           browserUrlChanged ||
           existing.config_json !== configJson),
@@ -1708,6 +1725,7 @@ export async function syncServiceConnection(
   luyca?: LuycaSnapshot;
   nekops?: NekopsSnapshot;
   metapi?: MetapiSnapshot;
+  sub2api?: Sub2apiSnapshot;
   github?: GithubSnapshot;
   cloudflare?: CloudflareSnapshot;
   customHttp?: CustomHttpSnapshot;
@@ -1827,6 +1845,16 @@ export async function syncServiceConnection(
       return { connection, metapi: snapshot };
     }
 
+    if (row.provider === 'sub2api') {
+      const { snapshot, warning } = await pullSub2apiSnapshot(
+        connectionDto(row), credentials, scopedTransport, nowIso,
+      );
+      const connection = await persistSnapshotAndStatusAtomically(
+        db, ownerId, row, ticket, snapshot, warning ? 'degraded' : 'ok', warning, [], nowIso,
+      );
+      return { connection, sub2api: snapshot };
+    }
+
     if (row.provider === 'github') {
       const prev = previousPayloadJson ? (JSON.parse(previousPayloadJson) as GithubSnapshot) : null;
       const [existingFailuresRes, resolvedCiRes] = await Promise.all([
@@ -1898,7 +1926,7 @@ export async function syncServiceConnection(
         ? (JSON.parse(previousPayloadJson) as CloudflareSnapshot)
         : null;
       const { snapshot, status, warningError, signals, resources, scope } =
-        await pullCloudflareSnapshot(row, credentials, scopedTransport, prev, nowIso);
+        await pullCloudflareSnapshot(row, credentials, scopedTransport, prev, nowIso, config);
       const reconcileStmts = await reconcileSourceInboxAndIndex(
         db,
         ownerId,
@@ -3104,6 +3132,56 @@ function compareGithubSuccessAgainstStoredFailure(
   return 'missing_order_evidence';
 }
 
+export async function markGithubThreadRead(
+  db: D1Database,
+  ownerId: string,
+  id: string,
+  masterKey: string,
+  transport: ConnectorTransport = fetchConnectorTransport,
+  previousKey?: string,
+  policy?: WorkloadIdentityPolicy,
+) {
+  if (!/^\d{1,24}$/.test(id)) throw new AppError('VALIDATION_ERROR', '通知编号无效', 422);
+  const { row, credentials, previousPayloadJson } = await loadEnabledConnectionWithCredentials(
+    db,
+    ownerId,
+    'github',
+    masterKey,
+    previousKey,
+    policy,
+  );
+  const previous: GithubSnapshot | null = previousPayloadJson ? JSON.parse(previousPayloadJson) : null;
+  if (!previous?.notifications?.some((t) => t.id === id)) throw missing();
+  const response = await transport({
+    provider: 'github',
+    url: row.base_url + '/notifications/threads/' + id,
+    method: 'PATCH',
+    authMode: row.auth_mode,
+    credentials,
+    headers: githubHeaders,
+  }).catch(() => null);
+  if (!response?.ok)
+    throw new AppError('GITHUB_READ_FAILED', 'GitHub 未确认已读，请检查通知权限后重试。', 502);
+  // Discard any in-flight list fetch started before GitHub accepted this read.
+  const ticket = await claimDatabaseSyncTicket(db, ownerId, row);
+  if (!ticket) throw conflict();
+  await db.batch(
+    buildSyncFenceStatements(db, ownerId, ticket, [
+      statement(
+        db,
+        `UPDATE service_snapshots SET payload_json=json_remove(payload_json,
+      '$.notifications[' || (SELECT key FROM json_each(payload_json,'$.notifications') WHERE json_extract(value,'$.id')=?) || ']')
+      WHERE owner_id=? AND connection_id=? AND EXISTS (SELECT 1 FROM json_each(payload_json,'$.notifications') WHERE json_extract(value,'$.id')=?)`,
+        id,
+        ownerId,
+        row.id,
+        id,
+      ),
+    ]),
+  );
+  return { id };
+}
+
 async function pullGithubSnapshot(
   db: D1Database,
   ownerId: string,
@@ -3129,20 +3207,20 @@ async function pullGithubSnapshot(
   const prev: GithubSnapshot | null = rawPrev
     ? {
         ...rawPrev,
-        repos: rawPrev.repos.map(r =>
+        repos: rawPrev.repos.map((r) =>
           r.ciStatus === 'failure' &&
           resolvedCiRepos.has(r.fullName) &&
-          !existingFailures.some(f => f.repo_full_name === r.fullName)
+          !existingFailures.some((f) => f.repo_full_name === r.fullName)
             ? { ...r, ciStatus: 'unknown', ciWorkflowName: null, ciUrl: null }
             : r,
         ),
       }
     : null;
 
-  const ghHeaders = {
-    Accept: 'application/vnd.github+json',
-    'X-GitHub-Api-Version': '2022-11-28',
-  };
+  const ghHeaders = githubHeaders;
+  // Explicit legacy repo lists keep their previous behavior until edited in settings.
+  const inbox = config.githubInbox ?? !config.repos?.length;
+  const ci = !inbox || config.monitorCi === true;
 
   const userRes = await transport({
     url: `${row.base_url}/user`,
@@ -3157,34 +3235,49 @@ async function pullGithubSnapshot(
   const login = typeof userObj?.login === 'string' ? userObj.login.trim() : '';
   if (!login) throw new Error('无法识别 GitHub 登录用户名');
 
-  const [revRes, authPrRes, issueRes, reposListRes] = await Promise.all([
-    transport({
-      url: `${row.base_url}/search/issues?q=${encodeURIComponent(`is:open is:pr review-requested:${login} archived:false`)}&per_page=50`,
-      authMode: row.auth_mode,
-      credentials,
-      headers: ghHeaders,
-    }),
-    transport({
-      url: `${row.base_url}/search/issues?q=${encodeURIComponent(`is:open is:pr author:${login} archived:false`)}&per_page=30`,
-      authMode: row.auth_mode,
-      credentials,
-      headers: ghHeaders,
-    }),
-    transport({
-      url: `${row.base_url}/search/issues?q=${encodeURIComponent(`is:open is:issue assignee:${login} archived:false`)}&per_page=20`,
-      authMode: row.auth_mode,
-      credentials,
-      headers: ghHeaders,
-    }),
-    config.repos && config.repos.length > 0
-      ? Promise.resolve(null)
-      : transport({
-          url: `${row.base_url}/user/repos?sort=pushed&per_page=6`,
+  const unread = inbox
+    ? await fetchThreads(
+        (page) =>
+          transport({
+            url: row.base_url + '/notifications?all=false&per_page=100&page=' + page,
+            authMode: row.auth_mode,
+            credentials,
+            headers: ghHeaders,
+          }),
+        prev?.username === login ? (prev.notifications ?? []) : [],
+      )
+    : null;
+  const [revRes, authPrRes, issueRes] = inbox
+    ? []
+    : await Promise.all([
+        transport({
+          url: `${row.base_url}/search/issues?q=${encodeURIComponent(`is:open is:pr review-requested:${login} archived:false`)}&per_page=50`,
           authMode: row.auth_mode,
           credentials,
           headers: ghHeaders,
         }),
-  ]);
+        transport({
+          url: `${row.base_url}/search/issues?q=${encodeURIComponent(`is:open is:pr author:${login} archived:false`)}&per_page=30`,
+          authMode: row.auth_mode,
+          credentials,
+          headers: ghHeaders,
+        }),
+        transport({
+          url: `${row.base_url}/search/issues?q=${encodeURIComponent(`is:open is:issue assignee:${login} archived:false`)}&per_page=20`,
+          authMode: row.auth_mode,
+          credentials,
+          headers: ghHeaders,
+        }),
+      ]);
+  const reposListRes =
+    !ci || config.repos?.length
+      ? null
+      : await transport({
+          url: `${row.base_url}/user/repos?sort=pushed&per_page=6`,
+          authMode: row.auth_mode,
+          credentials,
+          headers: ghHeaders,
+        });
 
   function extractRepoFromApiUrl(repoUrl: string | undefined): string {
     if (!repoUrl) return '';
@@ -3199,7 +3292,7 @@ async function pullGithubSnapshot(
     const parsed = parseJsonObjectSafe(res.text);
     if (!parsed || !Array.isArray(parsed.items)) return null;
     const rawItems = parsed.items as Record<string, unknown>[];
-    const items = rawItems.map(item => ({
+    const items = rawItems.map((item) => ({
       id: Number(item.id),
       number: Number(item.number),
       title: String(item.title ?? ''),
@@ -3222,73 +3315,90 @@ async function pullGithubSnapshot(
   const authoritativeExactSignalKeys: string[] = [];
   const authoritativeResourceTypes: IndexedResourceItem['resourceType'][] = [];
   const workflowFailureStmts: D1PreparedStatement[] = [];
-  const subsetStates: Record<string, SubsetSyncState> = {
-    reviewPrs: 'failed',
-    authoredPrs: 'failed',
-    issues: 'failed',
-    repos: 'failed',
-  };
+  const subsetStates: Record<string, SubsetSyncState> = inbox
+    ? {}
+    : {
+        reviewPrs: 'failed',
+        authoredPrs: 'failed',
+        issues: 'failed',
+        repos: 'failed',
+      };
   const subsetFetchedAt: Record<string, string> = {
     ...(prev?.subsetFetchedAt ?? {}),
   };
 
-  let reviewRequestedPrs = prev?.reviewRequestedPrs ?? [];
-  if (revRes.ok) {
-    const parsedRev = parseSearchPrItems(revRes);
-    if (parsedRev) {
-      reviewRequestedPrs = parsedRev.items;
-      subsetFetchedAt.reviewPrs = nowIso;
-      if (parsedRev.complete) {
-        subsetStates.reviewPrs = 'complete';
-        authoritativeSignalPrefixes.push('github:pr_review:');
+  let reviewRequestedPrs: GithubPrItem[] = [];
+  let authoredPrs: GithubPrItem[] = [];
+  let assignedIssues: GithubIssueItem[] = [];
+  if (unread) {
+    subsetStates.notifications = unread.status;
+    if (unread.status !== 'failed') subsetFetchedAt.notifications = nowIso;
+    if (unread.warning) failedSubsets.push(unread.warning);
+    authoritativeSignalPrefixes.push('github:pr_review:');
+    authoritativeResourceTypes.push('pr');
+    if (!ci) {
+      authoritativeSignalPrefixes.push('github:ci_failed:');
+      authoritativeResourceTypes.push('repo');
+    }
+  } else if (revRes && authPrRes && issueRes) {
+    reviewRequestedPrs = prev?.reviewRequestedPrs ?? [];
+    if (revRes.ok) {
+      const parsedRev = parseSearchPrItems(revRes);
+      if (parsedRev) {
+        reviewRequestedPrs = parsedRev.items;
+        subsetFetchedAt.reviewPrs = nowIso;
+        if (parsedRev.complete) {
+          subsetStates.reviewPrs = 'complete';
+          authoritativeSignalPrefixes.push('github:pr_review:');
+        } else {
+          subsetStates.reviewPrs = 'partial';
+          failedSubsets.push('review-prs 结果超单页上限或标记为 incomplete_results');
+        }
       } else {
-        subsetStates.reviewPrs = 'partial';
-        failedSubsets.push('review-prs 结果超单页上限或标记为 incomplete_results');
+        failedSubsets.push('review-prs 响应缺少 items 数组');
       }
     } else {
-      failedSubsets.push('review-prs 响应缺少 items 数组');
+      failedSubsets.push(`review-prs HTTP ${revRes.status}`);
     }
-  } else {
-    failedSubsets.push(`review-prs HTTP ${revRes.status}`);
-  }
 
-  let authoredPrs = prev?.authoredPrs ?? [];
-  if (authPrRes.ok) {
-    const parsedAuth = parseSearchPrItems(authPrRes);
-    if (parsedAuth) {
-      authoredPrs = parsedAuth.items;
-      subsetFetchedAt.authoredPrs = nowIso;
-      subsetStates.authoredPrs = parsedAuth.complete ? 'complete' : 'partial';
+    authoredPrs = prev?.authoredPrs ?? [];
+    if (authPrRes.ok) {
+      const parsedAuth = parseSearchPrItems(authPrRes);
+      if (parsedAuth) {
+        authoredPrs = parsedAuth.items;
+        subsetFetchedAt.authoredPrs = nowIso;
+        subsetStates.authoredPrs = parsedAuth.complete ? 'complete' : 'partial';
+      } else {
+        failedSubsets.push('authored-prs 响应缺少 items 数组');
+      }
     } else {
-      failedSubsets.push('authored-prs 响应缺少 items 数组');
+      failedSubsets.push(`authored-prs HTTP ${authPrRes.status}`);
     }
-  } else {
-    failedSubsets.push(`authored-prs HTTP ${authPrRes.status}`);
-  }
 
-  if (subsetStates.reviewPrs === 'complete' && subsetStates.authoredPrs === 'complete') {
-    authoritativeResourceTypes.push('pr');
-  }
+    if (subsetStates.reviewPrs === 'complete' && subsetStates.authoredPrs === 'complete') {
+      authoritativeResourceTypes.push('pr');
+    }
 
-  let assignedIssues: GithubIssueItem[] = prev?.assignedIssues ?? [];
-  if (issueRes.ok) {
-    const parsedIssues = parseJsonObjectSafe(issueRes.text);
-    if (parsedIssues && Array.isArray(parsedIssues.items)) {
-      assignedIssues = (parsedIssues.items as Record<string, unknown>[]).map(item => ({
-        id: Number(item.id),
-        number: Number(item.number),
-        title: String(item.title ?? ''),
-        repoFullName: extractRepoFromApiUrl(item.repository_url as string | undefined),
-        htmlUrl: String(item.html_url ?? row.browser_url),
-        updatedAt: String(item.updated_at ?? nowIso),
-      }));
-      subsetStates.issues = 'complete';
-      subsetFetchedAt.issues = nowIso;
+    assignedIssues = prev?.assignedIssues ?? [];
+    if (issueRes.ok) {
+      const parsedIssues = parseJsonObjectSafe(issueRes.text);
+      if (parsedIssues && Array.isArray(parsedIssues.items)) {
+        assignedIssues = (parsedIssues.items as Record<string, unknown>[]).map((item) => ({
+          id: Number(item.id),
+          number: Number(item.number),
+          title: String(item.title ?? ''),
+          repoFullName: extractRepoFromApiUrl(item.repository_url as string | undefined),
+          htmlUrl: String(item.html_url ?? row.browser_url),
+          updatedAt: String(item.updated_at ?? nowIso),
+        }));
+        subsetStates.issues = 'complete';
+        subsetFetchedAt.issues = nowIso;
+      } else {
+        failedSubsets.push('issues 响应缺少 items 数组');
+      }
     } else {
-      failedSubsets.push('issues 响应缺少 items 数组');
+      failedSubsets.push(`issues HTTP ${issueRes.status}`);
     }
-  } else {
-    failedSubsets.push(`issues HTTP ${issueRes.status}`);
   }
 
   let repoTargets: {
@@ -3300,12 +3410,12 @@ async function pullGithubSnapshot(
     pushedAt: string | null;
   }[] = [];
 
-  if (config.repos && config.repos.length > 0) {
+  if (ci && config.repos && config.repos.length > 0) {
     const uniqueConfiguredRepos = [...new Set(config.repos)].slice(0, 8);
     repoTargets = await Promise.all(
-      uniqueConfiguredRepos.map(async fullName => {
-        const prevRepo = prev?.repos.find(r => r.fullName === fullName);
-        const storedRepoBranch = existingFailures.find(f => f.repo_full_name === fullName)?.branch;
+      uniqueConfiguredRepos.map(async (fullName) => {
+        const prevRepo = prev?.repos.find((r) => r.fullName === fullName);
+        const storedRepoBranch = existingFailures.find((f) => f.repo_full_name === fullName)?.branch;
         const metaRes = await transport({
           url: `${row.base_url}/repos/${fullName}`,
           authMode: row.auth_mode,
@@ -3349,13 +3459,13 @@ async function pullGithubSnapshot(
     }
     if (Array.isArray(rawRepos)) {
       const seenNames = new Set<string>();
-      const uniqueRawRepos = (rawRepos as Record<string, unknown>[]).filter(r => {
+      const uniqueRawRepos = (rawRepos as Record<string, unknown>[]).filter((r) => {
         const fn = String(r.full_name ?? '');
         if (!fn || seenNames.has(fn)) return false;
         seenNames.add(fn);
         return true;
       });
-      repoTargets = uniqueRawRepos.slice(0, 6).map(r => {
+      repoTargets = uniqueRawRepos.slice(0, 6).map((r) => {
         const explicitDefaultBranch =
           typeof r.default_branch === 'string' && r.default_branch.trim().length > 0
             ? r.default_branch.trim()
@@ -3377,25 +3487,20 @@ async function pullGithubSnapshot(
     failedSubsets.push(`repos HTTP ${reposListRes.status}`);
   }
 
-  let repos: GithubRepoStatus[] = prev?.repos ?? [];
+  let repos: GithubRepoStatus[] = ci ? (prev?.repos ?? []) : [];
   if (repoTargets.length > 0) {
     let allRepoActionsHealthy = true;
-    const FAILING_CONCLUSIONS = new Set([
-      'failure',
-      'timed_out',
-      'startup_failure',
-      'action_required',
-    ]);
+    const FAILING_CONCLUSIONS = new Set(['failure', 'timed_out', 'startup_failure', 'action_required']);
 
     const repoResults = await Promise.all(
-      repoTargets.map(async repo => {
+      repoTargets.map(async (repo) => {
         const repoStmts: D1PreparedStatement[] = [];
-        const prevRepo = prev?.repos.find(r => r.fullName === repo.fullName);
+        const prevRepo = prev?.repos.find((r) => r.fullName === repo.fullName);
 
         if (
           repo.branchAuthoritative &&
           existingFailures.some(
-            f => f.repo_full_name === repo.fullName && f.branch !== repo.defaultBranch,
+            (f) => f.repo_full_name === repo.fullName && f.branch !== repo.defaultBranch,
           )
         ) {
           repoStmts.push(
@@ -3421,7 +3526,7 @@ async function pullGithubSnapshot(
         // and the repository's CI alert is NOT already resolved in `inbox_items`.
         if (
           unrecovered.size === 0 &&
-          !existingFailures.some(f => f.repo_full_name === repo.fullName) &&
+          !existingFailures.some((f) => f.repo_full_name === repo.fullName) &&
           !resolvedCiRepos.has(repo.fullName) &&
           prevRepo?.ciStatus === 'failure' &&
           prevRepo.defaultBranch === repo.defaultBranch
@@ -3503,9 +3608,8 @@ async function pullGithubSnapshot(
               openIssuesCount: repo.openIssuesCount,
               pushedAt: repo.pushedAt,
               ciStatus: 'failure',
-              ciWorkflowName: [...new Set(currentFailures.map(f => f.workflow_name))].join('、'),
-              ciUrl:
-                currentFailures.find(f => f.html_url)?.html_url ?? prevRepo?.ciUrl ?? null,
+              ciWorkflowName: [...new Set(currentFailures.map((f) => f.workflow_name))].join('、'),
+              ciUrl: currentFailures.find((f) => f.html_url)?.html_url ?? prevRepo?.ciUrl ?? null,
             };
           }
           return (
@@ -3558,7 +3662,7 @@ async function pullGithubSnapshot(
           let matchedRun: RawGithubWorkflowRun | null = null;
           if (legacyEntry.failed_run_id !== null) {
             const inList = workflowRuns.find(
-              r =>
+              (r) =>
                 typeof r.id === 'number' &&
                 Number.isFinite(r.id) &&
                 r.id === legacyEntry.failed_run_id &&
@@ -3646,14 +3750,13 @@ async function pullGithubSnapshot(
         // Strictly accept ONLY runs whose `head_branch` explicitly matches `repo.defaultBranch`,
         // merging any verified off-page detail runs without duplicating by run `id`.
         const branchRuns = workflowRuns.filter(
-          run =>
-            typeof run.head_branch === 'string' && run.head_branch.trim() === repo.defaultBranch,
+          (run) => typeof run.head_branch === 'string' && run.head_branch.trim() === repo.defaultBranch,
         );
         for (const extra of extraVerifiedBranchRuns) {
           if (
             typeof extra.head_branch === 'string' &&
             extra.head_branch.trim() === repo.defaultBranch &&
-            !branchRuns.some(r => typeof r.id === 'number' && r.id === extra.id)
+            !branchRuns.some((r) => typeof r.id === 'number' && r.id === extra.id)
           ) {
             branchRuns.push(extra);
           }
@@ -3670,8 +3773,7 @@ async function pullGithubSnapshot(
         const groupedRuns = new Map<string, AnnotatedRun[]>();
         branchRuns.forEach((run, index) => {
           const wfKey = deriveGithubWorkflowKey(run);
-          const runId =
-            typeof run.id === 'number' && Number.isFinite(run.id) ? run.id : null;
+          const runId = typeof run.id === 'number' && Number.isFinite(run.id) ? run.id : null;
           const ts = extractGithubRunTimestamp(run);
           const list = groupedRuns.get(wfKey) ?? [];
           list.push({ run, index, runId, tsIso: ts.iso, tsMs: ts.ms });
@@ -3745,10 +3847,7 @@ async function pullGithubSnapshot(
           if (wf.decisiveConclusion === 'failure') {
             if (
               !stored ||
-              shouldReplaceStoredGithubFailure(
-                { runId: wf.decisiveRunId, tsIso: wf.decisiveAt },
-                stored,
-              )
+              shouldReplaceStoredGithubFailure({ runId: wf.decisiveRunId, tsIso: wf.decisiveAt }, stored)
             ) {
               unrecovered.set(wfKey, {
                 repo_full_name: repo.fullName,
@@ -3784,8 +3883,8 @@ async function pullGithubSnapshot(
 
         const remainingFailures = [...unrecovered.values()];
         const wfList = [...byWorkflow.values()];
-        const passingWfs = wfList.filter(w => w.decisiveConclusion === 'success');
-        const anyInProgress = wfList.some(w => w.hasInProgress);
+        const passingWfs = wfList.filter((w) => w.decisiveConclusion === 'success');
+        const anyInProgress = wfList.some((w) => w.hasInProgress);
 
         let ciStatus: GithubRepoStatus['ciStatus'] = 'unknown';
         let ciWorkflowName: string | null = branchRuns[0]?.name ?? prevRepo?.ciWorkflowName ?? null;
@@ -3793,11 +3892,11 @@ async function pullGithubSnapshot(
 
         if (remainingFailures.length > 0) {
           ciStatus = 'failure';
-          ciWorkflowName = [...new Set(remainingFailures.map(f => f.workflow_name))].join('、');
-          const activeFailingWf = wfList.find(w => w.decisiveConclusion === 'failure');
+          ciWorkflowName = [...new Set(remainingFailures.map((f) => f.workflow_name))].join('、');
+          const activeFailingWf = wfList.find((w) => w.decisiveConclusion === 'failure');
           ciUrl =
             activeFailingWf?.decisiveUrl ??
-            remainingFailures.find(f => f.html_url)?.html_url ??
+            remainingFailures.find((f) => f.html_url)?.html_url ??
             prevRepo?.ciUrl ??
             ciUrl;
           authoritativeExactSignalKeys.push(`github:ci_failed:${repo.fullName}`);
@@ -3827,7 +3926,7 @@ async function pullGithubSnapshot(
       }),
     );
 
-    repos = repoResults.map(r => r.repoStatus);
+    repos = repoResults.map((r) => r.repoStatus);
     for (const r of repoResults) {
       workflowFailureStmts.push(...r.stmts);
     }
@@ -3840,7 +3939,13 @@ async function pullGithubSnapshot(
     }
   }
 
+  if (ci && reposListRes?.ok && !repoTargets.length && authoritativeResourceTypes.includes('repo')) {
+    repos = [];
+    subsetStates.repos = 'complete';
+    subsetFetchedAt.repos = nowIso;
+  }
   const snapshot: GithubSnapshot = {
+    ...(unread ? { notifications: unread.threads, monitorCi: ci } : {}),
     connectionId: row.id,
     connectionName: row.name,
     browserUrl: typeof userObj?.html_url === 'string' ? userObj.html_url : 'https://github.com',
@@ -3881,7 +3986,7 @@ async function pullGithubSnapshot(
   }
 
   const resources: IndexedResourceItem[] = [
-    ...repos.map(r => ({
+    ...repos.map((r) => ({
       id: `github:repo:${r.fullName}`,
       source: 'github' as const,
       resourceType: 'repo' as const,
@@ -3890,7 +3995,7 @@ async function pullGithubSnapshot(
       targetUrl: r.htmlUrl,
       targetView: 'hub-dev' as const,
     })),
-    ...[...reviewRequestedPrs, ...authoredPrs].map(pr => ({
+    ...[...reviewRequestedPrs, ...authoredPrs].map((pr) => ({
       id: `github:pr:${pr.id}`,
       source: 'github' as const,
       resourceType: 'pr' as const,
@@ -3925,6 +4030,7 @@ async function pullCloudflareSnapshot(
   transport: ConnectorTransport,
   prev: CloudflareSnapshot | null,
   nowIso: string,
+  config: ServiceConnectionConfig,
 ): Promise<{
   snapshot: CloudflareSnapshot;
   status: ConnectionStatus;
@@ -3934,6 +4040,8 @@ async function pullCloudflareSnapshot(
   scope: ReconcileScope;
 }> {
   const zones: CloudflareZoneSummary[] = [];
+  const accountNames = new Map<string,string>();
+  if (config.cloudflareAccountId) accountNames.set(config.cloudflareAccountId, '指定账户');
   let page = 1;
   let totalPages = 1;
   let declaredTotalCount: number | undefined;
@@ -3954,6 +4062,7 @@ async function pullCloudflareSnapshot(
         name: string;
         status: string;
         plan?: { name?: string };
+        account?: { id?: string; name?: string };
       }[];
       result_info?: { total_pages?: number; total_count?: number };
     } | null;
@@ -3963,6 +4072,10 @@ async function pullCloudflareSnapshot(
     }
 
     for (const z of zonesPayload.result) {
+      const id = z.account?.id;
+      if (id && /^[a-f0-9]{32}$/i.test(id) && (!config.cloudflareAccountId || id === config.cloudflareAccountId)) {
+        accountNames.set(id, z.account?.name || id.slice(0,8));
+      }
       zones.push({
         id: z.id,
         name: z.name,
@@ -4106,7 +4219,16 @@ async function pullCloudflareSnapshot(
     }
   }
 
+  const accounts = [];
+  if (accountNames.size > 4) warnings.push('仅同步前 4 个账户，可在连接器设置指定账户');
+  for (const [id, name] of [...accountNames].slice(0,4)) {
+    const account = await readAccountUsage({id,name},row.base_url,transport,{authMode:row.auth_mode,credentials},nowIso);
+    accounts.push(account);
+    warnings.push(...account.warnings);
+  }
+  if (warnings.length) status = 'degraded';
   const snapshot: CloudflareSnapshot = {
+    accounts,
     connectionId: row.id,
     connectionName: row.name,
     browserUrl: row.browser_url.includes('api.cloudflare.com')
@@ -4134,6 +4256,19 @@ async function pullCloudflareSnapshot(
       targetView: 'hub-ops' as const,
     }));
 
+  const authoritativeExactSignalKeys: string[] = [];
+  for (const account of accounts) {
+    for (const check of quotaChecks(account, config.freeQuotaAlerts !== false)) {
+      authoritativeExactSignalKeys.push(check.dedupKey);
+      if (check.ratio >= .8) signals.push({
+        dedupKey: check.dedupKey, severity: check.ratio >= .95 ? 'critical' : 'warning',
+        title: 'Cloudflare ' + check.title + '已达免费额度的 ' + Math.floor(check.ratio * 100) + '%',
+        summary: account.name + ' · 根据账户分析估算，按免费方案对照',
+        targetUrl: 'https://dash.cloudflare.com/' + account.id,
+        targetView: 'hub-ops',
+      });
+    }
+  }
   const resources: IndexedResourceItem[] = zones.map(z => ({
     id: `cf:zone:${z.id}`,
     source: 'cloudflare' as const,
@@ -4151,6 +4286,7 @@ async function pullCloudflareSnapshot(
     signals,
     resources,
     scope: {
+      authoritativeExactSignalKeys,
       // Never auto-resolve unseen zones if pagination stopped before total_pages!
       authoritativeSignalPrefixes: zonesTruncated ? [] : ['cloudflare:zone_inactive:'],
       authoritativeResourceTypes: zonesTruncated ? [] : ['zone'],

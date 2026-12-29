@@ -1,3 +1,4 @@
+import { GithubThreads } from './GithubThreads';
 import { useState } from 'react';
 import {
   AlertCircle,
@@ -22,7 +23,7 @@ import { Card } from '@/components/ui/card';
 import { Kbd } from '@/components/ui/kbd';
 import { cn } from '@/lib/utils';
 
-export type DevHubTab = 'prs' | 'repos' | 'issues';
+export type DevHubTab = 'notifications' | 'prs' | 'repos' | 'issues';
 
 function CiBadge({ status }: { status: GithubRepoStatus['ciStatus'] }) {
   switch (status) {
@@ -76,7 +77,7 @@ function PrListSection({
         <p className="py-5 text-center text-xs text-muted-foreground">{emptyText}</p>
       ) : (
         <div className="flex flex-col gap-2">
-          {items.map(pr => {
+          {items.map((pr) => {
             const href = safeWebsite(pr.htmlUrl);
             return (
               <div
@@ -119,7 +120,7 @@ function PrListSection({
 }
 
 export function DevHubPage({
-  initialTab = 'prs',
+  initialTab = 'notifications',
   onOpenSettings,
   onOpenCommandPalette,
   onNotify,
@@ -135,35 +136,57 @@ export function DevHubPage({
   const overview = useIntegrationsOverview();
   const snapshot = overview.data?.github ?? null;
 
-  const [tab, setTab] = useState<DevHubTab>(initialTab);
+  const [chosen, setTab] = useState<DevHubTab>(initialTab);
+  const threads = snapshot?.notifications;
+  const tab =
+    !threads && chosen === 'notifications'
+      ? 'prs'
+      : threads && (chosen !== 'repos' || !snapshot?.monitorCi)
+        ? 'notifications'
+        : chosen;
+  const connection = overview.data?.connections.find((c) => c.provider === 'github');
 
   async function handleRefresh() {
     if (syncCmd.pending) return;
-    await syncCmd.execute('/api/integrations/connections/github/sync', 'POST', {});
+    try {
+      await syncCmd.execute('/api/integrations/connections/github/sync', 'POST', {});
+    } catch {
+      await overview.refetch();
+      return;
+    }
     void client.invalidateQueries({ queryKey: ['private', session.user.id, 'integrations'] });
     void client.invalidateQueries({ queryKey: ['private', session.user.id, 'inbox'] });
     void client.invalidateQueries({ queryKey: ['private', session.user.id, 'global-search'] });
-    onNotify('已同步 GitHub 最新 PR、Issue 与 Actions 状态');
+    onNotify('已刷新 GitHub 数据');
   }
 
+  if (overview.isPending) return <p role="status">正在读取 GitHub 通知…</p>;
   if (!snapshot) {
     return (
       <div className="mx-auto flex w-full max-w-3xl flex-col gap-4 pb-12">
         <Card className="glass-surface flex flex-col items-center gap-4 p-10 text-center">
           <PlugZap className="size-10 text-indigo-500" />
           <div>
-            <h1 className="text-lg font-bold">尚未连接 GitHub 研发动态</h1>
+            <h1 className="text-lg font-bold">
+              {connection?.enabled ? '等待首次同步' : '尚未连接 GitHub 收件箱'}
+            </h1>
             <p className="mt-1 text-xs text-muted-foreground">
-              配置只读 GitHub Personal Access Token（及可选重点关注仓库列表）后，即可在此集中处理待审 PR、名下 Issue 与 Actions 构建异常。
+              {connection?.lastError || '使用带 notifications 权限的经典 PAT，同步未读通知和已读状态。'}
             </p>
           </div>
+          <ErrorNotice error={syncCmd.error ?? overview.error} />
+          {connection?.enabled && (
+            <Button disabled={syncCmd.pending} onClick={() => void handleRefresh()}>
+              同步
+            </Button>
+          )}
           <Button onClick={onOpenSettings}>打开连接器设置</Button>
         </Card>
       </div>
     );
   }
 
-  const failedCiCount = snapshot.repos.filter(r => r.ciStatus === 'failure').length;
+  const failedCiCount = snapshot.repos.filter((r) => r.ciStatus === 'failure').length;
   const safeBrowserUrl = safeWebsite(snapshot.browserUrl) ?? 'https://github.com';
 
   return (
@@ -171,9 +194,7 @@ export function DevHubPage({
       <header className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <div className="flex flex-wrap items-center gap-2.5">
-            <h1 className="text-xl font-bold tracking-tight text-foreground">
-              GitHub 研发动态与 CI 工作台
-            </h1>
+            <h1 className="text-xl font-bold tracking-tight text-foreground">GitHub 收件箱</h1>
             <Badge variant="secondary">@{snapshot.username}</Badge>
             {snapshot.reviewRequestedPrs.length > 0 && (
               <Badge className="tabular-nums">{snapshot.reviewRequestedPrs.length} 待审 PR</Badge>
@@ -185,12 +206,22 @@ export function DevHubPage({
             )}
           </div>
           <p className="mt-0.5 text-xs text-muted-foreground">
-            待审 PR {snapshot.reviewRequestedPrs.length} · 我发起的 PR {snapshot.authoredPrs.length} ·
-            待处理 Issue {snapshot.assignedIssues.length}
+            {threads
+              ? snapshot.subsetStates?.notifications === 'failed' &&
+                !snapshot.subsetFetchedAt?.notifications
+                ? '尚未完成首次同步'
+                : '上次同步 ' +
+                  new Date(snapshot.subsetFetchedAt?.notifications ?? snapshot.fetchedAt).toLocaleString(
+                    'zh-CN',
+                  )
+              : '当前为旧版研发视图，请在连接设置中启用 GitHub 通知。'}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <Button variant="outline" size="sm" onClick={onOpenSettings}>
+            连接设置
+          </Button>
           <Button variant="outline" size="sm" onClick={onOpenCommandPalette}>
             全局命令
             <Kbd>⌘K</Kbd>
@@ -205,7 +236,7 @@ export function DevHubPage({
             同步
           </Button>
           <a
-            href={safeBrowserUrl}
+            href={threads ? 'https://github.com/notifications' : safeBrowserUrl}
             target="_blank"
             rel="noopener noreferrer"
             className="inline-flex h-8 items-center gap-1 rounded-lg border border-border bg-popover/80 px-3 text-xs font-medium text-foreground transition-colors hover:bg-popover"
@@ -217,16 +248,22 @@ export function DevHubPage({
       </header>
 
       <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="GitHub 研发标签">
-        {(
-          [
-            {
-              id: 'prs',
-              label: `Pull Requests (${snapshot.reviewRequestedPrs.length + snapshot.authoredPrs.length})`,
-            },
-            { id: 'repos', label: `仓库与 Actions CI (${snapshot.repos.length})` },
-            { id: 'issues', label: `我的 Issues (${snapshot.assignedIssues.length})` },
-          ] as const
-        ).map(item => (
+        {(threads
+          ? ([
+              { id: 'notifications', label: '未读通知 (' + threads.length + ')' },
+              ...(snapshot.monitorCi
+                ? [{ id: 'repos', label: '仓库 CI (' + snapshot.repos.length + ')' } as const]
+                : []),
+            ] as const)
+          : ([
+              {
+                id: 'prs',
+                label: `Pull Requests (${snapshot.reviewRequestedPrs.length + snapshot.authoredPrs.length})`,
+              },
+              { id: 'repos', label: `仓库与 Actions CI (${snapshot.repos.length})` },
+              { id: 'issues', label: `我的 Issues (${snapshot.assignedIssues.length})` },
+            ] as const)
+        ).map((item) => (
           <button
             key={item.id}
             type="button"
@@ -245,7 +282,15 @@ export function DevHubPage({
         ))}
       </div>
 
-      <ErrorNotice error={syncCmd.error} />
+      <ErrorNotice error={syncCmd.error ?? overview.error} />
+      {connection?.lastError && (
+        <p role="status" className="text-sm text-amber-700 dark:text-amber-300">
+          {connection.lastError}
+        </p>
+      )}
+      {tab === 'notifications' && threads && (
+        <GithubThreads items={threads} failed={snapshot.subsetStates?.notifications === 'failed'} />
+      )}
 
       {tab === 'prs' && (
         <div className="flex flex-col gap-4">
@@ -269,7 +314,7 @@ export function DevHubPage({
               暂无关注仓库列表，可在连接器设置中配置重点仓库（owner/repo）。
             </Card>
           ) : (
-            snapshot.repos.map(repo => {
+            snapshot.repos.map((repo) => {
               const repoHref = safeWebsite(repo.htmlUrl);
               const ciHref = safeWebsite(repo.ciUrl ?? '') ?? repoHref;
               return (
@@ -331,7 +376,7 @@ export function DevHubPage({
               当前没有分配给你的未关闭 Issue。
             </p>
           ) : (
-            snapshot.assignedIssues.map(issue => {
+            snapshot.assignedIssues.map((issue) => {
               const href = safeWebsite(issue.htmlUrl);
               return (
                 <div
@@ -341,9 +386,7 @@ export function DevHubPage({
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
                       <CircleDot className="size-3.5 shrink-0 text-emerald-500" />
-                      <strong className="truncate font-semibold text-foreground">
-                        {issue.title}
-                      </strong>
+                      <strong className="truncate font-semibold text-foreground">{issue.title}</strong>
                     </div>
                     <div className="mt-0.5 text-[11px] text-muted-foreground">
                       {issue.repoFullName}#{issue.number} · 更新于{' '}

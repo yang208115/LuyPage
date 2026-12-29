@@ -109,6 +109,7 @@ interface SchemaInspector {
   tables: Set<string>;
   triggers: Set<string>;
   hasColumn: (table: string, col: string) => boolean;
+  hasTableDdl: (table: string, pattern: RegExp) => boolean;
   assertTableColumns: (file: string, table: string, requiredCols: readonly string[]) => void;
   assertPrimaryKey: (file: string, table: string, expectedPkCols: readonly string[]) => void;
   assertUniqueConstraint: (file: string, table: string, expectedCols: readonly string[]) => void;
@@ -327,6 +328,7 @@ function createSchemaInspector(sqlite: DatabaseSync): SchemaInspector {
     tables,
     triggers,
     hasColumn,
+    hasTableDdl: (table, pattern) => pattern.test(tableDdlMap.get(table) ?? ''),
     assertTableColumns,
     assertPrimaryKey,
     assertUniqueConstraint,
@@ -867,6 +869,17 @@ const MIGRATION_SPECS: readonly MigrationInvariantSpec[] = [
         toCols: ['id'],
         onDelete: 'CASCADE',
       });
+    },
+  },
+  {
+    prefix: '0013_',
+    anyArtifactPresent: ctx =>
+      ctx.hasTableDdl('service_connections', /'sub2api'/) ||
+      ctx.hasTableDdl('service_snapshots', /'sub2api'/),
+    verifyComplete: (ctx, file) => {
+      for (const table of ['service_connections', 'service_snapshots']) {
+        ctx.assertTableDdlContains(file, table, [/provider\s+IN\s*\([^)]*'sub2api'/i]);
+      }
     },
   },
 ];

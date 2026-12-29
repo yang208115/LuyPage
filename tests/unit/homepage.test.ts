@@ -5,6 +5,10 @@ import { calendarDays, externalSearchUrl } from '../../apps/web/src/homepage-mod
 describe('homepage navigation and search', () => {
   it('supports bidirectional PRD path routes and legacy query links', () => {
     expect(parseNavigation('').view).toBe('home');
+    for (const [path, view] of [['/dashboard', 'dashboard'], ['/workspace', 'desktop']] as const) {
+      expect(parseNavigation('', path)).toEqual({ ...emptyNavigation, view });
+      expect(navigationUrl({ ...emptyNavigation, view })).toBe(path);
+    }
     expect(parseNavigation('', '/w/ops')).toMatchObject({ view: 'home', workspace: 'ops' });
     expect(parseNavigation('', '/hub/ca').view).toBe('hub-ca');
     expect(parseNavigation('', '/hub/ops').view).toBe('hub-ops');

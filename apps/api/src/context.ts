@@ -10,6 +10,7 @@ export interface AppEnv {
     requestId: string;
     authMode?: 'local' | 'cloudflare-access' | 'mtls';
     spiffeId?: string;
+    certificateName?: string;
     role?: string;
     connectorTransport?: ConnectorTransport;
     masterKey?: string;

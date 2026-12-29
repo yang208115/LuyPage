@@ -12,6 +12,7 @@ export const SERVICE_PROVIDERS = [
   'luyca',
   'nekops',
   'metapi',
+  'sub2api',
   'github',
   'cloudflare',
   'custom_http',
@@ -22,6 +23,7 @@ export const SINGLETON_PROVIDERS: readonly ServiceProvider[] = [
   'luyca',
   'nekops',
   'metapi',
+  'sub2api',
   'github',
   'cloudflare',
 ];
@@ -94,6 +96,10 @@ export interface CustomHttpMetricField {
 }
 
 export interface ServiceConnectionConfig {
+  githubInbox?: boolean;
+  monitorCi?: boolean;
+  cloudflareAccountId?: string;
+  freeQuotaAlerts?: boolean;
   repos?: string[];
   customMetrics?: CustomHttpMetricField[];
 }
@@ -150,6 +156,7 @@ export interface LuycaIdentitySummary {
   description: string;
   spiffeUri: string;
   parentId: string;
+  parentName?: string;
   status: string;
   activeCertCount: number;
   latestCertExpires?: string;
@@ -347,6 +354,40 @@ export interface MetapiSnapshot extends SnapshotSubsetMetadata {
   coolingChannelsTotal: number;
 }
 
+export interface Sub2apiSnapshot {
+  connectionId: Id;
+  connectionName: string;
+  browserUrl: string;
+  fetchedAt: string;
+  stats: {
+    todayRequests: number;
+    todayTokens: number;
+    todayActualCost: number;
+    todayCost: number;
+    totalRequests: number;
+    totalTokens: number;
+    activeUsers: number;
+    totalUsers: number;
+    rpm: number | null;
+    tpm: number | null;
+    stale: boolean;
+  };
+  accounts: {
+    total: number;
+    normal: number;
+    error: number;
+    limited: number;
+    overloaded: number;
+  };
+  accountList: { id: number; name: string; platform: string; status: string }[] | null;
+  trend: { date: string; requests: number; tokens: number }[] | null;
+  models: {
+    startDate: string;
+    endDate: string;
+    items: { model: string; requests: number; tokens: number; actualCost: number }[];
+  } | null;
+}
+
 export interface GithubPrItem {
   id: number;
   number: number;
@@ -378,7 +419,19 @@ export interface GithubRepoStatus {
   ciUrl: string | null;
 }
 
+export interface GithubThread {
+  id: string;
+  repository: string;
+  title: string;
+  kind: 'PR' | 'Issue' | 'Actions' | '其他';
+  reason: string;
+  updatedAt: string;
+  url: string;
+}
+
 export interface GithubSnapshot extends SnapshotSubsetMetadata {
+  notifications?: GithubThread[];
+  monitorCi?: boolean;
   connectionId: Id;
   connectionName: string;
   browserUrl: string;
@@ -397,7 +450,37 @@ export interface CloudflareZoneSummary {
   planName: string;
 }
 
+export interface WorkerUsage {
+  name: string;
+  requests: number;
+  errors: number;
+  cpuMs: number;
+  hourly: number[];
+}
+export interface DatabaseUsage {
+  id: string;
+  name: string;
+  rowsRead: number | null;
+  rowsWritten: number | null;
+  bytes: number | null;
+  hourly: number[];
+}
+export interface CloudflareAccountUsage {
+  id: string;
+  name: string;
+  workers: WorkerUsage[] | null;
+  databases: DatabaseUsage[];
+  totals: Record<'requests' | 'reads' | 'writes' | 'storage', number | null>;
+  warnings: string[];
+}
+export const CF_FREE_LIMITS = {
+  requests: { title: 'Workers 请求', limit: 100000 },
+  reads: { title: 'D1 读取行数', limit: 5000000 },
+  writes: { title: 'D1 写入行数', limit: 100000 },
+  storage: { title: 'D1 存储', limit: 5000000000 },
+} as const;
 export interface CloudflareSnapshot extends SnapshotSubsetMetadata {
+  accounts?: CloudflareAccountUsage[];
   connectionId: Id;
   connectionName: string;
   browserUrl: string;
@@ -437,6 +520,7 @@ export interface IntegrationsOverview {
   luyca: LuycaSnapshot | null;
   nekops: NekopsSnapshot | null;
   metapi: MetapiSnapshot | null;
+  sub2api: Sub2apiSnapshot | null;
   github: GithubSnapshot | null;
   cloudflare: CloudflareSnapshot | null;
   customHttp: Record<Id, CustomHttpSnapshot>;
@@ -462,7 +546,7 @@ export type InboxSource = typeof INBOX_SOURCES[number];
 export const INBOX_SEVERITIES = ['critical', 'warning', 'info', 'resolved'] as const;
 export type InboxSeverity = typeof INBOX_SEVERITIES[number];
 
-export type HubTargetView = 'hub-ca' | 'hub-ops' | 'hub-ai' | 'hub-dev' | 'todos';
+export type HubTargetView = 'hub-ca' | 'hub-ops' | 'hub-ai' | 'hub-dev' | 'hub-cloudflare' | 'todos';
 
 export interface InboxItem {
   id: Id;
@@ -1613,6 +1697,10 @@ export const customHttpMetricFieldSchema = z.strictObject({
 });
 
 export const serviceConnectionConfigSchema = z.strictObject({
+  githubInbox: z.boolean().optional(),
+  monitorCi: z.boolean().optional(),
+  cloudflareAccountId: z.string().trim().regex(/^[a-f0-9]{32}$/i, '请输入 32 位账户 ID').optional(),
+  freeQuotaAlerts: z.boolean().optional(),
   repos: z
     .array(
       z
