@@ -18,6 +18,36 @@ pnpm dev
 
 本地默认只监听回环地址。`wrangler.local.jsonc` 和 `local.ts` 仅用于本地开发；生产入口不导入本地模拟认证。开发时不要改为绑定公网。
 
+## 用浏览器书签收藏当前网页
+
+### 一键收藏
+
+1. 在要使用书签的浏览器中打开 [LuyPage 设置](https://8.138.213.8:5890/settings)，用日常的 mTLS 客户端证书登录。当前 VPS 通过 IP 和端口直连，浏览器需信任服务器证书的签发机构 NekOps Private Root CA。进入「外观与收藏 → 浏览器快速收藏」，点击「配对并复制书签脚本」。
+2. 在浏览器书签栏新建「收藏到 LuyPage」，将复制的整行 `javascript:` 代码粘贴到**网址**栏并保存。脚本采用当前登录域名，本地开发时可在 `http://127.0.0.1:5173/settings` 生成。
+3. 在 HTTP 或 HTTPS 网页点击书签。新窗口自动保存当前网址和标题，成功或重复时提示 3 秒后关闭。若网址已在回收站，可前往恢复。请求失败时保留页面，点击「重试」会复用原操作编号。
+
+如果已经拿到单独生成的私人脚本，可以直接建立书签。首次使用时核对配对码末 8 位与脚本中 `pair` 的末 8 位，点击「配对并收藏」。请勿在其它网页主动弹出的窗口中配对。配对只在当前浏览器、LuyPage 站点及登录身份下有效。在同一设置页可「解除配对」，再生成新脚本。
+
+**隐私提醒**　保存的网址包含查询参数和锚点。不要收藏含口令、登录回调或临时授权信息的页面。书签在来源网页的脚本环境中运行，恶意网页可能截获配对码。请勿分享私人脚本，怀疑泄露时解除配对。配对码本身不能登录、读取收藏或直接调用 API。
+
+### 手动确认版
+
+如果想在保存前修改网址、分组或标签，也可以直接将下面这行用作书签。它不会启用自动写入。
+
+```js
+javascript:void(/^https?:$/.test(location.protocol)?window.open('https://8.138.213.8:5890/bookmarks/add#'+new URLSearchParams({url:location.href,title:document.title}),'_blank','noopener,noreferrer'):alert('仅支持 HTTP 或 HTTPS 网页'))
+```
+
+### 兼容性与接口
+
+书签把草稿放在 `/bookmarks/add` 的 URL 片段中，LuyPage 启动时立即清除片段。仅当来源窗口和网页网址的源匹配、且通过定向 `postMessage` 收到本机已配对的随机码时，才自动提交。单独访问链接无法触发保存。配对码不进入网址或 API。窗口隔离或通信超时时需手动保存。浏览器内部页、禁止执行书签脚本的 CSP 或弹窗拦截可能阻止启动，此时请在收藏管理页手动添加。
+
+VPS 仅对 `GET /bookmarks/add` 和对应的 HEAD 请求设置 `Cross-Origin-Opener-Policy: unsafe-none`，以便接收来源窗口消息，页面启动时会断开 `window.opener`。若反向代理覆盖该响应头或来源页要求严格窗口隔离，书签会退回手动确认。请保持其他页面的窗口隔离、CSP 和 API 来源限制。
+
+LuyPage 同源调用 `POST /api/bookmarks/quick-add`，沿用 mTLS 或 Access 身份、Origin 校验和 JSON 写入限制。请求示例为 `{"url":"https://example.org/","title":"示例"}`。标题留空时使用域名，书签自动截取前 200 个 Unicode 码点。也可传入普通创建接口的其他字段。重试应复用同一 `operationId`（UUID），省略则每次生成新 ID。创建成功返回 201，重复或已在回收站返回 409，输入无效返回 422。无需数据库迁移。
+
+本地验证可运行 `pnpm check`、`pnpm build:node` 和 `pnpm test:e2e tests/e2e/bookmarklet.spec.ts`。
+
 ## 工程边界
 
 | 路径 | 职责 |

@@ -29,13 +29,26 @@ describe('authentication and request boundary', () => {
   });
   it('rejects absent and foreign Origin on write requests', async () => {
     for (const origin of [undefined, 'https://evil.example']) {
-      const response = await app.request('http://localhost/api/imports', { method: 'POST', headers: { 'Content-Type': 'application/json', ...(origin ? { Origin: origin } : {}) }, body: '{}' }, env);
-      expect(response.status).toBe(403);
+      for (const path of ['/api/imports', '/api/bookmarks/quick-add']) {
+        const response = await app.request(`http://localhost${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(origin ? { Origin: origin } : {}) }, body: '{}' }, env);
+        expect(response.status).toBe(403);
+      }
     }
   });
   it('rejects non-JSON writes', async () => {
-    const response = await app.request('http://localhost/api/imports', { method: 'POST', headers: { Origin: env.APP_ORIGIN, 'Content-Type': 'text/plain' }, body: '{}' }, env);
-    expect(response.status).toBe(415);
+    for (const path of ['/api/imports', '/api/bookmarks/quick-add']) {
+      const response = await app.request(`http://localhost${path}`, { method: 'POST', headers: { Origin: env.APP_ORIGIN, 'Content-Type': 'text/plain' }, body: '{}' }, env);
+      expect(response.status).toBe(415);
+    }
+  });
+  it('rejects cross-site quick-add even with an allowed Origin', async () => {
+    const response = await app.request('http://localhost/api/bookmarks/quick-add', {
+      method: 'POST',
+      headers: { Origin: env.APP_ORIGIN, 'Sec-Fetch-Site': 'cross-site', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: 'https://example.test/' }),
+    }, env);
+    expect(response.status).toBe(403);
+    expect(response.headers.get('Access-Control-Allow-Origin')).toBeNull();
   });
   it('returns JSON 404 instead of the SPA and never invents transfer success', async () => {
     const missing = await app.request('http://localhost/api/missing', {}, env);

@@ -1,6 +1,6 @@
 import type { Hono } from 'hono';
 import {
-  AppError, batchInputSchema, createBookmarkSchema, idSchema, layoutSaveSchema, nameInputSchema,
+  AppError, batchInputSchema, createBookmarkSchema, quickAddBookmarkSchema, idSchema, layoutSaveSchema, nameInputSchema,
   updateBookmarkSchema, versionInputSchema, homepageSaveSchema, homepageLayoutSaveSchema, type BookmarkQuery,
 } from '@luypage/contracts';
 import {
@@ -45,6 +45,10 @@ export function registerRoutes(app: Hono<AppEnv>): void {
     return c.json(bookmarkDto(row));
   });
   app.post('/api/bookmarks', async c => c.json(await createBookmark(c.env.DB, c.get('ownerId'), createBookmarkSchema.parse(await c.req.json())), 201));
+  app.post('/api/bookmarks/quick-add', async c => {
+    const input = quickAddBookmarkSchema.parse(await c.req.json());
+    return c.json(await createBookmark(c.env.DB, c.get('ownerId'), input), 201);
+  });
   app.patch('/api/bookmarks/:id', async c => c.json(await updateBookmark(c.env.DB, c.get('ownerId'), idSchema.parse(c.req.param('id')), updateBookmarkSchema.parse(await c.req.json()))));
   app.post('/api/bookmarks/batch', async c => c.json(await batchBookmarks(c.env.DB, c.get('ownerId'), batchInputSchema.parse(await c.req.json()))));
   app.post('/api/bookmarks/:id/trash', async c => c.json(await changeBookmarkState(c.env.DB, c.get('ownerId'), idSchema.parse(c.req.param('id')), versionInputSchema.parse(await c.req.json()), 'trash')));

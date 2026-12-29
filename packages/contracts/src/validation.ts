@@ -118,6 +118,9 @@ export const bookmarkInputSchema = z.object({
 });
 
 export const createBookmarkSchema = bookmarkInputSchema.extend({ operationId: operationIdSchema });
+export const quickAddBookmarkSchema = createBookmarkSchema.extend({
+  operationId: operationIdSchema.default(() => crypto.randomUUID()),
+});
 export const updateBookmarkSchema = createBookmarkSchema.extend({ version: versionSchema });
 export const versionInputSchema = z.object({ operationId: operationIdSchema, version: versionSchema });
 export const nameInputSchema = z.object({

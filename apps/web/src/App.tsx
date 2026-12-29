@@ -42,7 +42,14 @@ import { Kbd } from '@/components/ui/kbd';
 import { NativeSelect } from '@/components/ui/native-select';
 import { cn } from '@/lib/utils';
 
-export function App() {
+type EditorState = {
+  bookmark?: Bookmark;
+  groupId?: string | null;
+  pinned?: boolean;
+  quickAdd?: Pick<Bookmark, 'url' | 'title'>;
+};
+
+export function App({ quickAdd }: { quickAdd?: EditorState['quickAdd'] }) {
   useGlassPointerHighlight();
   const { session, send, expired } = useSession();
   const queryClient = useQueryClient();
@@ -57,7 +64,7 @@ export function App() {
   const [notification, setNotification] = useState('');
   const [mobileMenu, setMobileMenu] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [editor, setEditor] = useState<{ bookmark?: Bookmark; groupId?: string | null; pinned?: boolean } | null>(null);
+  const [editor, setEditor] = useState<EditorState | null>(() => quickAdd ? { quickAdd } : null);
   const [manager, setManager] = useState<'groups' | 'tags' | null>(null);
   const [settingsFocus, setSettingsFocus] = useState<{
     section: SettingsSection;
@@ -452,6 +459,7 @@ export function App() {
         <BookmarkEditor
           navigationGuard={homepageGuard}
           bookmark={editor.bookmark}
+          quickAdd={editor.quickAdd}
           latest={allLoaded.find(bookmark => bookmark.id === editor.bookmark?.id)}
           groupId={editor.groupId}
           defaultPinned={editor.pinned}

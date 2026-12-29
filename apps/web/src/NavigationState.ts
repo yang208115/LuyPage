@@ -47,6 +47,7 @@ const PATH_TO_VIEW: Record<string, WorkspaceView> = {
   '/dashboard': 'dashboard',
   '/workspace': 'desktop',
   '/bookmarks': 'library',
+  '/bookmarks/add': 'library',
   '/bookmarks/trash': 'trash',
   '/trash': 'trash',
   '/memos': 'memos',

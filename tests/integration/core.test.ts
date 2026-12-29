@@ -35,6 +35,28 @@ const tag = (ownerId: string, name = 'Tag') => json<MutationResult<Tag>>(ownerId
 const versionInput = (version: number) => ({ operationId: operationId(), version });
 
 describe('real D1 core', () => {
+  it('quick-add accepts a URL alone, validates it and respects existing bookmarks and receipts', async () => {
+    const user = await owner();
+    const path = '/bookmarks/quick-add';
+    const save = (body: object) => json<MutationResult<Bookmark>>(user, path, 'POST', body, 201);
+    const url = 'https://EXAMPLE.test/guide?x=1&x=2#notes';
+    const first = await save({ url });
+    expect(first.data).toMatchObject({ url, title: 'example.test', groupId: null, pinned: false });
+    const duplicate = await json<ApiErrorBody>(user, path, 'POST', { url }, 409);
+    expect(duplicate.error.code).toBe('DUPLICATE_URL');
+    await json(user, `/bookmarks/${first.data.id}/trash`, 'POST', versionInput(first.data.version));
+    expect((await json<ApiErrorBody>(user, path, 'POST', { url }, 409)).error.code).toBe('URL_IN_TRASH');
+    const body = { operationId: operationId(), url: 'https://example.test/other', title: '指南' };
+    const second = await save(body);
+    expect(await save(body)).toEqual(second);
+    expect(second.data.title).toBe(body.title);
+    await json(user, path, 'POST', { url: 'javascript:alert(1)' }, 422);
+    await json(user, path, 'POST', { url: 'https://user:pass@example.test/' }, 422);
+    await json(user, path, 'POST', { title: '缺少网址' }, 422);
+    await json(await owner(), path, 'POST', { url: body.url }, 201);
+    await json(user, '/bookmarks', 'POST', { url }, 422);
+  });
+
   it('initializes one user and workspace under concurrent identity requests, without email merging', async () => {
     const before = await env.DB.prepare('SELECT count(*) AS n FROM users').first<{ n: number }>();
     const same = identity();

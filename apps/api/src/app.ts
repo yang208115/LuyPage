@@ -22,7 +22,12 @@ export interface CreateAppOptions {
 
 export function createApp(auth: MiddlewareHandler<AppEnv>, options?: CreateAppOptions) {
   const app = new Hono<AppEnv>();
-  app.use('*', secureHeaders({ referrerPolicy: 'no-referrer' }));
+  const headers = secureHeaders({ referrerPolicy: 'no-referrer' });
+  // Only the bookmarklet landing page needs a cross-origin opener for the pairing handshake.
+  const bookmarkletHeaders = secureHeaders({ referrerPolicy: 'no-referrer', crossOriginOpenerPolicy: 'unsafe-none' });
+  app.use('*', (c, next) => c.req.path === '/bookmarks/add' && ['GET', 'HEAD'].includes(c.req.method)
+    ? bookmarkletHeaders(c, next)
+    : headers(c, next));
   app.use('/api/*', async (c, next) => {
     c.set('requestId', crypto.randomUUID());
     c.header('Cache-Control', 'private, no-store');

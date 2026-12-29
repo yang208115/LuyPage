@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { useCommand } from './api';
 import { useIntegrationsOverview, useWorkspace } from './data';
+import { BookmarkletSettings } from './BookmarkletSettings';
 import { AiSettingsCard } from './AiSettingsCard';
 import {
   ServiceConnectionSettings,
@@ -264,6 +265,7 @@ export function Settings({
 
           {activeSection === 'appearance' && (
             <div className="flex flex-col gap-4">
+              <BookmarkletSettings />
               <Card className="flex flex-col gap-3.5 p-5 shadow-none">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>

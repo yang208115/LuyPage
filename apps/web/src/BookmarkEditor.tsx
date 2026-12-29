@@ -38,6 +38,7 @@ function fromBookmark(bookmark: Bookmark): BookmarkInput {
 
 export function BookmarkEditor({
   bookmark,
+  quickAdd,
   latest,
   groupId = null,
   defaultPinned = false,
@@ -50,6 +51,7 @@ export function BookmarkEditor({
   navigationGuard,
 }: {
   bookmark?: Bookmark;
+  quickAdd?: Pick<Bookmark, 'url' | 'title'>;
   latest?: Bookmark;
   groupId?: string | null;
   defaultPinned?: boolean;
@@ -64,7 +66,9 @@ export function BookmarkEditor({
   const { send } = useSession();
   const command = useCommand(send);
   const tagCommand = useCommand(send);
-  const [input, setInput] = useState<BookmarkInput>(() => (bookmark ? fromBookmark(bookmark) : emptyInput(groupId, defaultPinned)));
+  const [input, setInput] = useState<BookmarkInput>(() => bookmark
+    ? fromBookmark(bookmark)
+    : { ...emptyInput(groupId, defaultPinned), ...quickAdd });
   const [original, setOriginal] = useState(() => JSON.stringify(input));
   const [version, setVersion] = useState(bookmark?.version);
   const [validation, setValidation] = useState<Error | null>(null);
@@ -106,8 +110,9 @@ export function BookmarkEditor({
       if (newTag.trim()) throw new Error('请先创建新标签，或清空新标签输入后再保存。');
       setValidation(null);
       const payload = { ...parsed.data, ...(version !== undefined ? { version } : {}) };
+      const createPath = quickAdd ? '/api/bookmarks/quick-add' : '/api/bookmarks';
       await command.execute<MutationResult<Bookmark>>(
-        bookmark ? `/api/bookmarks/${encodeURIComponent(bookmark.id)}` : '/api/bookmarks',
+        bookmark ? `/api/bookmarks/${encodeURIComponent(bookmark.id)}` : createPath,
         bookmark ? 'PATCH' : 'POST',
         payload,
       );

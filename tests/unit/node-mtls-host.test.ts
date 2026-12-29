@@ -295,6 +295,11 @@ describe('VPS Node.js native LuyCA SPIFFE mTLS + local SQLite WAL host', () => {
     const csp = String(htmlRes.headers['content-security-policy'] ?? '');
     expect(csp).toContain("script-src 'self'");
     expect(csp).toContain("connect-src 'self' https://ca.int.lyuy.top https://ops.int.lyuy.top");
+    expect(htmlRes.headers['cross-origin-opener-policy']).toBe('same-origin');
+    const bookmarklet = await mtlsFetch(running.port, pki.caPem, origin, { path: '/bookmarks/add' });
+    expect(bookmarklet.headers['cross-origin-opener-policy']).toBe('unsafe-none');
+    expect(bookmarklet.headers['content-security-policy']).toBe(csp);
+    expect(bookmarklet.headers['referrer-policy']).toBe('no-referrer');
 
     // 3. P1-09: Oversized (>512 KiB) webhook payload is rejected with 413 during streaming read
     const oversizedWh = await mtlsFetch(running.port, pki.caPem, origin, {
@@ -329,6 +334,21 @@ describe('VPS Node.js native LuyCA SPIFFE mTLS + local SQLite WAL host', () => {
     });
     expect(deviceRes.status).toBe(403);
     expect((deviceRes.json.error as { code: string }).code).toBe('ROLE_FORBIDDEN');
+  });
+
+  it('requires a human client certificate and the configured origin for quick-add on SQLite', async () => {
+    const request = {
+      method: 'POST', path: '/api/bookmarks/quick-add',
+      body: { url: 'https://example.test/quick#note', title: '快速收藏' },
+    };
+    expect((await mtlsFetch(running.port, pki.caPem, origin, request)).status).toBe(403);
+    const authenticated = { ...request, client: pki.personalPhone };
+    expect((await mtlsFetch(running.port, pki.caPem, 'https://other.test', authenticated)).status).toBe(403);
+    const result = await mtlsFetch(running.port, pki.caPem, origin, authenticated);
+    expect(result.status).toBe(201);
+    expect(result.json).toMatchObject({ data: request.body });
+    expect((await mtlsFetch(running.port, pki.caPem, origin, authenticated)).json)
+      .toMatchObject({ error: { code: 'DUPLICATE_URL' } });
   });
 
   it('enforces workload-only connector certificates, blocks personal-role admin escalation, and enforces cascading revocations', async () => {
