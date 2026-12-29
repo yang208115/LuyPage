@@ -555,3 +555,59 @@ summary::-webkit-details-marker {
     transition-duration: 0.01ms !important;
   }
 }
+
+.workspace-sidebar {
+  background: light-dark(#fcfdff, #141d2d);
+}
+
+.sidebar-content .launch-brand {
+  gap: 10px;
+  font-size: 18px;
+}
+
+.sidebar-content .launch-brand svg {
+  width: 32px;
+  height: 32px;
+}
+
+.sidebar-row {
+  min-height: 38px;
+}
+
+.sidebar-scroll > * + * {
+  margin-top: 14px;
+}
+
+.sidebar-content[data-collapsed="true"] .sidebar-scroll > * + * {
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+  margin-top: 8px;
+}
+
+@media (max-height: 800px) {
+  .workspace-sidebar .sidebar-row { min-height: 34px; }
+  .sidebar-scroll > * + * { margin-top: 8px; }
+}
+
+dialog.modal:is(.mobile-nav-modal, .home-mobile-menu) > div {
+  padding: 14px 16px max(12px, env(safe-area-inset-bottom));
+}
+
+dialog.modal .sidebar-row {
+  min-height: 42px;
+}
+
+/* Landscape phones have too little room between two fixed sets of actions. */
+@media (max-height: 480px) {
+  .sidebar-content {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+  }
+
+  .sidebar-scroll {
+    position: static;
+    flex: none;
+    overflow: visible;
+  }
+}

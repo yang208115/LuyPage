@@ -192,23 +192,10 @@
 .launch-dock svg { width: 22px; height: 22px; }
 .launch-dock i { height: 23px; }
 .launch-dashboard { display: flex; background: light-dark(#f3f6fb,#101724); }
-.launch-dashboard aside {
-  width: clamp(218px,16.6vw,258px);
-  position: sticky;
-  top: 0;
-  height: 100dvh;
-  background: light-dark(#fcfdff,#141d2d);
-  border-right: 1px solid var(--border);
-  overflow: auto;
-  scrollbar-width: thin;
-  padding: 30px 18px 25px;
-}
+
 .launch-nav { display: flex; flex-direction: column; gap: 4px; min-height: 100%; }
 .launch-nav button { gap: 13px; padding: 0 16px; min-height: 42px; justify-content: flex-start; color: var(--ink-secondary); }
-.launch-nav .launch-brand { padding: 0 14px; margin-bottom: 26px; color: var(--foreground); }
 .launch-nav button:hover { background: var(--muted); }
-.launch-nav .is-current { background: var(--accent); color: var(--primary); font-weight: 600; }
-.launch-nav h2 { font-size: 12px; margin: 19px 16px 6px; color: var(--muted-foreground); }
 .launch-nav button i { width: 9px; height: 9px; border-radius: 50%; margin: 0 5px; flex: none; }
 .launch-nav span { overflow: hidden; text-overflow: ellipsis; }
 .launch-dashboard .launch-main { flex: 1; max-width: 1410px; margin: 0 auto; padding: 0 clamp(24px,3vw,62px) 40px; }
@@ -276,8 +263,6 @@
   .launch-start .launch-favorites { margin-top: 28px; }
   .launch-dock { margin-bottom: 18px; }
   .launch-nav button { min-height: 36px; }
-  .launch-nav h2 { margin-top: 10px; }
-  .launch-nav .launch-brand { margin-bottom: 12px; }
 }
 @media (max-width: 1260px) {
   .launch-dashboard .launch-grid { grid-template-columns: repeat(5,minmax(0,1fr)); row-gap: 12px; }
@@ -286,7 +271,6 @@
   .launch-widgets { gap: 14px; }
 }
 @media (max-width: 1050px) {
-  .launch-dashboard aside { display: none; }
   .launch-top .launch-menu { display: flex; }
   .launch-banner { grid-template-columns: 1fr 1.5fr; }
   .launch-banner .launch-time { display: none; }

@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import {
   ArrowRight, Bell, Bookmark, CalendarDays, ChevronDown, ChevronLeft, ChevronRight,
-  Cloud, CodeXml, Folder, Folders, House, LayoutGrid, List, Menu, NotebookText,
-  Plus, Search, Server, Settings, ShieldCheck, SlidersHorizontal, Sparkles, SquareCheckBig,
-  Star, Trash2, type LucideIcon,
+  Folder, Folders, House, LayoutGrid, List, Menu, NotebookText,
+  Plus, Search, SlidersHorizontal, SquareCheckBig,
+  Star, type LucideIcon,
 } from 'lucide-react';
 import type { Bookmark as SavedBookmark, HomepagePreferences } from '@luypage/contracts';
-import type { HomepageSidebarProps } from './components/WorkspaceSidebar';
+import { DesktopSidebar, LuyPageBrand, type HomepageSidebarProps } from './components/WorkspaceSidebar';
 import { useBookmarks } from './data';
 import { externalSearchUrl, SEARCH_OPTIONS } from './homepage-model';
 import { groupAccentColor } from './lib/group-color';
@@ -18,6 +18,7 @@ import './landing.css';
 interface LandingProps {
   mode: 'start' | 'dashboard';
   navigation: HomepageSidebarProps;
+  onMenu: () => void;
   preferences: HomepagePreferences;
   searchRef: RefObject<HTMLInputElement | null>;
   onSearchLibrary: (query: string) => void;
@@ -29,18 +30,6 @@ interface LandingProps {
   calendar: ReactNode;
   memo: ReactNode;
   notices: ReactNode;
-}
-
-function Brand({ onClick }: { onClick: () => void }) {
-  return (
-    <button className="launch-brand" onClick={onClick} aria-label="LuyPage 浏览器主页">
-      <svg viewBox="0 0 48 48" aria-hidden="true">
-        <path d="M7 3h13v25h21L31 41H7z" fill="currentColor" />
-        <path d="M25 22 39 5v17z" fill="currentColor" opacity=".6" />
-      </svg>
-      LuyPage
-    </button>
-  );
 }
 
 function LaunchSearch({ searchRef, preferences, onSearchLibrary }: Pick<LandingProps, 'searchRef' | 'preferences' | 'onSearchLibrary'>) {
@@ -199,7 +188,7 @@ function NavAction({ icon: Icon, label, action }: { icon: LucideIcon; label: str
 export function Landing(props: LandingProps) {
   const { mode, navigation: nav, preferences, calendar, memo, notices } = props;
   const start = mode === 'start';
-  const [panel, setPanel] = useState<'groups' | 'calendar' | 'menu' | null>(null);
+  const [panel, setPanel] = useState<'groups' | 'calendar' | null>(null);
   const close = () => setPanel(null);
   const showCalendar = () => setPanel('calendar');
   const groups = nav.groups.map(group => (
@@ -208,38 +197,16 @@ export function Landing(props: LandingProps) {
       <span>{group.name}</span>
     </button>
   ));
-  const links = (
-    <nav className="launch-nav" aria-label="工作台导航">
-      <Brand onClick={nav.onBrandClick} />
-      <button className="is-current" aria-current="page" onClick={() => {
-        close();
-        document.getElementById('home-content')?.scrollIntoView();
-      }}><House size={18} />日常工作台</button>
-      <NavAction icon={LayoutGrid} label="收藏管理" action={nav.onLibrary} />
-      <NavAction icon={SquareCheckBig} label="待办事项" action={nav.onTodos} />
-      <NavAction icon={NotebookText} label="备忘录" action={nav.onMemos} />
-      <h2>基础设施与研发</h2>
-      <NavAction icon={ShieldCheck} label="CA 与身份台" action={nav.onHubCa} />
-      <NavAction icon={Server} label="运维与资产台" action={nav.onHubOps} />
-      <NavAction icon={Sparkles} label="AI 网关台" action={nav.onHubAi} />
-      <NavAction icon={Cloud} label="Cloudflare 云服务台" action={nav.onCloud} />
-      <NavAction icon={CodeXml} label="GitHub 收件箱" action={nav.onHubDev} />
-      {groups.length > 0 && <><h2>我的分组</h2>{groups}</>}
-      <div className="launch-spacer" />
-      <NavAction icon={Trash2} label="回收站" action={nav.onTrash} />
-      <NavAction icon={Settings} label="系统设置" action={nav.onAccount} />
-    </nav>
-  );
   return (
     <div className={start ? 'launch-start' : 'launch-dashboard'}>
-      {!start && <aside>{links}</aside>}
+      {!start && <DesktopSidebar {...nav} />}
       <main id="home-content" className="launch-main">
         <header className="launch-top">
           {start ? <>
-            <Brand onClick={nav.onBrandClick} />
+            <LuyPageBrand onClick={nav.onBrandClick} />
             <button className="launch-switch" onClick={nav.onDashboard}><House size={16} />工作台<ChevronRight size={14} /></button>
           </> : <>
-            <button className="launch-menu" aria-label="打开导航菜单" onClick={() => setPanel('menu')}><Menu size={20} /></button>
+            <button className="launch-menu" aria-label="打开导航菜单" onClick={props.onMenu}><Menu size={20} /></button>
             <button className="launch-home" onClick={nav.onBrandClick}>浏览器主页</button>
             <ChevronRight size={16} />
             <span className="launch-switch" aria-current="page">日常工作台</span>
@@ -277,7 +244,6 @@ export function Landing(props: LandingProps) {
         )}
       </main>
       {panel === 'calendar' && <Modal title="日历" onClose={close}>{calendar}</Modal>}
-      {panel === 'menu' && <Modal title="导航菜单" onClose={close}>{links}</Modal>}
       {panel === 'groups' && (
         <Modal title="收藏分组" onClose={close}>
           <div className="launch-nav">

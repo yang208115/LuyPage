@@ -534,6 +534,9 @@ export function App() {
         <HomePage
           key={nav.view + ':' + nav.workspace}
           mode={nav.view === 'dashboard' ? 'dashboard' : nav.view === 'desktop' || nav.workspace ? 'desktop' : 'start'}
+          collapsed={sidebarCollapsed}
+          toggleSidebar={toggleSidebar}
+          onPinned={() => navigateTo({ ...emptyNavigation, pinned: true })}
           onStart={() => navigateTo({ ...emptyNavigation, view: 'home' })}
           onDashboard={() => navigateTo({ ...emptyNavigation, view: 'dashboard' })}
           workspaceSlug={nav.workspace}
@@ -659,7 +662,10 @@ export function App() {
     onMemos: () => navigateTo({ ...emptyNavigation, view: 'memos' }),
     onTodos: () => navigateTo({ ...emptyNavigation, view: 'todos' }),
     onTrash: () => navigateTo({ ...emptyNavigation, view: 'trash' }),
-    onAdd: () => add(nav.groupId && nav.groupId !== 'ungrouped' ? nav.groupId : null),
+    onAdd: () => {
+      setMobileMenu(false);
+      add(nav.groupId && nav.groupId !== 'ungrouped' ? nav.groupId : null);
+    },
     onManageGroups: () => openManager('groups'),
     onManageTags: () => openManager('tags'),
     onSettings: () => openSettingsPage('integrations'),
@@ -831,10 +837,10 @@ export function App() {
   ];
 
   return (
-    <div className="relative min-h-dvh text-foreground">
+    <div className="relative min-h-dvh text-foreground md:flex">
       <div className="glass-ambient-bg" aria-hidden="true" />
       <a href="#main-content" className="skip-link">跳转到主要内容</a>
-      <DesktopSidebar variantSurface="workspace" {...workspaceSidebarProps} />
+      <DesktopSidebar {...workspaceSidebarProps} />
       {mobileMenu && (
         <Modal title="导航菜单" onClose={() => setMobileMenu(false)} className="mobile-nav-modal">
           <WorkspaceSidebarContent inDrawer {...workspaceSidebarProps} />
@@ -843,10 +849,10 @@ export function App() {
 
       <main
         id="main-content"
-        className={cn('min-w-0 transition-[padding] duration-300', sidebarCollapsed ? 'md:pl-[124px]' : 'md:pl-[284px]')}
+        className="min-w-0 flex-1"
       >
         {/* Mobile Header */}
-        <header className="glass-surface mx-2.5 mt-2.5 flex items-center justify-between rounded-2xl px-3.5 py-2.5 md:hidden">
+        <header className="glass-surface mx-2.5 mt-2.5 flex items-center justify-between rounded-2xl px-3.5 py-2.5 min-[1051px]:hidden">
           <Button
             variant="ghost"
             size="icon-sm"

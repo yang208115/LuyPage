@@ -69,7 +69,7 @@ import { WorkspaceBar, WorkspaceManagerModal } from './WorkspaceManagerModal';
 import { WORKSPACE_ICON_MAP } from './widgets/registry';
 import { isContextMenuKey, useContextMenu, type ContextMenuItem } from './ContextMenu';
 import { bookmarkMenuItems, type BookmarkMenuAction } from './bookmark-context-menu';
-import { DesktopSidebar, WorkspaceSidebarContent, useSidebarCollapsed } from '@/components/WorkspaceSidebar';
+import { DesktopSidebar, WorkspaceSidebarContent, type HomepageSidebarProps } from '@/components/WorkspaceSidebar';
 import { COMMAND_ICONS, CommandPalette, buildGroupCommandEntry, type CommandEntry } from '@/components/CommandPalette';
 import { Button } from '@/components/ui/button';
 import { Kbd } from '@/components/ui/kbd';
@@ -77,6 +77,9 @@ import { groupAccentColor } from '@/lib/group-color';
 import { cn } from '@/lib/utils';
 
 type HomeProps = {
+  collapsed: boolean;
+  toggleSidebar: () => void;
+  onPinned: () => void;
   mode: 'start' | 'dashboard' | 'desktop';
   onStart: () => void;
   onDashboard: () => void;
@@ -432,6 +435,9 @@ function FolderDialog({
 }
 
 export function HomePage({
+  collapsed,
+  toggleSidebar,
+  onPinned,
   mode,
   onStart,
   onDashboard,
@@ -461,7 +467,6 @@ export function HomePage({
   const bootstrapQuery = useWorkspaceBootstrap(workspaceSlug);
   const isDesktop = mode === 'desktop';
   const integrationsQuery = useIntegrationsOverview(isDesktop);
-  const { collapsed, toggle: toggleSidebar } = useSidebarCollapsed();
 
   const [folderId, setFolderId] = useState<string | null | undefined>(undefined);
   const [memoModal, setMemoModal] = useState<{ memo?: Memo; mode: 'edit' | 'preview' } | null>(null);
@@ -863,9 +868,13 @@ export function HomePage({
     shortcuts,
   ]);
 
-  const sidebarProps = {
-    variant: 'homepage' as const,
-    onDashboard,
+  const sidebarProps: HomepageSidebarProps = {
+    variant: mode === 'dashboard' ? 'dashboard' : 'homepage',
+    onPinned,
+    onDashboard: mode === 'dashboard' ? () => {
+      setMobileMenu(false);
+      document.getElementById('home-content')?.scrollIntoView();
+    } : onDashboard,
     collapsed,
     onToggleCollapse: toggleSidebar,
     displayName: session.user.displayName,
@@ -1351,9 +1360,9 @@ export function HomePage({
   return (
     <div
       className={cn(
-        'homepage transition-[padding] duration-300',
+        'homepage',
         `wallpaper-${useCustomLocalWallpaper ? 'custom' : effectiveWallpaperId}`,
-        isDesktop ? (collapsed ? 'md:pl-[124px]' : 'md:pl-[284px]') : 'launch-shell',
+        isDesktop ? 'md:flex' : 'launch-shell',
       )}
       style={
         {
@@ -1385,6 +1394,7 @@ export function HomePage({
         <Landing
           mode={mode}
           navigation={sidebarProps}
+          onMenu={() => setMobileMenu(true)}
           preferences={preferences}
           searchRef={searchInputRef}
           onSearchLibrary={q => onLibrary(undefined, q)}
@@ -1410,7 +1420,7 @@ export function HomePage({
       ) : (
       <>
       <div className="home-ambient-orbs" aria-hidden="true" />
-      <DesktopSidebar variantSurface="homepage" {...sidebarProps} />
+      <DesktopSidebar {...sidebarProps} />
 
       <header className="home-mobile-header glass-surface">
         <button
@@ -1436,7 +1446,7 @@ export function HomePage({
         </button>
       </header>
 
-      <main className="home-content" id="home-content">
+      <main className="home-content min-w-0 flex-1" id="home-content">
         <div className="home-notices flex flex-col gap-3">
           <SessionNotice />
           <ErrorNotice error={bootstrapQuery.error} retry={() => void bootstrapQuery.refetch()} />
