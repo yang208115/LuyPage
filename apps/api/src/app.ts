@@ -13,11 +13,13 @@ import { registerMemoRoutes } from './memos';
 import { registerTodoRoutes } from './todos';
 import { registerWorkspaceRoutes } from './workspaces';
 import { registerIntegrationRoutes } from './integrations';
+import { registerSubscriptionTrafficRoutes, type SubscriptionTrafficReader } from './subscription-traffic';
 
 export interface CreateAppOptions {
   iconRegion?: IconRegion;
   iconCache?: IconCache;
   registerPublicRoutes?: (app: Hono<AppEnv>) => void;
+  subscriptionTraffic?: SubscriptionTrafficReader;
 }
 
 export function createApp(auth: MiddlewareHandler<AppEnv>, options?: CreateAppOptions) {
@@ -77,6 +79,7 @@ export function createApp(auth: MiddlewareHandler<AppEnv>, options?: CreateAppOp
   registerTodoRoutes(app);
   registerWorkspaceRoutes(app);
   registerIntegrationRoutes(app);
+  registerSubscriptionTrafficRoutes(app, options?.subscriptionTraffic);
   registerTransferRoutes(app);
   app.notFound(c => c.json({ error: { code: 'NOT_FOUND', message: '请求的资源不存在。', requestId: c.get('requestId') ?? crypto.randomUUID() } }, 404));
   app.onError((error, c) => {

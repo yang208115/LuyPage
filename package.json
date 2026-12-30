@@ -24,8 +24,7 @@
     "build:worker": "wrangler deploy --dry-run --outdir dist/worker --config wrangler.jsonc",
     "deploy": "pnpm build && wrangler deploy --config wrangler.jsonc",
     "db:migrate:remote": "wrangler d1 migrations apply DB --remote --config wrangler.jsonc",
-    "test:background": "vitest run --config apps/jobs/vitest.config.ts",
-    "subscription:traffic": "sh scripts/subscription-traffic.sh"
+    "test:background": "vitest run --config apps/jobs/vitest.config.ts"
   },
   "dependencies": {
     "@dnd-kit/core": "^6.3.1",

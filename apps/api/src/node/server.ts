@@ -24,6 +24,7 @@ import { RevocationGuard } from './luyca-guard';
 import { createNodeAuthMiddleware, registerNodePublicRoutes } from './mtls-auth';
 import { createNodeHttpsConnectorTransport } from './mtls-transport';
 import { SqliteD1Database } from './sqlite-d1';
+import { createDockerSubscriptionTrafficReader } from './subscription-traffic';
 
 export interface LuyPageNodeServerConfig {
   host: string;
@@ -41,6 +42,11 @@ export interface LuyPageNodeServerConfig {
   dbPath: string;
   migrationsDir: string;
   staticDir: string;
+  subscriptionTraffic?: {
+    socketPath: string;
+    container: string;
+    apiUrl: string;
+  };
   tls?: {
     certPem: string | Buffer;
     keyPem: string | Buffer;
@@ -445,6 +451,11 @@ export async function startLuyPageNodeServer(
   const iconCache = createNodeIconCache(config.dbPath, sqliteDb.sqlite, config.iconRegion);
   const app = createApp(authMiddleware, {
     iconCache,
+    subscriptionTraffic: createDockerSubscriptionTrafficReader(config.subscriptionTraffic ?? {
+      socketPath: '/var/run/docker.sock',
+      container: 'sub-store',
+      apiUrl: 'http://127.0.0.1:3000/api',
+    }),
     registerPublicRoutes: hono =>
       registerNodePublicRoutes(hono, {
         mode: config.authMode,
@@ -636,6 +647,11 @@ export function loadConfigFromEnv(env: Record<string, string | undefined> = proc
   const dbPath = env.LUYPAGE_DB_PATH ?? path.join(dataDir, 'luypage.db');
   const migrationsDir = path.resolve(env.LUYPAGE_MIGRATIONS_DIR ?? './packages/persistence/migrations');
   const staticDir = path.resolve(env.LUYPAGE_STATIC_DIR ?? './apps/web/dist');
+  const subscriptionTraffic = {
+    socketPath: env.LUYPAGE_DOCKER_SOCKET_PATH?.trim() || '/var/run/docker.sock',
+    container: env.LUYPAGE_SUB_STORE_CONTAINER?.trim() || 'sub-store',
+    apiUrl: env.LUYPAGE_SUB_STORE_API?.trim() || 'http://127.0.0.1:3000/api',
+  };
   const appOrigin = env.APP_ORIGIN ?? (authMode === 'local' ? `http://${host}:${port}` : '');
   const ownerDisplayName = env.LUYPAGE_OWNER_NAME ?? '运阳';
   const iconRegion = env.LUYPAGE_ICON_REGION?.trim() || 'global';
@@ -692,6 +708,7 @@ export function loadConfigFromEnv(env: Record<string, string | undefined> = proc
       dbPath,
       migrationsDir,
       staticDir,
+      subscriptionTraffic,
     };
   }
 
@@ -728,6 +745,7 @@ export function loadConfigFromEnv(env: Record<string, string | undefined> = proc
     dbPath,
     migrationsDir,
     staticDir,
+    subscriptionTraffic,
     tls: {
       certPem: readFileSync(certPath),
       keyPem: readFileSync(keyPath),

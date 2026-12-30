@@ -515,6 +515,21 @@ export interface CustomHttpSnapshot {
   metrics: CustomHttpEvaluatedMetric[];
 }
 
+export interface SubscriptionTrafficItem {
+  name: string;
+  totalBytes: number | null;
+  usedBytes: number | null;
+  remainingBytes: number | null;
+  remainingPercent: number | null;
+  error: string | null;
+}
+
+export interface SubscriptionTrafficSnapshot {
+  fetchedAt: string;
+  items: SubscriptionTrafficItem[];
+  error: string | null;
+}
+
 export interface IntegrationsOverview {
   connections: ServiceConnection[];
   luyca: LuycaSnapshot | null;

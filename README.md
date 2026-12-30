@@ -99,19 +99,9 @@ D1 关键写入依据 [官方 batch 事务语义](https://developers.cloudflare.
 
 ## 云服务与通知
 
-### 查看订阅剩余流量
-
-项目提供 `pnpm subscription:traffic` 命令，从 `main-vps` 上的 `sub-store` 容器读取每个订阅的剩余流量：
-
-```sh
-pnpm subscription:traffic
-```
-
-需要本机 SSH 配置中存在 `main-vps` 主机别名，并且远端安装 `docker`、`curl`、`jq` 和 `awk`。需要使用其他主机或容器名时，可设置 `LUYPAGE_SUBSCRIPTION_SSH_TARGET` 和 `LUYPAGE_SUB_STORE_CONTAINER`。接口根地址可通过 `LUYPAGE_SUB_STORE_API` 覆盖。
-
 从工作台的「基础设施与研发」进入以下页面。在「系统设置 → 服务连接器」配置令牌，并在服务台手动同步或等待 VPS 的定时同步。
 
-- 在「AI 网关台」顶部切换 Metapi 和 Sub2API（`/hub/ai?gateway=sub2api`）。Sub2API 连接器填写站点根地址与管理员 API Key，建议仅授予 `dashboard.read`，需要账号明细时再授予对应账号的 `accounts.read`。今日用量按上游站点统计，账号明细最多读取 5 页，每页 100 条。全站统计不受列表上限影响。Workers 部署需将站点主机加入 `LUYPAGE_ALLOWED_CONNECTOR_HOSTS`。
+- 在「AI 网关台」顶部切换 Metapi 和 Sub2API（`/hub/ai?gateway=sub2api`），页面顶部同时显示同机 `sub-store` 的订阅剩余流量。Sub2API 连接器填写站点根地址与管理员 API Key，建议仅授予 `dashboard.read`，需要账号明细时再授予对应账号的 `accounts.read`。今日用量按上游站点统计，账号明细最多读取 5 页，每页 100 条。全站统计不受列表上限影响。Workers 部署需将站点主机加入 `LUYPAGE_ALLOWED_CONNECTOR_HOSTS`。
 - `/hub/cloudflare` 汇总全部域名近 24 小时的 HTTP 流量和威胁数。域名需要 Zone Read、Zone Analytics Read。账户默认从域名识别，最多同步 4 个，也可填一个账户 ID。Workers、D1 用量需要为目标账户授予 Account Analytics Read。可选的 D1 Read 用于读取库名，缺失时显示数据库 ID。
 - Workers 请求、错误、CPU 和 D1 读写行数从 UTC 当日零点开始按小时统计。D1 存储取每个库最近 24 小时内最新的小时峰值。额度采用免费方案估算，达到 80% 和 95% 分别提醒和升级，付费账户可关闭提醒。分析数据可能有延迟或采样，实际结算请以 Cloudflare 为准。
 - `/hub/dev` 同步 GitHub 未读通知，最多 500 条。使用具有 `notifications` 权限的经典 PAT。单条标为已读会写回 GitHub，在 mTLS 模式下仅 admin 能执行。统一消息中心的「全部已读」只作用于本地告警。默认关闭额外 CI 监控，开启后监控最多 8 个指定仓库的默认分支，未指定时读取最近推送的 6 个。旧版显式仓库配置可在设置中重新保存以切换到通知模式。

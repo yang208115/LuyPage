@@ -1,9 +1,10 @@
 import { Button } from '@/components/ui/button';
-import { useIntegrationsOverview } from './data';
+import { useIntegrationsOverview, useSubscriptionTraffic } from './data';
 import { MetapiHubPage } from './MetapiHubPage';
 import type { AiGateway } from './NavigationState';
 import { Sub2apiHubPage } from './Sub2apiHubPage';
 import { ErrorNotice } from './ui';
+import { SubscriptionTrafficPanel } from './SubscriptionTrafficPanel';
 
 export function AiGatewayHubPage({
   gateway,
@@ -18,6 +19,7 @@ export function AiGatewayHubPage({
   onNotify: (message: string) => void;
 }) {
   const overview = useIntegrationsOverview();
+  const subscriptionTraffic = useSubscriptionTraffic();
   const data = overview.data;
   const sub2api = data?.connections.find(item => item.provider === 'sub2api');
   const hasMetapi = data?.connections.some(item => item.provider === 'metapi' && item.enabled);
@@ -26,6 +28,12 @@ export function AiGatewayHubPage({
 
   return (
     <div className="mx-auto flex w-full max-w-5xl flex-col gap-4">
+      <SubscriptionTrafficPanel
+        snapshot={subscriptionTraffic.data ?? null}
+        error={subscriptionTraffic.error}
+        pending={subscriptionTraffic.isFetching}
+        onRefresh={() => void subscriptionTraffic.refetch()}
+      />
       <div role="group" aria-label="选择 AI 网关" className="glass-surface flex w-fit gap-1 rounded-xl p-1">
         {(['metapi', 'sub2api'] as const).map(provider => (
           <Button

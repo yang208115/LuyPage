@@ -15,6 +15,7 @@ import type {
   MemoQuery,
   ServiceConnection,
   SnapshotSubsetMetadata,
+  SubscriptionTrafficSnapshot,
   TodoPage,
   TodoQuery,
   TodoWidgetFilter,
@@ -267,6 +268,18 @@ export function useIntegrationsOverview(enabled = true) {
     return () => document.removeEventListener('visibilitychange', onVisible);
   }, [enabled, expired, refetch]);
   return query;
+}
+
+export function useSubscriptionTraffic(enabled = true) {
+  const { session, send, expired } = useSession();
+  return useQuery({
+    queryKey: ['private', session.user.id, 'subscription-traffic'],
+    queryFn: ({ signal }) => send<SubscriptionTrafficSnapshot>('/api/subscription-traffic', { signal }),
+    enabled: enabled && !expired,
+    refetchOnWindowFocus: 'always',
+    refetchInterval: 60_000,
+    refetchIntervalInBackground: false,
+  });
 }
 
 export function useInbox(queryInput: InboxQuery = {}, enabled = true) {
