@@ -99,6 +99,16 @@ D1 关键写入依据 [官方 batch 事务语义](https://developers.cloudflare.
 
 ## 云服务与通知
 
+### 查看订阅剩余流量
+
+项目提供 `pnpm subscription:traffic` 命令，从 `main-vps` 上的 `sub-store` 容器读取每个订阅的剩余流量：
+
+```sh
+pnpm subscription:traffic
+```
+
+需要本机 SSH 配置中存在 `main-vps` 主机别名，并且远端安装 `docker`、`curl`、`jq` 和 `awk`。需要使用其他主机或容器名时，可设置 `LUYPAGE_SUBSCRIPTION_SSH_TARGET` 和 `LUYPAGE_SUB_STORE_CONTAINER`。接口根地址可通过 `LUYPAGE_SUB_STORE_API` 覆盖。
+
 从工作台的「基础设施与研发」进入以下页面。在「系统设置 → 服务连接器」配置令牌，并在服务台手动同步或等待 VPS 的定时同步。
 
 - 在「AI 网关台」顶部切换 Metapi 和 Sub2API（`/hub/ai?gateway=sub2api`）。Sub2API 连接器填写站点根地址与管理员 API Key，建议仅授予 `dashboard.read`，需要账号明细时再授予对应账号的 `accounts.read`。今日用量按上游站点统计，账号明细最多读取 5 页，每页 100 条。全站统计不受列表上限影响。Workers 部署需将站点主机加入 `LUYPAGE_ALLOWED_CONNECTOR_HOSTS`。
