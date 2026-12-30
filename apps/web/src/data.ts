@@ -274,9 +274,11 @@ export function useSubscriptionTraffic(enabled = true) {
   const { session, send, expired } = useSession();
   return useQuery({
     queryKey: ['private', session.user.id, 'subscription-traffic'],
+    retry: false,
+    staleTime: 30_000,
     queryFn: ({ signal }) => send<SubscriptionTrafficSnapshot>('/api/subscription-traffic', { signal }),
     enabled: enabled && !expired,
-    refetchOnWindowFocus: 'always',
+    refetchOnWindowFocus: true,
     refetchInterval: 60_000,
     refetchIntervalInBackground: false,
   });

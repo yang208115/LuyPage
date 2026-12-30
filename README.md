@@ -99,6 +99,8 @@ D1 关键写入依据 [官方 batch 事务语义](https://developers.cloudflare.
 
 ## 云服务与通知
 
+在 VPS 部署订阅流量卡片时，将 `docker-compose.sub-store.yml` 作为 Compose 覆盖文件加载（可在部署目录命名为 `docker-compose.override.yml`）。默认通过已有的 `sub-store_default` 网络访问 `http://sub-store:3000/api`，可在 `.env` 里修改 `LUYPAGE_SUB_STORE_NETWORK` 和 `LUYPAGE_SUB_STORE_API`。无需挂载 Docker Socket 或开放 3000 端口。
+
 从工作台的「基础设施与研发」进入以下页面。在「系统设置 → 服务连接器」配置令牌，并在服务台手动同步或等待 VPS 的定时同步。
 
 - 在「AI 网关台」顶部切换 Metapi 和 Sub2API（`/hub/ai?gateway=sub2api`），页面顶部同时显示同机 `sub-store` 的订阅剩余流量。Sub2API 连接器填写站点根地址与管理员 API Key，建议仅授予 `dashboard.read`，需要账号明细时再授予对应账号的 `accounts.read`。今日用量按上游站点统计，账号明细最多读取 5 页，每页 100 条。全站统计不受列表上限影响。Workers 部署需将站点主机加入 `LUYPAGE_ALLOWED_CONNECTOR_HOSTS`。

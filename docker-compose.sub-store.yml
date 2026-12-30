@@ -1,0 +1,12 @@
+services:
+  luypage:
+    networks:
+      - default
+      - sub-store
+    environment:
+      LUYPAGE_SUB_STORE_API: ${LUYPAGE_SUB_STORE_API:-http://sub-store:3000/api}
+
+networks:
+  sub-store:
+    external: true
+    name: ${LUYPAGE_SUB_STORE_NETWORK:-sub-store_default}

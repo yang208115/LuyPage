@@ -41,9 +41,9 @@ export function SubscriptionTrafficPanel({
         </Button>
       </div>
       <ErrorNotice error={error} />
-      {!snapshot ? (
-        <p className="py-4 text-center text-sm text-muted-foreground">暂时无法读取订阅流量</p>
-      ) : snapshot.items.length === 0 ? (
+      {!snapshot && pending ? (
+        <p className="py-4 text-center text-sm text-muted-foreground">正在读取订阅流量…</p>
+      ) : !snapshot ? null : snapshot.items.length === 0 ? (
         <p className="py-4 text-center text-sm text-muted-foreground">暂无订阅</p>
       ) : (
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">

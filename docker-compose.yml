@@ -7,7 +7,6 @@ services:
       - "${LUYPAGE_HOST_PORT:-5890}:5890"
     volumes:
       - ./data:/data
-      - /var/run/docker.sock:/var/run/docker.sock
       - ./certs/server.crt:/certs/server.crt:ro
       - ./certs/server.key:/certs/server.key:ro
       - ./certs/luy-identity-ca.pem:/certs/luy-identity-ca.pem:ro
@@ -25,9 +24,6 @@ services:
       LUYPAGE_PORT: "5890"
       LUYPAGE_DATA_DIR: /data
       LUYPAGE_DB_PATH: /data/luypage.db
-      LUYPAGE_SUB_STORE_CONTAINER: ${LUYPAGE_SUB_STORE_CONTAINER:-sub-store}
-      LUYPAGE_SUB_STORE_API: ${LUYPAGE_SUB_STORE_API:-http://127.0.0.1:3000/api}
-      LUYPAGE_DOCKER_SOCKET_PATH: ${LUYPAGE_DOCKER_SOCKET_PATH:-/var/run/docker.sock}
       LUYPAGE_OWNER_NAME: ${LUYPAGE_OWNER_NAME:-运阳}
       LUYPAGE_ICON_REGION: ${LUYPAGE_ICON_REGION:-cn}
       APP_ORIGIN: ${APP_ORIGIN:?APP_ORIGIN is required}
